@@ -677,9 +677,17 @@ pub fn ZSTD_insertBt1(
         let mut matchLength = commonLengthSmaller.min(commonLengthLarger);
         debug_assert!(matchIndex < curr);
 
-        let mut match_pos = matchIndex.saturating_sub(ms.window.base_offset) as usize;
+        // Upstream reads `base + matchIndex + matchLength` once the common
+        // length reaches the prefix (`matchIndex` itself may be in the
+        // extDict, below `base`): wrapping arithmetic keeps that position.
+        let mut match_pos = matchIndex.wrapping_sub(ms.window.base_offset) as usize;
         if !extDict || matchIndex.wrapping_add(matchLength as u32) >= dictLimit {
-            matchLength += ZSTD_count(buf, ip_pos + matchLength, match_pos + matchLength, iend_pos);
+            matchLength += ZSTD_count(
+                buf,
+                ip_pos + matchLength,
+                match_pos.wrapping_add(matchLength),
+                iend_pos,
+            );
         } else {
             match_pos = matchIndex.saturating_sub(dictBaseOffset) as usize;
             matchLength += ZSTD_count_2segments(
@@ -712,7 +720,7 @@ pub fn ZSTD_insertBt1(
             if nextIndex < dictLimit {
                 dict[nextIndex.saturating_sub(dictBaseOffset) as usize]
             } else {
-                buf[nextIndex.saturating_sub(ms.window.base_offset) as usize]
+                buf[nextIndex.wrapping_sub(ms.window.base_offset) as usize]
             }
         } else {
             buf[match_pos + matchLength]
@@ -1192,7 +1200,9 @@ pub fn ZSTD_insertBtAndGetAllMatches(
         let mut matchLength = commonLengthSmaller.min(commonLengthLarger);
         debug_assert!(curr > matchIndex);
 
-        let mut match_pos = matchIndex.saturating_sub(ms.window.base_offset) as usize;
+        // See ZSTD_insertBt1: `base + matchIndex + matchLength` once the
+        // common length reaches the prefix.
+        let mut match_pos = matchIndex.wrapping_sub(ms.window.base_offset) as usize;
         if dictMode == ZSTD_dictMode_e::ZSTD_noDict
             || dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState
             || matchIndex.wrapping_add(matchLength as u32) >= dictLimit
@@ -1200,7 +1210,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
             matchLength += ZSTD_count(
                 buf,
                 ip_pos + matchLength,
-                match_pos + matchLength,
+                match_pos.wrapping_add(matchLength),
                 ilimit_pos,
             );
         } else {
@@ -1237,7 +1247,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
             if nextIndex < dictLimit {
                 extDict()[nextIndex.saturating_sub(dictBaseOffset) as usize]
             } else {
-                buf[nextIndex.saturating_sub(ms.window.base_offset) as usize]
+                buf[nextIndex.wrapping_sub(ms.window.base_offset) as usize]
             }
         } else {
             buf[match_pos + matchLength]

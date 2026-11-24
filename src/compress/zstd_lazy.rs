@@ -3626,10 +3626,12 @@ pub fn ZSTD_insertDUBT1(
                 (buf, matchIndex.wrapping_sub(base_off) as usize)
             };
             debug_assert!(core::ptr::eq(ip_buf.as_ptr(), match_buf.as_ptr()));
+            // `matchIndex` may lie below `base` (in the extDict) while
+            // `matchIndex + matchLength` is in the prefix: wrapping add.
             matchLength += ZSTD_count(
                 match_buf,
                 ip_pos + matchLength,
-                match_pos + matchLength,
+                match_pos.wrapping_add(matchLength),
                 ip_limit,
             );
         } else {

@@ -803,6 +803,15 @@ pub(crate) fn ZSTD_compressBlock_internal(
             }
         }
 
+        if ZSTD_traceSeqBlock() == Some(zc.traceBlockIndex) {
+            if let (Some(ms), Some(ss)) = (zc.ms.as_ref(), zc.seqStore.as_ref()) {
+                eprintln!(
+                    "win lowLimit={} dictLimit={} nextSrc={} nextToUpdate={}",
+                    ms.window.lowLimit, ms.window.dictLimit, ms.window.nextSrc, ms.nextToUpdate
+                );
+                ZSTD_traceSequences(zc, ss);
+            }
+        }
         if zc.seqCollector.collectSequences != 0 {
             let rc = ZSTD_copyBlockSequences_cctx(zc);
             if ERR_isError(rc) {

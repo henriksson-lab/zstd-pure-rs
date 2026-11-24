@@ -5750,12 +5750,9 @@ pub fn ZSTD_decompressFrame_withOpStart(
         if cBlockSize > remaining {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
-        if bp.blockType == blockType_e::bt_raw && cBlockSize > zfh.blockSizeMax as usize {
-            return ERROR(ErrorCode::CorruptionDetected);
-        }
-        if bp.blockType == blockType_e::bt_rle && bp.origSize > zfh.blockSizeMax {
-            return ERROR(ErrorCode::CorruptionDetected);
-        }
+        // Upstream's one-shot frame loop does not bound raw/RLE block sizes by
+        // blockSizeMax (only compressed blocks are checked, inside
+        // ZSTD_decompressBlock_internal); the streaming path does.
         let decodedSize = match bp.blockType {
             blockType_e::bt_compressed => ZSTD_decompressBlock_internal(
                 dctx,
@@ -5893,12 +5890,9 @@ pub fn ZSTD_decompressFrame(
         if cBlockSize > remaining {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
-        if bp.blockType == blockType_e::bt_raw && cBlockSize > zfh.blockSizeMax as usize {
-            return ERROR(ErrorCode::CorruptionDetected);
-        }
-        if bp.blockType == blockType_e::bt_rle && bp.origSize > zfh.blockSizeMax {
-            return ERROR(ErrorCode::CorruptionDetected);
-        }
+        // Upstream's one-shot frame loop does not bound raw/RLE block sizes by
+        // blockSizeMax (only compressed blocks are checked, inside
+        // ZSTD_decompressBlock_internal); the streaming path does.
 
         let decodedSize = match bp.blockType {
             blockType_e::bt_compressed => ZSTD_decompressBlock_internal(

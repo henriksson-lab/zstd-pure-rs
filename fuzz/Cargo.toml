@@ -1,0 +1,32 @@
+[package]
+name = "zstd-pure-rs-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace; not part of the published crate.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zstd-pure-rs = { path = "..", features = ["mt"] }
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "decompress"
+path = "fuzz_targets/decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false

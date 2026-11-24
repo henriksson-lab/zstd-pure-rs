@@ -13829,6 +13829,22 @@ fn zstd_endStream_buffered(
     if zcs.stream_level.is_none() {
         return ERROR(ErrorCode::InitMissing);
     }
+    // Output from an earlier flush must reach the caller before anything
+    // new is compressed into the staging buffer (upstream stays in
+    // zcss_flush until it is drained). Compressing first overwrote those
+    // bytes: corrupt frames with small output buffers.
+    if !zcs.stream_closed {
+        let rc = stream_drain(zcs, output, output_pos);
+        if ERR_isError(rc) {
+            return rc;
+        }
+        let pending = zcs.stream_out_buffer.len() - zcs.stream_out_drained;
+        if pending != 0 {
+            return pending;
+        }
+        zcs.stream_out_buffer.clear();
+        zcs.stream_out_drained = 0;
+    }
     let stream_params = zcs
         .stream_params_snapshot
         .unwrap_or_else(|| zstd_snapshot_stream_params(zcs));

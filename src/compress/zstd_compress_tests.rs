@@ -2805,7 +2805,7 @@ fn CCtx_reset_parameters_clears_every_dict_slot_via_clearAllDicts_helper() {
     cctx.dictID = 0xBE_EF_C0_DE;
     cctx.dictContentSize = 42;
     cctx.ms.as_mut().unwrap().dictContent = b"stale-match-state-dict".to_vec();
-    cctx.ms.as_mut().unwrap().dictMatchState = Some(Box::new(
+    cctx.ms.as_mut().unwrap().dictMatchState = Some(std::sync::Arc::new(
         crate::compress::match_state::ZSTD_MatchState_t::new(ZSTD_getCParams(1, u64::MAX, 0)),
     ));
     cctx.ms.as_mut().unwrap().loadedDictEnd = 17;
@@ -2829,7 +2829,7 @@ fn initLocalDict_propagates_stream_dict_into_match_state_bytes() {
         ZSTD_getCParams(1, u64::MAX, 0),
     ));
     cctx.stream_dict = b"live-stream-dict".to_vec();
-    cctx.ms.as_mut().unwrap().dictMatchState = Some(Box::new(
+    cctx.ms.as_mut().unwrap().dictMatchState = Some(std::sync::Arc::new(
         crate::compress::match_state::ZSTD_MatchState_t::new(ZSTD_getCParams(1, u64::MAX, 0)),
     ));
     cctx.ms.as_mut().unwrap().loadedDictEnd = 99;
@@ -5948,7 +5948,7 @@ fn zstd_public_api_surface_touches_every_entry_point() {
         entropy: ZSTD_entropyCTables_t::default(),
         rep: ZSTD_REP_START_VALUE,
         dedicatedDictSearch: 1,
-        matchState: crate::compress::match_state::ZSTD_MatchState_t::new(cp),
+        matchState: crate::compress::match_state::ZSTD_MatchState_t::new(cp).into(),
         customMem: ZSTD_customMem::default(),
     });
     let mut attach_params = ZSTD_CCtx_params::default();

@@ -835,7 +835,7 @@ pub struct ZSTD_MatchState_t {
 
     /// Upstream `dictMatchState`. When present, points at the loaded
     /// dictionary's match-state tables for DMS / DDSS search modes.
-    pub dictMatchState: Option<Box<ZSTD_MatchState_t>>,
+    pub dictMatchState: Option<std::sync::Arc<ZSTD_MatchState_t>>,
 
     /// Upstream `dedicatedDictSearch`. Set on attached dictionary
     /// match states whose tables use the dedicated-dictionary-search
@@ -1380,7 +1380,7 @@ mod tests {
         ms.window.lowLimit = 5;
         ms.window.dictLimit = 10;
         ms.loadedDictEnd = 50;
-        ms.dictMatchState = Some(Box::new(ZSTD_MatchState_t::new(cp)));
+        ms.dictMatchState = Some(std::sync::Arc::new(ZSTD_MatchState_t::new(cp)));
 
         assert!(ZSTD_matchState_enforceMaxDist(&mut ms, 1200, 100));
 
@@ -1430,7 +1430,7 @@ mod tests {
         let mut ms = ZSTD_MatchState_t::new(cp);
         ms.window.dictLimit = 100;
         ms.loadedDictEnd = 80;
-        ms.dictMatchState = Some(Box::new(ZSTD_MatchState_t::new(cp)));
+        ms.dictMatchState = Some(std::sync::Arc::new(ZSTD_MatchState_t::new(cp)));
 
         assert!(ZSTD_matchState_checkDictValidity(&mut ms, 150, 1000));
 
@@ -1796,7 +1796,7 @@ mod tests {
     fn matchState_dictMode_reports_dictMatchState_when_attached_with_zero_loadedDictEnd() {
         let cp = ZSTD_compressionParameters::default();
         let mut ms = ZSTD_MatchState_t::new(cp);
-        ms.dictMatchState = Some(Box::new(ZSTD_MatchState_t::new(cp)));
+        ms.dictMatchState = Some(std::sync::Arc::new(ZSTD_MatchState_t::new(cp)));
         ms.loadedDictEnd = 0;
         assert_eq!(
             ZSTD_matchState_dictMode(&ms),
@@ -1810,7 +1810,7 @@ mod tests {
         let mut ms = ZSTD_MatchState_t::new(cp);
         let mut dict_ms = ZSTD_MatchState_t::new(cp);
         dict_ms.dedicatedDictSearch = 1;
-        ms.dictMatchState = Some(Box::new(dict_ms));
+        ms.dictMatchState = Some(std::sync::Arc::new(dict_ms));
 
         assert_eq!(
             ZSTD_matchState_dictMode(&ms),
@@ -1822,7 +1822,7 @@ mod tests {
     fn matchState_dictMode_prioritizes_extDict_over_dictMatchState() {
         let cp = ZSTD_compressionParameters::default();
         let mut ms = ZSTD_MatchState_t::new(cp);
-        ms.dictMatchState = Some(Box::new(ZSTD_MatchState_t::new(cp)));
+        ms.dictMatchState = Some(std::sync::Arc::new(ZSTD_MatchState_t::new(cp)));
         ms.loadedDictEnd = 32;
         ms.window.lowLimit = 5;
         ms.window.dictLimit = 10;
@@ -1835,7 +1835,7 @@ mod tests {
         let mut ms = ZSTD_MatchState_t::new(cp);
         let mut dict_ms = ZSTD_MatchState_t::new(cp);
         dict_ms.dedicatedDictSearch = 1;
-        ms.dictMatchState = Some(Box::new(dict_ms));
+        ms.dictMatchState = Some(std::sync::Arc::new(dict_ms));
         ms.window.lowLimit = 5;
         ms.window.dictLimit = 10;
 
@@ -1914,7 +1914,7 @@ mod tests {
         ms.window.lowLimit = 25;
         ms.nextToUpdate = 400;
         ms.loadedDictEnd = 99;
-        ms.dictMatchState = Some(Box::new(ZSTD_MatchState_t::new(cp)));
+        ms.dictMatchState = Some(std::sync::Arc::new(ZSTD_MatchState_t::new(cp)));
         ms.opt.litLengthSum = 77;
         ZSTD_invalidateMatchState(&mut ms);
         // window_clear collapses dictLimit/lowLimit to nextSrc = 500.
@@ -1939,7 +1939,7 @@ mod tests {
         };
         let mut ms = ZSTD_MatchState_t::new(cp);
         ms.loadedDictEnd = 99;
-        ms.dictMatchState = Some(Box::new(ZSTD_MatchState_t::new(cp)));
+        ms.dictMatchState = Some(std::sync::Arc::new(ZSTD_MatchState_t::new(cp)));
         let src_abs = ZSTD_CURRENT_MAX + 4096;
 
         ZSTD_overflowCorrectIfNeeded(

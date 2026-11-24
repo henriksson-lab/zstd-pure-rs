@@ -632,6 +632,7 @@ pub fn listStats(table: &[u32], lastEltID: i32) -> usize {
 pub fn ZSTD_insertBt1(
     ms: &mut ZSTD_MatchState_t,
     buf: &[u8],
+    dictBase: &[u8],
     ip_abs: u32,
     iend_pos: usize,
     target: u32,
@@ -662,7 +663,7 @@ pub fn ZSTD_insertBt1(
     let mut nbCompares = 1u32 << ms.cParams.searchLog;
     let dictLimit = ms.window.dictLimit;
     let prefixStart = dictLimit.saturating_sub(ms.window.base_offset) as usize;
-    let dict = &ms.dictContent;
+    let dict = dictBase;
     let dictEnd = dict.len();
     let dictBaseOffset = ms.window.dictBase_offset;
 
@@ -958,6 +959,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     ms: &mut ZSTD_MatchState_t,
     nextToUpdate3: &mut u32,
     buf: &[u8],
+    dictBase: &[u8],
     ip_abs: u32,
     ilimit_pos: usize,
     dictMode: ZSTD_dictMode_e,
@@ -987,9 +989,8 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     let matchLow = if windowLow == 0 { 1 } else { windowLow };
     let prefixStart = dictLimit.saturating_sub(ms.window.base_offset) as usize;
     let dictBaseOffset = ms.window.dictBase_offset;
-    let extDictPtr = ms.dictContent.as_ptr();
-    let extDictEnd = ms.dictContent.len();
-    let extDict = || unsafe { core::slice::from_raw_parts(extDictPtr, extDictEnd) };
+    let extDictEnd = dictBase.len();
+    let extDict = || dictBase;
 
     let dms_ptr = if dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState {
         ms.dictMatchState
@@ -1358,6 +1359,7 @@ pub fn ZSTD_btGetAllMatches_internal(
     ms: &mut ZSTD_MatchState_t,
     nextToUpdate3: &mut u32,
     buf: &[u8],
+    dictBase: &[u8],
     ip_abs: u32,
     ihigh_pos: usize,
     rep: &[u32; ZSTD_REP_NUM],
@@ -1370,12 +1372,13 @@ pub fn ZSTD_btGetAllMatches_internal(
     if ip_abs < ms.nextToUpdate {
         return 0;
     }
-    ZSTD_updateTree_internal(ms, buf, ihigh_pos, ip_abs, mls, dictMode);
+    ZSTD_updateTree_internal(ms, buf, dictBase, ihigh_pos, ip_abs, mls, dictMode);
     ZSTD_insertBtAndGetAllMatches(
         matches,
         ms,
         nextToUpdate3,
         buf,
+        dictBase,
         ip_abs,
         ihigh_pos,
         dictMode,
@@ -1393,6 +1396,7 @@ pub fn ZSTD_btGetAllMatches_noDict(
     ms: &mut ZSTD_MatchState_t,
     nextToUpdate3: &mut u32,
     buf: &[u8],
+    dictBase: &[u8],
     ip_abs: u32,
     ihigh_pos: usize,
     rep: &[u32; ZSTD_REP_NUM],
@@ -1405,6 +1409,7 @@ pub fn ZSTD_btGetAllMatches_noDict(
         ms,
         nextToUpdate3,
         buf,
+        dictBase,
         ip_abs,
         ihigh_pos,
         rep,
@@ -1422,6 +1427,7 @@ pub fn ZSTD_btGetAllMatches_extDict(
     ms: &mut ZSTD_MatchState_t,
     nextToUpdate3: &mut u32,
     buf: &[u8],
+    dictBase: &[u8],
     ip_abs: u32,
     ihigh_pos: usize,
     rep: &[u32; ZSTD_REP_NUM],
@@ -1434,6 +1440,7 @@ pub fn ZSTD_btGetAllMatches_extDict(
         ms,
         nextToUpdate3,
         buf,
+        dictBase,
         ip_abs,
         ihigh_pos,
         rep,
@@ -1451,6 +1458,7 @@ pub fn ZSTD_btGetAllMatches_dictMatchState(
     ms: &mut ZSTD_MatchState_t,
     nextToUpdate3: &mut u32,
     buf: &[u8],
+    dictBase: &[u8],
     ip_abs: u32,
     ihigh_pos: usize,
     rep: &[u32; ZSTD_REP_NUM],
@@ -1463,6 +1471,7 @@ pub fn ZSTD_btGetAllMatches_dictMatchState(
         ms,
         nextToUpdate3,
         buf,
+        dictBase,
         ip_abs,
         ihigh_pos,
         rep,
@@ -1479,6 +1488,7 @@ pub fn GEN_ZSTD_BT_GET_ALL_MATCHES() {
         &mut [ZSTD_match_t],
         &mut ZSTD_MatchState_t,
         &mut u32,
+        &[u8],
         &[u8],
         u32,
         usize,
@@ -1508,6 +1518,7 @@ pub fn GEN_ZSTD_BT_GET_ALL_MATCHES() {
 pub fn ZSTD_updateTree_internal(
     ms: &mut ZSTD_MatchState_t,
     buf: &[u8],
+    dictBase: &[u8],
     iend_pos: usize,
     target: u32,
     mls: u32,
@@ -1518,6 +1529,7 @@ pub fn ZSTD_updateTree_internal(
         let forward = ZSTD_insertBt1(
             ms,
             buf,
+            dictBase,
             idx,
             iend_pos,
             target,
@@ -1534,7 +1546,7 @@ pub fn ZSTD_updateTree_internal(
 /// `ms.cParams.minMatch` and the no-dict code path.
 pub fn ZSTD_updateTree(ms: &mut ZSTD_MatchState_t, buf: &[u8], ip_abs: u32, iend_pos: usize) {
     let mls = ms.cParams.minMatch;
-    ZSTD_updateTree_internal(ms, buf, iend_pos, ip_abs, mls, ZSTD_dictMode_e::ZSTD_noDict);
+    ZSTD_updateTree_internal(ms, buf, &[], iend_pos, ip_abs, mls, ZSTD_dictMode_e::ZSTD_noDict);
 }
 
 /// Port of the `LIT_PRICE` macro: one-literal raw cost as `i32`.
@@ -1560,16 +1572,17 @@ fn LL_INCPRICE(litLength: u32, optPtr: &optState_t, optLevel: i32) -> i32 {
 /// window blocks. `src_pos..src_end` is the block being parsed, while
 /// `window_buf` can include prefix history before `src_pos`.
 #[allow(clippy::too_many_lines)]
-fn ZSTD_compressBlock_opt_generic_window(
+fn ZSTD_compressBlock_opt_generic(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
     window_buf: &[u8],
+    dictBase: &[u8],
     src_pos: usize,
-    src_end: usize,
     optLevel: i32,
     dictMode: ZSTD_dictMode_e,
 ) -> usize {
+    let src_end = window_buf.len();
     // Upstream keeps the optimal parser scratch in the CCtx workspace
     // while match finding mutates the surrounding match state. Mirror
     // that layout directly: the BT matcher never touches `ms.opt`.
@@ -1621,6 +1634,7 @@ fn ZSTD_compressBlock_opt_generic_window(
             ms,
             &mut nextToUpdate3,
             window_buf,
+            dictBase,
             ip_abs,
             src_end,
             rep,
@@ -1780,6 +1794,7 @@ fn ZSTD_compressBlock_opt_generic_window(
                 ms,
                 &mut nextToUpdate3,
                 window_buf,
+                dictBase,
                 inr_abs,
                 src_end,
                 &optState.priceTable[cur as usize].rep,
@@ -1882,23 +1897,6 @@ fn ZSTD_compressBlock_opt_generic_window(
     iend - anchor
 }
 
-/// Mirrors upstream's `FORCE_INLINE_TEMPLATE` declaration: each public
-/// entry (btopt/btultra/btultra2/btopt_dictMatchState/...) calls this
-/// with literal `optLevel` and `dictMode`, so `#[inline(always)]`
-/// lets LLVM constant-propagate those values, eliminating per-byte
-/// runtime branches on `optLevel == 0/1/2` and `dictMode == ...`.
-#[inline(always)]
-fn ZSTD_compressBlock_opt_generic(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut crate::compress::seq_store::SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
-    optLevel: i32,
-    dictMode: ZSTD_dictMode_e,
-) -> usize {
-    ZSTD_compressBlock_opt_generic_window(ms, seqStore, rep, src, 0, src.len(), optLevel, dictMode)
-}
-
 /// Rust-only helper: mirrors upstream's `_shortest_path:` goto block.
 /// Walks back through `priceTable` from `lastStretch` to recover the
 /// optimal stretch sequence, then emits each stretch via
@@ -1978,26 +1976,32 @@ fn goto_shortest_path(
 
 /// Port of `ZSTD_compressBlock_opt0`. Optimal parser with `optLevel=0`
 /// (btopt strategy).
+#[inline(always)]
 fn ZSTD_compressBlock_opt0(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
     dictMode: ZSTD_dictMode_e,
 ) -> usize {
-    ZSTD_compressBlock_opt_generic(ms, seqStore, rep, src, 0, dictMode)
+    ZSTD_compressBlock_opt_generic(ms, seqStore, rep, window, dictBase, istart, 0, dictMode)
 }
 
 /// Port of `ZSTD_compressBlock_opt2`. Optimal parser with `optLevel=2`
 /// (btultra strategy).
+#[inline(always)]
 fn ZSTD_compressBlock_opt2(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
     dictMode: ZSTD_dictMode_e,
 ) -> usize {
-    ZSTD_compressBlock_opt_generic(ms, seqStore, rep, src, 2, dictMode)
+    ZSTD_compressBlock_opt_generic(ms, seqStore, rep, window, dictBase, istart, 2, dictMode)
 }
 
 /// Port of `ZSTD_initStats_ultra`. First-pass compression purely to
@@ -2010,17 +2014,29 @@ fn ZSTD_initStats_ultra(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) {
     let mut tmpRep = *rep;
     debug_assert!(seqStore.sequences.is_empty());
     debug_assert_eq!(ms.window.dictLimit, ms.window.lowLimit);
     debug_assert!(ms.window.dictLimit.wrapping_sub(ms.nextToUpdate) <= 1);
 
-    let _ = ZSTD_compressBlock_opt2(ms, seqStore, &mut tmpRep, src, ZSTD_dictMode_e::ZSTD_noDict);
+    let _ = ZSTD_compressBlock_opt2(
+        ms,
+        seqStore,
+        &mut tmpRep,
+        window,
+        dictBase,
+        istart,
+        ZSTD_dictMode_e::ZSTD_noDict,
+    );
 
     ZSTD_resetSeqStore(seqStore);
-    let shift = src.len() as u32;
+    // Upstream: `window.base -= srcSize` (the block's bytes now sit at
+    // indexes past `dictLimit`), so the index of `window[0]` grows.
+    let shift = (window.len() - istart) as u32;
     ms.window.base_offset = ms.window.base_offset.wrapping_add(shift);
     ms.window.nextSrc = ms.window.nextSrc.wrapping_add(shift);
     ms.window.dictLimit = ms.window.dictLimit.wrapping_add(shift);
@@ -2028,62 +2044,17 @@ fn ZSTD_initStats_ultra(
     ms.nextToUpdate = ms.window.dictLimit;
 }
 
-/// Port of `ZSTD_compressBlock_btopt`.
+/// Port of `ZSTD_compressBlock_btopt`. Block-compressor signature: see
+/// `ZSTD_BlockCompressor_f`.
 pub fn ZSTD_compressBlock_btopt(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_opt0(ms, seqStore, rep, src, ZSTD_dictMode_e::ZSTD_noDict)
-}
-
-/// Rust-only window-buffer variant of `ZSTD_compressBlock_btopt`:
-/// dispatches to the slice-relative `_generic_window` path when
-/// `src_pos > 0` so the optimal parser can read history bytes lying
-/// before the block start.
-pub fn ZSTD_compressBlock_btopt_window(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut crate::compress::seq_store::SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    window_buf: &[u8],
-    src_pos: usize,
-    src_end: usize,
-) -> usize {
-    if src_pos == 0 {
-        return ZSTD_compressBlock_btopt(ms, seqStore, rep, &window_buf[..src_end]);
-    }
-    ZSTD_compressBlock_opt_generic_window(
-        ms,
-        seqStore,
-        rep,
-        window_buf,
-        src_pos,
-        src_end,
-        0,
-        ZSTD_dictMode_e::ZSTD_noDict,
-    )
-}
-
-/// Rust-only window-buffer variant of `ZSTD_compressBlock_btopt_extDict`.
-pub fn ZSTD_compressBlock_btopt_extDict_window(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut crate::compress::seq_store::SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    window_buf: &[u8],
-    src_pos: usize,
-    src_end: usize,
-) -> usize {
-    ZSTD_compressBlock_opt_generic_window(
-        ms,
-        seqStore,
-        rep,
-        window_buf,
-        src_pos,
-        src_end,
-        0,
-        ZSTD_dictMode_e::ZSTD_extDict,
-    )
+    ZSTD_compressBlock_opt0(ms, seqStore, rep, window, dictBase, istart, ZSTD_dictMode_e::ZSTD_noDict)
 }
 
 /// Port of `ZSTD_compressBlock_btultra`.
@@ -2091,55 +2062,11 @@ pub fn ZSTD_compressBlock_btultra(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_opt2(ms, seqStore, rep, src, ZSTD_dictMode_e::ZSTD_noDict)
-}
-
-/// Rust-only window-buffer variant of `ZSTD_compressBlock_btultra` —
-/// see `ZSTD_compressBlock_btopt_window` for the dispatch rationale.
-pub fn ZSTD_compressBlock_btultra_window(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut crate::compress::seq_store::SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    window_buf: &[u8],
-    src_pos: usize,
-    src_end: usize,
-) -> usize {
-    if src_pos == 0 {
-        return ZSTD_compressBlock_btultra(ms, seqStore, rep, &window_buf[..src_end]);
-    }
-    ZSTD_compressBlock_opt_generic_window(
-        ms,
-        seqStore,
-        rep,
-        window_buf,
-        src_pos,
-        src_end,
-        2,
-        ZSTD_dictMode_e::ZSTD_noDict,
-    )
-}
-
-/// Rust-only window-buffer variant of `ZSTD_compressBlock_btultra_extDict`.
-pub fn ZSTD_compressBlock_btultra_extDict_window(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut crate::compress::seq_store::SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    window_buf: &[u8],
-    src_pos: usize,
-    src_end: usize,
-) -> usize {
-    ZSTD_compressBlock_opt_generic_window(
-        ms,
-        seqStore,
-        rep,
-        window_buf,
-        src_pos,
-        src_end,
-        2,
-        ZSTD_dictMode_e::ZSTD_extDict,
-    )
+    ZSTD_compressBlock_opt2(ms, seqStore, rep, window, dictBase, istart, ZSTD_dictMode_e::ZSTD_noDict)
 }
 
 /// Port of `ZSTD_compressBlock_btultra2`.
@@ -2147,122 +2074,86 @@ pub fn ZSTD_compressBlock_btultra2(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    let curr = ms.window.base_offset;
+    let curr = ms.window.base_offset.wrapping_add(istart as u32);
+    let srcSize = window.len() - istart;
+    debug_assert!(srcSize <= crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX);
     if ms.opt.litLengthSum == 0
         && seqStore.sequences.is_empty()
         && ms.window.dictLimit == ms.window.lowLimit
         && curr == ms.window.dictLimit
-        && src.len() > ZSTD_PREDEF_THRESHOLD as usize
+        && srcSize > ZSTD_PREDEF_THRESHOLD as usize
     {
-        ZSTD_initStats_ultra(ms, seqStore, rep, src);
+        ZSTD_initStats_ultra(ms, seqStore, rep, window, dictBase, istart);
     }
-    ZSTD_compressBlock_opt2(ms, seqStore, rep, src, ZSTD_dictMode_e::ZSTD_noDict)
-}
-
-/// Rust-only window-buffer variant of `ZSTD_compressBlock_btultra2` —
-/// see `ZSTD_compressBlock_btopt_window` for the dispatch rationale.
-pub fn ZSTD_compressBlock_btultra2_window(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut crate::compress::seq_store::SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    window_buf: &[u8],
-    src_pos: usize,
-    src_end: usize,
-) -> usize {
-    let curr = ms.window.base_offset.wrapping_add(src_pos as u32);
-    if ms.opt.litLengthSum == 0
-        && seqStore.sequences.is_empty()
-        && ms.window.dictLimit == ms.window.lowLimit
-        && curr == ms.window.dictLimit
-        && src_end.saturating_sub(src_pos) > ZSTD_PREDEF_THRESHOLD as usize
-    {
-        ZSTD_initStats_ultra(ms, seqStore, rep, &window_buf[src_pos..src_end]);
-    }
-    ZSTD_compressBlock_opt_generic_window(
-        ms,
-        seqStore,
-        rep,
-        window_buf,
-        src_pos,
-        src_end,
-        2,
-        ZSTD_dictMode_e::ZSTD_noDict,
-    )
-}
-
-/// Rust-only window-buffer variant of `ZSTD_compressBlock_btultra2`.
-///
-/// Upstream maps the extDict `btultra2` selector to the same optLevel=2
-/// parser used by `btultra_extDict`; keep that behavior while preserving
-/// access to the bytes before `src_pos` in the streaming ring.
-pub fn ZSTD_compressBlock_btultra2_extDict_window(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut crate::compress::seq_store::SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    window_buf: &[u8],
-    src_pos: usize,
-    src_end: usize,
-) -> usize {
-    ZSTD_compressBlock_opt_generic_window(
-        ms,
-        seqStore,
-        rep,
-        window_buf,
-        src_pos,
-        src_end,
-        2,
-        ZSTD_dictMode_e::ZSTD_extDict,
-    )
+    ZSTD_compressBlock_opt2(ms, seqStore, rep, window, dictBase, istart, ZSTD_dictMode_e::ZSTD_noDict)
 }
 
 /// Port of `ZSTD_compressBlock_btopt_dictMatchState` (`zstd_opt.c:1539`).
-/// Routes through the shared optimal parser with `dictMatchState`
-/// mode selected.
 pub fn ZSTD_compressBlock_btopt_dictMatchState(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_opt0(ms, seqStore, rep, src, ZSTD_dictMode_e::ZSTD_dictMatchState)
+    ZSTD_compressBlock_opt0(
+        ms,
+        seqStore,
+        rep,
+        window,
+        dictBase,
+        istart,
+        ZSTD_dictMode_e::ZSTD_dictMatchState,
+    )
 }
 
 /// Port of `ZSTD_compressBlock_btopt_extDict` (`zstd_opt.c:1546`).
-/// Routes through the shared optimal parser with `extDict` mode
-/// selected.
 pub fn ZSTD_compressBlock_btopt_extDict(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_opt0(ms, seqStore, rep, src, ZSTD_dictMode_e::ZSTD_extDict)
+    ZSTD_compressBlock_opt0(ms, seqStore, rep, window, dictBase, istart, ZSTD_dictMode_e::ZSTD_extDict)
 }
 
 /// Port of `ZSTD_compressBlock_btultra_dictMatchState` (`zstd_opt.c:1555`).
-/// `btultra` entry for the shared optimal parser with
-/// `dictMatchState` mode selected.
 pub fn ZSTD_compressBlock_btultra_dictMatchState(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_opt2(ms, seqStore, rep, src, ZSTD_dictMode_e::ZSTD_dictMatchState)
+    ZSTD_compressBlock_opt2(
+        ms,
+        seqStore,
+        rep,
+        window,
+        dictBase,
+        istart,
+        ZSTD_dictMode_e::ZSTD_dictMatchState,
+    )
 }
 
 /// Port of `ZSTD_compressBlock_btultra_extDict` (`zstd_opt.c:1562`).
-/// `btultra` entry for the shared optimal parser with `extDict` mode
-/// selected.
 pub fn ZSTD_compressBlock_btultra_extDict(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_opt2(ms, seqStore, rep, src, ZSTD_dictMode_e::ZSTD_extDict)
+    ZSTD_compressBlock_opt2(ms, seqStore, rep, window, dictBase, istart, ZSTD_dictMode_e::ZSTD_extDict)
 }
 
 #[cfg(test)]
@@ -2822,18 +2713,8 @@ mod tests {
         let rep: [u32; ZSTD_REP_NUM] = [1, 4, 8];
         let mut matches = vec![ZSTD_match_t::default(); 16];
         let mut n3 = 0u32;
-        let n = ZSTD_btGetAllMatches_noDict(
-            &mut matches,
-            &mut ms,
-            &mut n3,
-            &data,
-            50,
-            data.len(),
-            &rep,
-            0,
-            3,
-            4,
-        );
+        let __ext = ms.dictContent.clone();
+        let n = ZSTD_btGetAllMatches_noDict(&mut matches, &mut ms, &mut n3, &data, &__ext, 50, data.len(), &rep, 0, 3, 4);
         assert_eq!(n, 0);
     }
 
@@ -2862,19 +2743,8 @@ mod tests {
         let mut matches = vec![ZSTD_match_t::default(); 32];
         let mut nextToUpdate3 = 0u32;
 
-        let n = ZSTD_insertBtAndGetAllMatches(
-            &mut matches,
-            &mut ms,
-            &mut nextToUpdate3,
-            &data,
-            ip_abs,
-            data.len(),
-            ZSTD_dictMode_e::ZSTD_noDict,
-            &rep,
-            0,
-            3,
-            4,
-        );
+        let __ext = ms.dictContent.clone();
+        let n = ZSTD_insertBtAndGetAllMatches(&mut matches, &mut ms, &mut nextToUpdate3, &data, &__ext, ip_abs, data.len(), ZSTD_dictMode_e::ZSTD_noDict, &rep, 0, 3, 4);
         // At least the repcode match should be recorded.
         assert!(n >= 1, "expected at least one match");
         assert!(matches[0].len >= 4);
@@ -2900,7 +2770,8 @@ mod tests {
                                 // walk exits immediately and insertBt1 returns positions ≥ 1.
         let data: Vec<u8> = (0..256u32).map(|i| (i & 0xFF) as u8).collect();
         let ip_abs = ms.window.base_offset.wrapping_add(100);
-        let positions = ZSTD_insertBt1(&mut ms, &data, ip_abs, data.len(), ip_abs, 4, false);
+        let __ext = ms.dictContent.clone();
+        let positions = ZSTD_insertBt1(&mut ms, &data, &__ext, ip_abs, data.len(), ip_abs, 4, false);
         assert!(positions >= 1);
         // Hash table entry for ip=100 should now be 100.
         let h = crate::compress::zstd_hashes::ZSTD_hashPtr(&data[100..], cp.hashLog, 4);
@@ -2937,7 +2808,8 @@ mod tests {
         ms.hashTable[h] = match_index;
         ms.chainTable[prev_slot] = match_index - 1; // would predict "smaller" if enabled
 
-        let positions = ZSTD_insertBt1(&mut ms, &data, curr, data.len(), curr, 4, false);
+        let __ext = ms.dictContent.clone();
+        let positions = ZSTD_insertBt1(&mut ms, &data, &__ext, curr, data.len(), curr, 4, false);
         assert!(positions >= 1);
         assert_eq!(ms.chainTable[curr_slot], 0);
         assert_eq!(ms.chainTable[curr_slot + 1], match_index);
@@ -2973,7 +2845,8 @@ mod tests {
         let h = crate::compress::zstd_hashes::ZSTD_hashPtr(&data, cp.hashLog, 4);
         ms.hashTable[h] = match_index;
 
-        let positions = ZSTD_insertBt1(&mut ms, &data, curr, data.len(), curr, 4, true);
+        let __ext = ms.dictContent.clone();
+        let positions = ZSTD_insertBt1(&mut ms, &data, &__ext, curr, data.len(), curr, 4, true);
 
         assert!(positions >= 1);
         assert_eq!(ms.chainTable[curr_slot], match_index);
@@ -3178,7 +3051,8 @@ mod tests {
         let mut rep = [1u32, 4, 8];
         let src = b"abcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh";
 
-        let last = ZSTD_compressBlock_btopt(&mut ms, &mut seqStore, &mut rep, src);
+        let __ext = ms.dictContent.clone();
+        let last = ZSTD_compressBlock_btopt(&mut ms, &mut seqStore, &mut rep, src, &__ext, 0);
 
         assert!(last < src.len(), "expected at least one match");
         assert!(!seqStore.sequences.is_empty(), "expected emitted sequences");
@@ -3210,7 +3084,8 @@ mod tests {
         let mut rep = [1u32, 4, 8];
         let src = b"abcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh";
 
-        let last = ZSTD_compressBlock_btopt(&mut ms, &mut seqStore, &mut rep, src);
+        let __ext = ms.dictContent.clone();
+        let last = ZSTD_compressBlock_btopt(&mut ms, &mut seqStore, &mut rep, src, &__ext, 0);
 
         assert!(last < src.len(), "expected at least one match");
         assert!(
@@ -3257,7 +3132,8 @@ mod tests {
         let mut rep = [1u32, 4, 8];
         let src = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-        let last = ZSTD_compressBlock_btopt(&mut ms, &mut seqStore, &mut rep, src);
+        let __ext = ms.dictContent.clone();
+        let last = ZSTD_compressBlock_btopt(&mut ms, &mut seqStore, &mut rep, src, &__ext, 0);
 
         assert!(
             last < src.len(),
@@ -3295,12 +3171,7 @@ mod tests {
         }
 
         let src = b"abcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh";
-        let variants: [fn(
-            &mut ZSTD_MatchState_t,
-            &mut SeqStore_t,
-            &mut [u32; ZSTD_REP_NUM],
-            &[u8],
-        ) -> usize; 4] = [
+        let variants: [crate::compress::zstd_compress::ZSTD_BlockCompressor_f; 4] = [
             ZSTD_compressBlock_btopt_dictMatchState,
             ZSTD_compressBlock_btopt_extDict,
             ZSTD_compressBlock_btultra_dictMatchState,
@@ -3312,7 +3183,8 @@ mod tests {
             let mut ms = build_ms(strategy);
             let mut seqStore = SeqStore_t::with_capacity(4096, ZSTD_BLOCKSIZE_MAX);
             let mut rep = [1u32, 4, 8];
-            let last = f(&mut ms, &mut seqStore, &mut rep, src);
+            let __ext = ms.dictContent.clone();
+            let last = f(&mut ms, &mut seqStore, &mut rep, src, &__ext, 0);
             assert!(last < src.len(), "variant {idx} emitted only literals");
             assert!(
                 !seqStore.sequences.is_empty(),
@@ -3349,7 +3221,8 @@ mod tests {
         let mut rep = [1u32, 4, 8];
         let src = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-        let _ = ZSTD_compressBlock_btultra2(&mut ms, &mut seq_store, &mut rep, src);
+        let __ext = ms.dictContent.clone();
+        let _ = ZSTD_compressBlock_btultra2(&mut ms, &mut seq_store, &mut rep, src, &__ext, 0);
 
         assert!(
             ms.window.dictLimit > 2048,
@@ -3385,7 +3258,7 @@ mod tests {
         let mut rep = [1u32, 4, 8];
         let src = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-        ZSTD_initStats_ultra(&mut ms, &mut seq_store, &mut rep, src);
+        ZSTD_initStats_ultra(&mut ms, &mut seq_store, &mut rep, src, &[], 0);
 
         assert!(seq_store.sequences.is_empty());
         let shifted =

@@ -824,14 +824,22 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
 /// Port of `ZSTD_compressBlock_fast`. The public no-dict entry:
 /// dispatches on `cParams.minMatch`, with dedicated dict-match-state
 /// and ext-dict siblings implemented separately below.
+///
+/// Rust block-compressor signature (all strategies): `window` is the memory
+/// upstream's `window.base` points into (`window[0]` has index
+/// `ms.window.base_offset`) and ends at the block end; the block is
+/// `window[istart..]`. `dictBase` is the memory `window.dictBase` points
+/// into (`dictBase[0]` has index `ms.window.dictBase_offset`).
 pub fn ZSTD_compressBlock_fast(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    _dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     let mml = ms.cParams.minMatch;
-    ZSTD_compressBlock_fast_noDict_generic(ms, seqStore, rep, src, 0, mml)
+    ZSTD_compressBlock_fast_noDict_generic(ms, seqStore, rep, window, istart, mml)
 }
 
 /// Port of `ZSTD_compressBlock_fast_dictMatchState`. Public entry for
@@ -841,9 +849,11 @@ pub fn ZSTD_compressBlock_fast_dictMatchState(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_fast_dictMatchState_generic(ms, seqStore, rep, src)
+    ZSTD_compressBlock_fast_dictMatchState_generic(ms, seqStore, rep, window, dictBase, istart)
 }
 
 /// Port of `ZSTD_compressBlock_fast_dictMatchState_generic`.
@@ -852,6 +862,8 @@ pub fn ZSTD_compressBlock_fast_dictMatchState_generic(
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
     src: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     let cParams = ms.cParams;
     let mls = cParams.minMatch;
@@ -860,17 +872,18 @@ pub fn ZSTD_compressBlock_fast_dictMatchState_generic(
     debug_assert!(prefixStartIndex >= ms.window.base_offset);
     let prefixStart = prefixStartIndex.wrapping_sub(ms.window.base_offset) as usize;
     let endIndex = ms.window.base_offset.wrapping_add(src.len() as u32);
-    let dms = ms
+    let dms_ref = ms
         .dictMatchState
-        .as_deref()
+        .clone()
         .expect("ZSTD_compressBlock_fast_dictMatchState requires dictMatchState");
+    let dms: &ZSTD_MatchState_t = &dms_ref;
     let dictStartIndex = dms.window.dictLimit;
     let dictEndIndex = dms.window.nextSrc;
     let dictBaseOffset = dms.window.base_offset;
     let dict = &dms.dictContent;
     let dictStart = dictStartIndex.wrapping_sub(dictBaseOffset) as usize;
     let dictIndexDelta = prefixStartIndex.wrapping_sub(dictEndIndex);
-    let istartIndex = ms.window.base_offset;
+    let istartIndex = ms.window.base_offset.wrapping_add(istart as u32);
     let dictAndPrefixLength = istartIndex
         .saturating_sub(prefixStartIndex)
         .wrapping_add(dictEndIndex.saturating_sub(dictStartIndex));
@@ -878,10 +891,10 @@ pub fn ZSTD_compressBlock_fast_dictMatchState_generic(
     let maxDistance = 1u32 << cParams.windowLog;
     debug_assert!(endIndex.wrapping_sub(prefixStartIndex) <= maxDistance);
     if ZSTD_window_hasExtDict(&ms.window) {
-        return ZSTD_compressBlock_fast_extDict_generic(ms, seqStore, rep, src);
+        return ZSTD_compressBlock_fast_extDict_generic(ms, seqStore, rep, src, dictBase, istart);
     }
-    if src.len() < HASH_READ_SIZE || stepSize == 0 {
-        return src.len();
+    if src.len() - istart < HASH_READ_SIZE || stepSize == 0 {
+        return src.len() - istart;
     }
     debug_assert!(rep[0] <= dictAndPrefixLength);
     debug_assert!(rep[1] <= dictAndPrefixLength);
@@ -896,8 +909,8 @@ pub fn ZSTD_compressBlock_fast_dictMatchState_generic(
     let ilimit = iend.saturating_sub(HASH_READ_SIZE);
     let mut offset_1 = rep[0];
     let mut offset_2 = rep[1];
-    let mut anchor = 0usize;
-    let mut ip0 = usize::from(dictAndPrefixLength == 0);
+    let mut anchor = istart;
+    let mut ip0 = istart + usize::from(dictAndPrefixLength == 0);
     let mut ip1 = ip0 + stepSize as usize;
 
     while ip1 <= ilimit {
@@ -1125,40 +1138,35 @@ pub fn ZSTD_compressBlock_fast_extDict(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_fast_extDict_generic(ms, seqStore, rep, src)
+    ZSTD_compressBlock_fast_extDict_generic(ms, seqStore, rep, window, dictBase, istart)
 }
 
-/// Port of `ZSTD_compressBlock_fast_extDict_generic`.
+/// Port of `ZSTD_compressBlock_fast_extDict_generic` (dispatch on `mls`,
+/// upstream's `ZSTD_GEN_FAST_FN(extDict, mls, 0)`).
 pub fn ZSTD_compressBlock_fast_extDict_generic(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
     src: &[u8],
-) -> usize {
-    ZSTD_compressBlock_fast_extDict_generic_with_start(ms, seqStore, rep, src, 0)
-}
-
-pub fn ZSTD_compressBlock_fast_extDict_generic_with_start(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    dictBase: &[u8],
     istart: usize,
 ) -> usize {
     match ms.cParams.minMatch {
-        5 => ZSTD_compressBlock_fast_extDict_generic_with_start_mls::<5>(
-            ms, seqStore, rep, src, istart,
+        5 => ZSTD_compressBlock_fast_extDict_generic_mls::<5>(
+            ms, seqStore, rep, src, dictBase, istart,
         ),
-        6 => ZSTD_compressBlock_fast_extDict_generic_with_start_mls::<6>(
-            ms, seqStore, rep, src, istart,
+        6 => ZSTD_compressBlock_fast_extDict_generic_mls::<6>(
+            ms, seqStore, rep, src, dictBase, istart,
         ),
-        7 => ZSTD_compressBlock_fast_extDict_generic_with_start_mls::<7>(
-            ms, seqStore, rep, src, istart,
+        7 => ZSTD_compressBlock_fast_extDict_generic_mls::<7>(
+            ms, seqStore, rep, src, dictBase, istart,
         ),
-        _ => ZSTD_compressBlock_fast_extDict_generic_with_start_mls::<4>(
-            ms, seqStore, rep, src, istart,
+        _ => ZSTD_compressBlock_fast_extDict_generic_mls::<4>(
+            ms, seqStore, rep, src, dictBase, istart,
         ),
     }
 }
@@ -1226,11 +1234,12 @@ fn ZSTD_fastHash<const MLS: u32>(src: &[u8], pos: usize, hlog: u32) -> usize {
 }
 
 #[inline(never)]
-fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
+fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
     src: &[u8],
+    dictBase: &[u8],
     istart: usize,
 ) -> usize {
     let cParams = ms.cParams;
@@ -1248,7 +1257,7 @@ fn ZSTD_compressBlock_fast_extDict_generic_with_start_mls<const MLS: u32>(
     let dictStartIndex = lowLimit;
     let prefixStartIndex = dictLimit.max(lowLimit);
     let prefixStart = prefixStartIndex.wrapping_sub(base_off) as usize;
-    let dict = &ms.dictContent;
+    let dict = dictBase;
     let dictStart = dictStartIndex.wrapping_sub(dict_base_off) as usize;
     let dictEnd = prefixStartIndex.wrapping_sub(dict_base_off) as usize;
     let iend = src.len();
@@ -1901,7 +1910,8 @@ mod tests {
         let mut rep: [u32; ZSTD_REP_NUM] = [1, 4, 8];
 
         // First pass: scan just the first half to populate the hash.
-        ZSTD_compressBlock_fast(&mut ms, &mut seqStore, &mut rep, &full[..boundary]);
+        let __ext = ms.dictContent.clone();
+        ZSTD_compressBlock_fast(&mut ms, &mut seqStore, &mut rep, &full[..boundary], &__ext, 0);
         let seqs_first = seqStore.sequences.clone();
 
         // Second pass: scan from the boundary with history.
@@ -1952,7 +1962,8 @@ mod tests {
         let mut seq = SeqStore_t::with_capacity(1024, 131072);
         let mut rep: [u32; ZSTD_REP_NUM] = [1, 4, 8];
 
-        let last_lits = ZSTD_compressBlock_fast(&mut ms, &mut seq, &mut rep, &src);
+        let __ext = ms.dictContent.clone();
+        let last_lits = ZSTD_compressBlock_fast(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
 
         assert!(
             !seq.sequences.is_empty(),
@@ -1976,12 +1987,7 @@ mod tests {
             .take(1024)
             .copied()
             .collect();
-        let variants: [fn(
-            &mut ZSTD_MatchState_t,
-            &mut SeqStore_t,
-            &mut [u32; ZSTD_REP_NUM],
-            &[u8],
-        ) -> usize; 2] = [
+        let variants: [crate::compress::zstd_compress::ZSTD_BlockCompressor_f; 2] = [
             ZSTD_compressBlock_fast_dictMatchState,
             ZSTD_compressBlock_fast_extDict,
         ];
@@ -2008,11 +2014,12 @@ mod tests {
                     &dict,
                     ZSTD_dictTableLoadMethod_e::ZSTD_dtlm_full,
                 );
-                ms.dictMatchState = Some(Box::new(dms));
+                ms.dictMatchState = Some(std::sync::Arc::new(dms));
             }
             let mut seq = SeqStore_t::with_capacity(1024, 131072);
             let mut rep = [1u32, 4, 8];
-            let last_lits = f(&mut ms, &mut seq, &mut rep, &src);
+            let __ext = ms.dictContent.clone();
+            let last_lits = f(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
             assert!(last_lits < src.len(), "variant {idx} emitted only literals");
             assert!(
                 !seq.sequences.is_empty(),
@@ -2043,13 +2050,14 @@ mod tests {
         ms.window.dictLimit = 104;
         ms.window.lowLimit = 104;
         ms.window.nextSrc = ms.window.base_offset.wrapping_add(96);
-        ms.dictMatchState = Some(Box::new(dms));
+        ms.dictMatchState = Some(std::sync::Arc::new(dms));
 
         let src: Vec<u8> = (0..96u8).map(|v| v.wrapping_mul(37)).collect();
         let mut seq = SeqStore_t::with_capacity(128, 4096);
         let mut rep = [12u32, 16, 8];
 
-        let _ = ZSTD_compressBlock_fast_dictMatchState(&mut ms, &mut seq, &mut rep, &src);
+        let __ext = ms.dictContent.clone();
+        let _ = ZSTD_compressBlock_fast_dictMatchState(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
 
         assert_eq!(rep[0], 12);
         assert_eq!(rep[1], 16);
@@ -2075,13 +2083,14 @@ mod tests {
         ms.window.dictLimit = ZSTD_WINDOW_START_INDEX;
         ms.window.lowLimit = ZSTD_WINDOW_START_INDEX;
         ms.window.nextSrc = ZSTD_WINDOW_START_INDEX + 64;
-        ms.dictMatchState = Some(Box::new(dms));
+        ms.dictMatchState = Some(std::sync::Arc::new(dms));
 
         let src = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let mut seq = SeqStore_t::with_capacity(128, 4096);
         let mut rep = [0u32, 0, 0];
 
-        let last_lits = ZSTD_compressBlock_fast_dictMatchState(&mut ms, &mut seq, &mut rep, src);
+        let __ext = ms.dictContent.clone();
+        let last_lits = ZSTD_compressBlock_fast_dictMatchState(&mut ms, &mut seq, &mut rep, src, &__ext, 0);
 
         assert!(last_lits <= src.len());
         assert_eq!(rep[0], 0);
@@ -2208,7 +2217,8 @@ mod tests {
 
         let mut seq = SeqStore_t::with_capacity(128, 4096);
         let mut rep = [1u32, 4, 8];
-        let last_lits = ZSTD_compressBlock_fast_extDict(&mut ms, &mut seq, &mut rep, &src);
+        let __ext = ms.dictContent.clone();
+        let last_lits = ZSTD_compressBlock_fast_extDict(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
 
         assert!(last_lits < src.len(), "extDict path emitted only literals");
         assert!(
@@ -2247,7 +2257,8 @@ mod tests {
 
         let mut seq = SeqStore_t::with_capacity(128, 4096);
         let mut rep = [2u32, 4, 8];
-        let _last_lits = ZSTD_compressBlock_fast_extDict(&mut ms, &mut seq, &mut rep, &src);
+        let __ext = ms.dictContent.clone();
+        let _last_lits = ZSTD_compressBlock_fast_extDict(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
 
         assert!(
             !seq.sequences
@@ -2288,7 +2299,8 @@ mod tests {
 
         let mut seq = SeqStore_t::with_capacity(128, 4096);
         let mut rep = [1u32, 4, 8];
-        let _last_lits = ZSTD_compressBlock_fast_extDict(&mut ms, &mut seq, &mut rep, &src);
+        let __ext = ms.dictContent.clone();
+        let _last_lits = ZSTD_compressBlock_fast_extDict(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
 
         assert!(
             !seq.sequences.is_empty(),

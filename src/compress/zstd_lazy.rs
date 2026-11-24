@@ -1125,12 +1125,28 @@ pub fn ZSTD_searchMax(
     dictMode: ZSTD_dictMode_e,
 ) -> usize {
     match searchMethod {
-        searchMethod_e::search_hashChain => {
-            ZSTD_HcFindBestMatch(ms, input_buf, ip, iend, offsetPtr, mls, dictMode)
-        }
+        searchMethod_e::search_hashChain => ZSTD_HcFindBestMatch(
+            ms,
+            input_buf,
+            ext_dict_buf.unwrap_or(&[]),
+            ip,
+            iend,
+            offsetPtr,
+            mls,
+            dictMode,
+        ),
         searchMethod_e::search_binaryTree => match dictMode {
             ZSTD_dictMode_e::ZSTD_dedicatedDictSearch => 0,
-            _ => ZSTD_BtFindBestMatch(ms, input_buf, ip, iend, offsetPtr, mls, dictMode),
+            _ => ZSTD_BtFindBestMatch(
+                ms,
+                input_buf,
+                ext_dict_buf.unwrap_or(&[]),
+                ip,
+                iend,
+                offsetPtr,
+                mls,
+                dictMode,
+            ),
         },
         searchMethod_e::search_rowHash => ZSTD_RowFindBestMatch(
             ms,
@@ -1283,6 +1299,7 @@ pub fn ZSTD_HcFindBestMatch_noDict(
 pub fn ZSTD_HcFindBestMatch(
     ms: &mut ZSTD_MatchState_t,
     src: &[u8],
+    dictBase: &[u8],
     ip: usize,
     iLimit: usize,
     offBase_out: &mut u32,
@@ -1301,7 +1318,7 @@ pub fn ZSTD_HcFindBestMatch(
     let dictLimit = ms.window.dictLimit;
     debug_assert!(dictLimit >= base_off);
     let prefixStart = dictLimit.wrapping_sub(base_off) as usize;
-    let dictEnd = ms.dictContent.len();
+    let dictEnd = dictBase.len();
     let curr = base_off.wrapping_add(ip as u32);
     let maxDistance = 1u32 << cParams.windowLog;
     let lowestValid = ms.window.lowLimit;
@@ -1349,7 +1366,7 @@ pub fn ZSTD_HcFindBestMatch(
         } else {
             let match_pos = matchIndex.wrapping_sub(dict_base_off) as usize;
             if unsafe {
-                (ms.dictContent.as_ptr().wrapping_add(match_pos) as *const u32).read_unaligned()
+                (dictBase.as_ptr().wrapping_add(match_pos) as *const u32).read_unaligned()
             } == unsafe { (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() }
             {
                 ZSTD_count_2segments(
@@ -1357,7 +1374,7 @@ pub fn ZSTD_HcFindBestMatch(
                     ip + 4,
                     iLimit,
                     prefixStart,
-                    &ms.dictContent,
+                    dictBase,
                     match_pos + 4,
                     dictEnd,
                 ) + 4
@@ -1711,37 +1728,6 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
     iend - anchor
 }
 
-/// Mirrors upstream's `FORCE_INLINE_TEMPLATE` declaration on
-/// `ZSTD_compressBlock_lazy_generic`: each public entry (greedy_row,
-/// lazy_row, lazy2_row, ext_*, dictMatchState_*, etc.) passes literal
-/// constants for `searchMethod` / `depth` / `dictMode`. With
-/// `#[inline(always)]`, LLVM inlines this body into each public entry
-/// and constant-propagates those values, eliminating the per-byte
-/// runtime branches on `if dictMode == …` / `if searchMethod == …`.
-/// Without this attribute the function stays as one runtime-dispatched
-/// blob (~8KB) and every per-byte iteration pays for those branches.
-#[inline(always)]
-pub fn ZSTD_compressBlock_lazy_generic(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
-    searchMethod: searchMethod_e,
-    depth: u32,
-    dictMode: ZSTD_dictMode_e,
-) -> usize {
-    ZSTD_compressBlock_lazy_generic_with_istart(
-        ms,
-        seqStore,
-        rep,
-        src,
-        0,
-        searchMethod,
-        depth,
-        dictMode,
-    )
-}
-
 /// Generic lazy/row-hash matcher with a `istart` (first byte to match
 /// from). Bytes in `src[..istart]` are treated as cross-block history
 /// (matchable but not parsed for new sequences). Mirrors upstream's
@@ -1754,11 +1740,12 @@ pub fn ZSTD_compressBlock_lazy_generic(
 /// to the window start, not the block start).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub fn ZSTD_compressBlock_lazy_generic_with_istart(
+pub fn ZSTD_compressBlock_lazy_generic(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
     src: &[u8],
+    windowDictBase: &[u8],
     istart: usize,
     searchMethod: searchMethod_e,
     depth: u32,
@@ -1832,21 +1819,8 @@ pub fn ZSTD_compressBlock_lazy_generic_with_istart(
     } else {
         0
     };
-    let extDict_ptr = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
-        ms.dictContent.as_ptr()
-    } else {
-        core::ptr::null()
-    };
-    let extDict_len = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
-        ms.dictContent.len()
-    } else {
-        0
-    };
     let extDict: &[u8] = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
-        // SAFETY: Mirrors upstream's borrowed `ms->window.dictBase`
-        // pointer. The lazy parser updates match tables only; it does
-        // not mutate or reallocate `ms.dictContent`.
-        unsafe { core::slice::from_raw_parts(extDict_ptr, extDict_len) }
+        windowDictBase
     } else {
         &[]
     };
@@ -2569,13 +2543,17 @@ pub fn ZSTD_compressBlock_greedy(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         0,
         ZSTD_dictMode_e::ZSTD_noDict,
@@ -2587,13 +2565,17 @@ pub fn ZSTD_compressBlock_lazy(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         1,
         ZSTD_dictMode_e::ZSTD_noDict,
@@ -2605,13 +2587,17 @@ pub fn ZSTD_compressBlock_lazy2(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         2,
         ZSTD_dictMode_e::ZSTD_noDict,
@@ -2624,13 +2610,17 @@ pub fn ZSTD_compressBlock_greedy_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         0,
         ZSTD_dictMode_e::ZSTD_noDict,
@@ -2643,13 +2633,17 @@ pub fn ZSTD_compressBlock_lazy_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         1,
         ZSTD_dictMode_e::ZSTD_noDict,
@@ -2662,13 +2656,17 @@ pub fn ZSTD_compressBlock_lazy2_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         2,
         ZSTD_dictMode_e::ZSTD_noDict,
@@ -2681,13 +2679,17 @@ pub fn ZSTD_compressBlock_greedy_dictMatchState_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         0,
         ZSTD_dictMode_e::ZSTD_dictMatchState,
@@ -2700,13 +2702,17 @@ pub fn ZSTD_compressBlock_lazy_dictMatchState_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         1,
         ZSTD_dictMode_e::ZSTD_dictMatchState,
@@ -2719,13 +2725,17 @@ pub fn ZSTD_compressBlock_lazy2_dictMatchState_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         2,
         ZSTD_dictMode_e::ZSTD_dictMatchState,
@@ -2738,13 +2748,17 @@ pub fn ZSTD_compressBlock_greedy_extDict_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_extDict_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         0,
     )
@@ -2756,13 +2770,17 @@ pub fn ZSTD_compressBlock_lazy_extDict_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_extDict_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         1,
     )
@@ -2774,13 +2792,17 @@ pub fn ZSTD_compressBlock_lazy2_extDict_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_extDict_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         2,
     )
@@ -2792,13 +2814,17 @@ pub fn ZSTD_compressBlock_greedy_dedicatedDictSearch(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         0,
         ZSTD_dictMode_e::ZSTD_dedicatedDictSearch,
@@ -2811,13 +2837,17 @@ pub fn ZSTD_compressBlock_lazy_dedicatedDictSearch(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         1,
         ZSTD_dictMode_e::ZSTD_dedicatedDictSearch,
@@ -2830,13 +2860,17 @@ pub fn ZSTD_compressBlock_lazy2_dedicatedDictSearch(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         2,
         ZSTD_dictMode_e::ZSTD_dedicatedDictSearch,
@@ -2849,13 +2883,17 @@ pub fn ZSTD_compressBlock_greedy_dedicatedDictSearch_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         0,
         ZSTD_dictMode_e::ZSTD_dedicatedDictSearch,
@@ -2868,13 +2906,17 @@ pub fn ZSTD_compressBlock_lazy_dedicatedDictSearch_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         1,
         ZSTD_dictMode_e::ZSTD_dedicatedDictSearch,
@@ -2887,13 +2929,17 @@ pub fn ZSTD_compressBlock_lazy2_dedicatedDictSearch_row(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_rowHash,
         2,
         ZSTD_dictMode_e::ZSTD_dedicatedDictSearch,
@@ -2906,13 +2952,17 @@ pub fn ZSTD_compressBlock_greedy_dictMatchState(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         0,
         ZSTD_dictMode_e::ZSTD_dictMatchState,
@@ -2925,13 +2975,17 @@ pub fn ZSTD_compressBlock_lazy_dictMatchState(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         1,
         ZSTD_dictMode_e::ZSTD_dictMatchState,
@@ -2944,13 +2998,17 @@ pub fn ZSTD_compressBlock_lazy2_dictMatchState(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         2,
         ZSTD_dictMode_e::ZSTD_dictMatchState,
@@ -2963,13 +3021,17 @@ pub fn ZSTD_compressBlock_btlazy2_dictMatchState(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_binaryTree,
         2,
         ZSTD_dictMode_e::ZSTD_dictMatchState,
@@ -2982,13 +3044,17 @@ pub fn ZSTD_compressBlock_greedy_extDict(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_extDict_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         0,
     )
@@ -3000,13 +3066,17 @@ pub fn ZSTD_compressBlock_lazy_extDict(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_extDict_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         1,
     )
@@ -3018,13 +3088,17 @@ pub fn ZSTD_compressBlock_lazy2_extDict(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_extDict_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_hashChain,
         2,
     )
@@ -3036,24 +3110,31 @@ pub fn ZSTD_compressBlock_btlazy2_extDict(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_extDict_generic(
         ms,
         seqStore,
         rep,
-        src,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_binaryTree,
         2,
     )
 }
 
 /// Port of `ZSTD_compressBlock_lazy_extDict_generic`.
+#[allow(clippy::too_many_arguments)]
 pub fn ZSTD_compressBlock_lazy_extDict_generic(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
     src: &[u8],
+    dictBase: &[u8],
+    istart: usize,
     searchMethod: searchMethod_e,
     depth: u32,
 ) -> usize {
@@ -3062,6 +3143,8 @@ pub fn ZSTD_compressBlock_lazy_extDict_generic(
         seqStore,
         rep,
         src,
+        dictBase,
+        istart,
         searchMethod,
         depth,
         ZSTD_dictMode_e::ZSTD_extDict,
@@ -3183,9 +3266,11 @@ pub fn ZSTD_DUBT_findBetterDictMatch(
 /// `dictMatchState`, falls back to `ZSTD_DUBT_findBetterDictMatch`
 /// against the attached dictionary tree. Writes the chosen offset
 /// code to `*offBasePtr` and returns the match length.
+#[allow(clippy::too_many_arguments)]
 pub fn ZSTD_DUBT_findBestMatch(
     ms: &mut ZSTD_MatchState_t,
     src: &[u8],
+    dictBase: &[u8],
     ip: usize,
     iLimit: usize,
     offBasePtr: &mut u32,
@@ -3237,6 +3322,7 @@ pub fn ZSTD_DUBT_findBestMatch(
         ZSTD_insertDUBT1(
             ms,
             src,
+            dictBase,
             matchIndex,
             iLimit,
             nbCandidates,
@@ -3273,9 +3359,9 @@ pub fn ZSTD_DUBT_findBestMatch(
                 ip + matchLength,
                 iLimit,
                 prefixStart,
-                &ms.dictContent,
+                dictBase,
                 dict_pos + matchLength,
-                ms.dictContent.len(),
+                dictBase.len(),
             );
         }
 
@@ -3304,7 +3390,7 @@ pub fn ZSTD_DUBT_findBestMatch(
             let dict_pos = matchIndex
                 .wrapping_sub(ms.window.dictBase_offset)
                 .wrapping_add(matchLength as u32) as usize;
-            ms.dictContent[dict_pos]
+            dictBase[dict_pos]
         } else {
             let match_pos = matchIndex
                 .wrapping_add(matchLength as u32)
@@ -3374,9 +3460,11 @@ pub fn ZSTD_DUBT_findBestMatch(
 /// Port of `ZSTD_BtFindBestMatch`. Tree-updater facade: brings the
 /// binary tree up to `ip` via `ZSTD_updateDUBT`, then defers to
 /// `ZSTD_DUBT_findBestMatch` for the actual search.
+#[allow(clippy::too_many_arguments)]
 pub fn ZSTD_BtFindBestMatch(
     ms: &mut ZSTD_MatchState_t,
     src: &[u8],
+    dictBase: &[u8],
     ip: usize,
     iLimit: usize,
     offBasePtr: &mut u32,
@@ -3388,7 +3476,7 @@ pub fn ZSTD_BtFindBestMatch(
         return 0;
     }
     ZSTD_updateDUBT(ms, src, curr, mls);
-    ZSTD_DUBT_findBestMatch(ms, src, ip, iLimit, offBasePtr, mls, dictMode)
+    ZSTD_DUBT_findBestMatch(ms, src, dictBase, ip, iLimit, offBasePtr, mls, dictMode)
 }
 
 /// Port of `ZSTD_compressBlock_btlazy2`. Binary-tree search at depth=2,
@@ -3397,44 +3485,17 @@ pub fn ZSTD_compressBlock_btlazy2(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
-    src: &[u8],
+    window: &[u8],
+    dictBase: &[u8],
+    istart: usize,
 ) -> usize {
     ZSTD_compressBlock_lazy_generic(
         ms,
         seqStore,
         rep,
-        src,
-        searchMethod_e::search_binaryTree,
-        2,
-        ZSTD_dictMode_e::ZSTD_noDict,
-    )
-}
-
-/// Cross-block-window variant of btlazy2 — caller passes
-/// `window_buf[..src_end]` as the matchable buffer (so the BT walk can
-/// reach into prior-block bytes via `ms.window`'s base_offset) and
-/// `src_pos` is the offset where the current block starts. Without
-/// this, multi-block compression at L13/L15 (btlazy2) re-trimmed `src`
-/// to just the current block, the BT walked stale prior-block
-/// matchIndex entries pointing past the trimmed slice end, the
-/// bounds checks rejected those matches and cross-block matching
-/// effectively didn't happen — visible as a 1.78× ratio on 10 MB
-/// silesia at L15 vs upstream's 3.33×.
-pub fn ZSTD_compressBlock_btlazy2_window(
-    ms: &mut ZSTD_MatchState_t,
-    seqStore: &mut SeqStore_t,
-    rep: &mut [u32; ZSTD_REP_NUM],
-    window_buf: &[u8],
-    src_pos: usize,
-    src_end: usize,
-) -> usize {
-    let block_end = &window_buf[..src_end];
-    ZSTD_compressBlock_lazy_generic_with_istart(
-        ms,
-        seqStore,
-        rep,
-        block_end,
-        src_pos,
+        window,
+        dictBase,
+        istart,
         searchMethod_e::search_binaryTree,
         2,
         ZSTD_dictMode_e::ZSTD_noDict,
@@ -3499,9 +3560,11 @@ pub fn ZSTD_updateDUBT(ms: &mut ZSTD_MatchState_t, buf: &[u8], target: u32, mls:
 ///   - `curr`: absolute position being sorted
 ///   - `iend_pos`: end offset of input (clamp for `ZSTD_count`)
 ///   - `nbCompares`, `btLow`: caller-supplied search limits
+#[allow(clippy::too_many_arguments)]
 pub fn ZSTD_insertDUBT1(
     ms: &mut ZSTD_MatchState_t,
     buf: &[u8],
+    dictBase: &[u8],
     curr: u32,
     iend_pos: usize,
     mut nbCompares: u32,
@@ -3521,9 +3584,9 @@ pub fn ZSTD_insertDUBT1(
     } else {
         curr.wrapping_sub(base_off) as usize
     };
-    let ip_buf: &[u8] = if curr_in_dict { &ms.dictContent } else { buf };
+    let ip_buf: &[u8] = if curr_in_dict { dictBase } else { buf };
     let ip_limit = if curr_in_dict {
-        ms.dictContent.len()
+        dictBase.len()
     } else {
         iend_pos
     };
@@ -3557,7 +3620,7 @@ pub fn ZSTD_insertDUBT1(
                 && matchIndex.wrapping_add(matchLength as u32) < dict_limit
             {
                 (
-                    &ms.dictContent[..],
+                    dictBase,
                     matchIndex.wrapping_sub(dict_base_off) as usize,
                 )
             } else {
@@ -3578,9 +3641,9 @@ pub fn ZSTD_insertDUBT1(
                 ip_pos + matchLength,
                 iend_pos,
                 prefixStart,
-                &ms.dictContent,
+                dictBase,
                 dict_pos + matchLength,
-                ms.dictContent.len(),
+                dictBase.len(),
             );
         }
 
@@ -3594,7 +3657,7 @@ pub fn ZSTD_insertDUBT1(
             let dict_pos = matchIndex
                 .wrapping_sub(dict_base_off)
                 .wrapping_add(matchLength as u32) as usize;
-            ms.dictContent[dict_pos]
+            dictBase[dict_pos]
         } else {
             let match_pos = matchIndex
                 .wrapping_add(matchLength as u32)
@@ -3667,7 +3730,8 @@ mod tests {
         });
         let mut seq = SeqStore_t::with_capacity(1024, 131072);
         let mut rep: [u32; ZSTD_REP_NUM] = [1, 4, 8];
-        let last_lits = ZSTD_compressBlock_greedy(&mut ms, &mut seq, &mut rep, &src);
+        let __ext = ms.dictContent.clone();
+        let last_lits = ZSTD_compressBlock_greedy(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
         assert!(!seq.sequences.is_empty(), "greedy emitted 0 sequences");
         let total = seq.literals.len() + last_lits;
         assert!(total < src.len(), "no savings: {total} vs {}", src.len());
@@ -3771,7 +3835,8 @@ mod tests {
         });
         let mut seq = SeqStore_t::with_capacity(1024, 131072);
         let mut rep: [u32; ZSTD_REP_NUM] = [1, 4, 8];
-        let last = ZSTD_compressBlock_btlazy2(&mut ms, &mut seq, &mut rep, &src);
+        let __ext = ms.dictContent.clone();
+        let last = ZSTD_compressBlock_btlazy2(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
         seq.literals.extend_from_slice(&src[src.len() - last..]);
 
         crate::compress::zstd_compress::ZSTD_seqToCodes(&mut seq);
@@ -3834,15 +3899,8 @@ mod tests {
         ms.window.lowLimit = 4;
         ms.window.dictLimit = 4;
         let src: Vec<u8> = (0..1024u32).map(|i| (i & 0xFF) as u8).collect();
-        ZSTD_insertDUBT1(
-            &mut ms,
-            &src,
-            500,
-            src.len(),
-            16,
-            4,
-            ZSTD_dictMode_e::ZSTD_noDict,
-        );
+        let __ext = ms.dictContent.clone();
+        ZSTD_insertDUBT1(&mut ms, &src, &__ext, 500, src.len(), 16, 4, ZSTD_dictMode_e::ZSTD_noDict);
         // Slots at curr=500 should end at 0 (nullified).
         let slot = (2 * (500u32 & ((1u32 << 9) - 1))) as usize;
         assert_eq!(ms.chainTable[slot], 0);
@@ -3931,23 +3989,13 @@ mod tests {
             b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
         let src = b"mnopqrstuvwxyz012345mnopqrstuvwxyz012345".to_vec();
 
-        let dict_variants: [fn(
-            &mut ZSTD_MatchState_t,
-            &mut SeqStore_t,
-            &mut [u32; ZSTD_REP_NUM],
-            &[u8],
-        ) -> usize; 4] = [
+        let dict_variants: [crate::compress::zstd_compress::ZSTD_BlockCompressor_f; 4] = [
             ZSTD_compressBlock_greedy_dictMatchState,
             ZSTD_compressBlock_lazy_dictMatchState,
             ZSTD_compressBlock_lazy2_dictMatchState,
             ZSTD_compressBlock_btlazy2_dictMatchState,
         ];
-        let ext_variants: [fn(
-            &mut ZSTD_MatchState_t,
-            &mut SeqStore_t,
-            &mut [u32; ZSTD_REP_NUM],
-            &[u8],
-        ) -> usize; 4] = [
+        let ext_variants: [crate::compress::zstd_compress::ZSTD_BlockCompressor_f; 4] = [
             ZSTD_compressBlock_greedy_extDict,
             ZSTD_compressBlock_lazy_extDict,
             ZSTD_compressBlock_lazy2_extDict,
@@ -3970,7 +4018,7 @@ mod tests {
             for pos in 0..dict.len().saturating_sub(4) {
                 let _ = ZSTD_insertAndFindFirstIndex_internal(&mut dms, &dict, pos, dms_mls, 0);
             }
-            ms.dictMatchState = Some(Box::new(dms));
+            ms.dictMatchState = Some(std::sync::Arc::new(dms));
             ms.window.base_offset = crate::compress::match_state::ZSTD_WINDOW_START_INDEX
                 .wrapping_add(dict.len() as u32);
             ms.window.dictLimit = ms.window.base_offset;
@@ -3979,7 +4027,8 @@ mod tests {
             ms.loadedDictEnd = dict.len() as u32;
             let mut seq = SeqStore_t::with_capacity(1024, 131072);
             let mut rep = [1u32, 4, 8];
-            let last_lits = f(&mut ms, &mut seq, &mut rep, &src);
+            let __ext = ms.dictContent.clone();
+            let last_lits = f(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
             assert!(
                 last_lits < src.len(),
                 "dict variant {idx} emitted only literals"
@@ -4017,7 +4066,8 @@ mod tests {
 
             let mut seq = SeqStore_t::with_capacity(1024, 131072);
             let mut rep = [1u32, 4, 8];
-            let last_lits = f(&mut ms, &mut seq, &mut rep, &src);
+            let __ext = ms.dictContent.clone();
+            let last_lits = f(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
             assert!(
                 last_lits < src.len(),
                 "ext variant {idx} emitted only literals"
@@ -4114,18 +4164,11 @@ mod tests {
         ms.window.dictLimit = ms.window.base_offset;
         ms.window.lowLimit = ms.window.base_offset;
         ms.nextToUpdate = ms.window.base_offset;
-        ms.dictMatchState = Some(Box::new(dms));
+        ms.dictMatchState = Some(std::sync::Arc::new(dms));
 
         let mut offbase = 0u32;
-        let ml = ZSTD_HcFindBestMatch(
-            &mut ms,
-            &src,
-            0,
-            src.len(),
-            &mut offbase,
-            cp.minMatch,
-            ZSTD_dictMode_e::ZSTD_dictMatchState,
-        );
+        let __ext = ms.dictContent.clone();
+        let ml = ZSTD_HcFindBestMatch(&mut ms, &src, &__ext, 0, src.len(), &mut offbase, cp.minMatch, ZSTD_dictMode_e::ZSTD_dictMatchState);
 
         assert_eq!(ml, src.len());
         assert_eq!(OFFBASE_TO_OFFSET(offbase), (dict.len() - dict_pos) as u32);
@@ -4161,15 +4204,8 @@ mod tests {
         ms.hashTable[h] = dict_base.wrapping_add(dict_pos as u32);
 
         let mut offbase = 0u32;
-        let ml = ZSTD_HcFindBestMatch(
-            &mut ms,
-            &src,
-            0,
-            src.len(),
-            &mut offbase,
-            cp.minMatch,
-            ZSTD_dictMode_e::ZSTD_extDict,
-        );
+        let __ext = ms.dictContent.clone();
+        let ml = ZSTD_HcFindBestMatch(&mut ms, &src, &__ext, 0, src.len(), &mut offbase, cp.minMatch, ZSTD_dictMode_e::ZSTD_extDict);
 
         assert_eq!(ml, src.len());
         assert_eq!(OFFBASE_TO_OFFSET(offbase), (dict.len() - dict_pos) as u32);
@@ -4190,14 +4226,8 @@ mod tests {
         let mut seq = SeqStore_t::with_capacity(1024, 131072);
         let mut rep = [1 << 20, 1 << 19, 8];
 
-        let last = ZSTD_compressBlock_lazy_extDict_generic(
-            &mut ms,
-            &mut seq,
-            &mut rep,
-            &src,
-            searchMethod_e::search_hashChain,
-            1,
-        );
+        let __ext = ms.dictContent.clone();
+        let last = ZSTD_compressBlock_lazy_extDict_generic(&mut ms, &mut seq, &mut rep, &src, &__ext, 0, searchMethod_e::search_hashChain, 1);
 
         assert!(last <= src.len());
         assert_eq!(rep[0], 1 << 20);
@@ -4278,15 +4308,8 @@ mod tests {
         ms.chainTable[curr_slot] = match_index;
 
         let prefix = b"AAAAAAAAAAAAAAAA";
-        ZSTD_insertDUBT1(
-            &mut ms,
-            prefix,
-            curr,
-            prefix.len(),
-            1,
-            dict_base,
-            ZSTD_dictMode_e::ZSTD_extDict,
-        );
+        let __ext = ms.dictContent.clone();
+        ZSTD_insertDUBT1(&mut ms, prefix, &__ext, curr, prefix.len(), 1, dict_base, ZSTD_dictMode_e::ZSTD_extDict);
 
         assert_eq!(ms.chainTable[curr_slot], match_index);
         assert_eq!(ms.chainTable[curr_slot + 1], 0);
@@ -4343,7 +4366,8 @@ mod tests {
         let mut seq = SeqStore_t::with_capacity(1024, src.len());
         let mut rep = [1u32, 4, 8];
 
-        let last = ZSTD_compressBlock_btlazy2(&mut ms, &mut seq, &mut rep, &src);
+        let __ext = ms.dictContent.clone();
+        let last = ZSTD_compressBlock_btlazy2(&mut ms, &mut seq, &mut rep, &src, &__ext, 0);
 
         assert_eq!(last, src.len());
         assert!(seq.sequences.is_empty());

@@ -66,6 +66,9 @@ pub struct ZSTD_FrameHeader {
     pub _reserved2: u32,
 }
 
+/// Upstream `ZSTD_NO_FORWARD_PROGRESS_MAX`.
+pub const ZSTD_NO_FORWARD_PROGRESS_MAX: i32 = 16;
+
 /// Port of `ZSTD_dStreamStage` (`zstd_decompress_internal.h:94`). The
 /// streaming-decoder's ingest sub-stage, distinct from `ZSTD_dStage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -623,9 +626,11 @@ mod tests {
     fn zstd_dctx_reset_clears_streaming_state() {
         use crate::decompress::zstd_decompress_block::ZSTD_DCtx;
         let mut dctx = ZSTD_DCtx::new();
-        dctx.stream_in_buffer.extend_from_slice(b"pending");
+        dctx.streamStage = ZSTD_dStreamStage::zdss_load;
+        dctx.noForwardProgress = 2;
         ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only);
-        assert!(dctx.stream_in_buffer.is_empty());
+        assert_eq!(dctx.streamStage, ZSTD_dStreamStage::zdss_init);
+        assert_eq!(dctx.noForwardProgress, 0);
     }
 
     #[test]
@@ -1497,30 +1502,6 @@ mod tests {
     }
 
     #[test]
-    fn decompressStream_with_pending_output_and_full_dst_preserves_input_pos() {
-        let mut dctx = ZSTD_DCtx::new();
-        ZSTD_initDStream(&mut dctx);
-        dctx.stream_out_buffer = b"pending-output".to_vec();
-        dctx.stream_out_drained = 0;
-
-        let mut out = [];
-        let mut out_pos = 0usize;
-        let mut in_pos = 3usize;
-        let rc = ZSTD_decompressStream(
-            &mut dctx,
-            &mut out,
-            &mut out_pos,
-            b"abc-new-input",
-            &mut in_pos,
-        );
-
-        assert_eq!(rc, dctx.stream_out_buffer.len());
-        assert_eq!(out_pos, 0);
-        assert_eq!(in_pos, 3);
-        assert!(dctx.stream_in_buffer.is_empty());
-    }
-
-    #[test]
     fn decompressStream_unknown_fcs_uses_caller_capacity_not_frame_bound() {
         use crate::common::error::ERR_isError;
 
@@ -1539,19 +1520,22 @@ mod tests {
             "err: {}",
             crate::common::error::ERR_getErrorName(rc)
         );
-        assert_eq!(in_pos, frame.len());
+        // Upstream holds back the frame's last byte until output is flushed.
+        assert_eq!(rc, 1);
+        assert_eq!(in_pos, frame.len() - 1);
         assert_eq!(out_pos, tiny.len());
         assert_eq!(&tiny, &payload[..tiny.len()]);
 
         let mut out = [0u8; 32];
         let mut out_pos = 0usize;
-        let mut empty_pos = 0usize;
-        let rc = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &[], &mut empty_pos);
+        let rc = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &frame, &mut in_pos);
         assert!(
             !ERR_isError(rc),
             "err: {}",
             crate::common::error::ERR_getErrorName(rc)
         );
+        assert_eq!(rc, 0);
+        assert_eq!(in_pos, frame.len());
         assert_eq!(&out[..out_pos], &payload[tiny.len()..]);
     }
 
@@ -1575,7 +1559,13 @@ mod tests {
         let mut out = vec![0u8; src.len() + 64];
         let mut in_pos = 0usize;
         let mut out_pos = 0usize;
-        let _ = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &framed, &mut in_pos);
+        let _ = ZSTD_decompressStream(
+            &mut dctx,
+            &mut out,
+            &mut out_pos,
+            &framed[..framed.len() / 2],
+            &mut in_pos,
+        );
 
         // reset_parameters alone: rejected mid-stream.
         let rc = ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_parameters);
@@ -1598,7 +1588,13 @@ mod tests {
         let mut out = vec![0u8; src.len() + 64];
         let mut in_pos = 0usize;
         let mut out_pos = 0usize;
-        let _ = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &framed, &mut in_pos);
+        let _ = ZSTD_decompressStream(
+            &mut dctx,
+            &mut out,
+            &mut out_pos,
+            &framed[..framed.len() / 2],
+            &mut in_pos,
+        );
         assert_eq!(
             ZSTD_DCtx_reset(
                 &mut dctx,
@@ -1687,7 +1683,13 @@ mod tests {
             let mut out = vec![0u8; src.len() + 64];
             let mut in_pos = 0usize;
             let mut out_pos = 0usize;
-            let _ = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &framed, &mut in_pos);
+            let _ = ZSTD_decompressStream(
+                &mut dctx,
+                &mut out,
+                &mut out_pos,
+                &framed[..framed.len() / 2],
+                &mut in_pos,
+            );
             let rc = ZSTD_DCtx_setParameter(
                 &mut dctx,
                 ZSTD_dParameter::ZSTD_d_format,
@@ -1704,7 +1706,13 @@ mod tests {
             let mut out = vec![0u8; src.len() + 64];
             let mut in_pos = 0usize;
             let mut out_pos = 0usize;
-            let _ = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &framed, &mut in_pos);
+            let _ = ZSTD_decompressStream(
+                &mut dctx,
+                &mut out,
+                &mut out_pos,
+                &framed[..framed.len() / 2],
+                &mut in_pos,
+            );
             let rc = ZSTD_DCtx_setMaxWindowSize(&mut dctx, 1 << 20);
             assert!(ERR_isError(rc));
             assert_eq!(ERR_getErrorCode(rc), ErrorCode::StageWrong);
@@ -1736,7 +1744,13 @@ mod tests {
             let mut out = vec![0u8; src.len() + 64];
             let mut in_pos = 0usize;
             let mut out_pos = 0usize;
-            let _ = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &framed, &mut in_pos);
+            let _ = ZSTD_decompressStream(
+                &mut dctx,
+                &mut out,
+                &mut out_pos,
+                &framed[..framed.len() / 2],
+                &mut in_pos,
+            );
             let rc = ZSTD_DCtx_loadDictionary(&mut dctx, &dict);
             assert!(ERR_isError(rc));
             assert_eq!(ERR_getErrorCode(rc), ErrorCode::StageWrong);
@@ -1749,7 +1763,13 @@ mod tests {
             let mut out = vec![0u8; src.len() + 64];
             let mut in_pos = 0usize;
             let mut out_pos = 0usize;
-            let _ = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &framed, &mut in_pos);
+            let _ = ZSTD_decompressStream(
+                &mut dctx,
+                &mut out,
+                &mut out_pos,
+                &framed[..framed.len() / 2],
+                &mut in_pos,
+            );
             let rc = ZSTD_DCtx_refPrefix(&mut dctx, &dict);
             assert!(ERR_isError(rc));
             assert_eq!(ERR_getErrorCode(rc), ErrorCode::StageWrong);
@@ -2602,7 +2622,12 @@ mod tests {
             &[0x28, 0xB5],
             &mut in_pos,
         );
-        assert_eq!(rc, ZSTD_startingInputLength(dctx.format) - 2);
+        // Upstream hint: remaining minimum header bytes + next block header.
+        assert_eq!(
+            rc,
+            ZSTD_FRAMEHEADERSIZE_MIN(dctx.format) - 2
+                + crate::decompress::zstd_decompress_block::ZSTD_blockHeaderSize
+        );
         assert_eq!(in_pos, 2);
         assert_eq!(out_pos, 0);
     }
@@ -2992,8 +3017,8 @@ mod tests {
         };
 
         let mut dctx = ZSTD_DCtx::default();
-        dctx.stream_in_buffer.reserve(128);
-        dctx.stream_out_buffer.reserve(128);
+        dctx.stream_in_buffer = vec![0u8; 128];
+        dctx.outBuffSize = 128;
         assert_eq!(ZSTD_DCtx_isOverflow(&dctx, 16, 16), 1);
         ZSTD_DCtx_updateOversizedDuration(&mut dctx, 16, 16);
         assert_eq!(dctx.oversizedDuration, 1);
@@ -3025,14 +3050,24 @@ mod tests {
         let mut op = 0usize;
         while ip < frame.len() {
             let chunk = ZSTD_nextSrcSizeToDecompress(&zds);
-            let rc =
-                ZSTD_decompressContinueStream(&mut zds, &mut out, &mut op, &frame[ip..ip + chunk]);
+            let rc = ZSTD_decompressContinueStream(
+                &mut zds,
+                &mut out,
+                &mut op,
+                &frame[ip..ip + chunk],
+                chunk,
+            );
             assert!(
                 !crate::common::error::ERR_isError(rc),
                 "continue stream failed at ip={ip}: {}",
                 crate::common::error::ERR_getErrorName(rc)
             );
             ip += chunk;
+            if zds.streamStage == ZSTD_dStreamStage::zdss_flush {
+                let n = zds.outEnd - zds.outStart;
+                out[op..op + n].copy_from_slice(&zds.historyBuffer[zds.outStart..zds.outEnd]);
+                op += n;
+            }
         }
         assert_eq!(&out[..op], payload);
     }
@@ -3211,26 +3246,20 @@ mod tests {
 
     #[test]
     fn resetDStream_clears_streaming_state_and_returns_next_hint() {
-        // Contract:
-        //   - clears stream_in_buffer, stream_out_buffer, drain cursor
-        //   - returns `ZSTD_startingInputLength(format)` — the number
-        //     of bytes needed to query the next frame header
-        //     (5 for regular zstd1, 1 for magicless)
-        // Preserves stream_dict (that's session-level state on the DCtx).
+        // Upstream `ZSTD_DCtx_reset(session_only)`: stream stage back to
+        // `zdss_init`, no-progress counter cleared, returns
+        // `ZSTD_startingInputLength(format)`. The dictionary survives.
         use crate::decompress::zstd_decompress_block::ZSTD_DCtx;
         let mut dctx = ZSTD_DCtx::new();
-        dctx.stream_in_buffer.extend_from_slice(b"pending-in");
-        dctx.stream_out_buffer.extend_from_slice(b"pending-out");
-        dctx.stream_out_drained = 4;
+        dctx.streamStage = ZSTD_dStreamStage::zdss_flush;
+        dctx.noForwardProgress = 3;
         dctx.stream_dict = b"sticky-dict".to_vec();
 
         let hint = ZSTD_resetDStream(&mut dctx);
         assert_eq!(hint, ZSTD_startingInputLength(ZSTD_format_e::ZSTD_f_zstd1));
         assert_eq!(hint, 5);
-        assert!(dctx.stream_in_buffer.is_empty());
-        assert!(dctx.stream_out_buffer.is_empty());
-        assert_eq!(dctx.stream_out_drained, 0);
-        // Dict survives the reset.
+        assert_eq!(dctx.streamStage, ZSTD_dStreamStage::zdss_init);
+        assert_eq!(dctx.noForwardProgress, 0);
         assert_eq!(dctx.stream_dict, b"sticky-dict");
     }
 
@@ -4348,7 +4377,7 @@ mod tests {
     }
 
     #[test]
-    fn decompressStream_decodes_buffered_concatenated_frames_in_one_call() {
+    fn decompressStream_stops_at_each_frame_boundary() {
         let first = b"streaming-first-frame ".repeat(16);
         let second = b"streaming-second-frame ".repeat(16);
         let mut f1 = vec![0u8; 4096];
@@ -4374,10 +4403,16 @@ mod tests {
             "stream decode failed: {}",
             crate::common::error::ERR_getErrorName(hint)
         );
+        // Upstream decodes at most one frame per call and leaves the input
+        // position on the frame boundary.
+        assert_eq!(hint, 0);
+        assert_eq!(in_pos, n1);
+        assert_eq!(&out[..out_pos], first.as_slice());
+
+        let hint = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &stream, &mut in_pos);
         assert_eq!(hint, 0);
         assert_eq!(in_pos, stream.len());
         assert_eq!(out_pos, first.len() + second.len());
-        assert_eq!(&out[..first.len()], first.as_slice());
         assert_eq!(&out[first.len()..out_pos], second.as_slice());
     }
 
@@ -4408,8 +4443,9 @@ mod tests {
             );
             assert!(!crate::common::error::ERR_isError(hint));
             decoded.extend_from_slice(&chunk[..output_pos]);
-            assert!(dctx.stream_out_buffer.capacity() <= ZSTD_BLOCKSIZE_MAX);
             assert!(dctx.stream_in_buffer.capacity() <= ZSTD_BLOCKSIZE_MAX);
+            // Output staging is the window-bounded history, not the frame.
+            assert!(dctx.historyBuffer.capacity() < source.len());
             if hint == 0 && input_pos == frame.len() {
                 break;
             }
@@ -6652,19 +6688,21 @@ pub fn ZSTD_freeDStream(zds: Option<Box<ZSTD_DStream>>) -> usize {
 /// `cctx_is_in_init_stage`.
 #[inline]
 fn dctx_is_in_init_stage(dctx: &ZSTD_DCtx) -> bool {
-    dctx.stream_in_buffer.is_empty()
-        && dctx.stream_out_buffer.is_empty()
-        && dctx.stream_out_drained == 0
-        && !dctx.stream_active
+    dctx.streamStage == ZSTD_dStreamStage::zdss_init
 }
 
 fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
-    dctx.stream_in_buffer.clear();
-    dctx.stream_out_buffer.clear();
-    dctx.stream_out_drained = 0;
-    dctx.stream_active = false;
+    dctx.streamStage = ZSTD_dStreamStage::zdss_init;
+    dctx.noForwardProgress = 0;
     dctx.stream_regular_frame_started = false;
     dctx.oversizedDuration = 0;
+    ZSTD_DCtx_resetFrameState(dctx);
+}
+
+/// Rust-only helper: clears the per-frame decoder state that upstream
+/// re-initializes through `ZSTD_decompressBegin` at each frame, without
+/// touching the dictionary (kept in DCtx fields in this port).
+fn ZSTD_DCtx_resetFrameState(dctx: &mut ZSTD_DCtx) {
     dctx.isFrameDecompression = 1;
     dctx.expected = ZSTD_startingInputLength(dctx.format);
     dctx.stage = ZSTD_dStage::ZSTDds_getFrameHeaderSize;
@@ -7012,7 +7050,7 @@ pub fn ZSTD_sizeof_DCtx(dctx: &ZSTD_DCtx) -> usize {
         + dctx.MLTable.capacity()
             * core::mem::size_of::<crate::decompress::zstd_decompress_block::ZSTD_seqSymbol>()
         + dctx.stream_in_buffer.capacity()
-        + dctx.stream_out_buffer.capacity()
+        + dctx.historyBuffer.capacity()
         + dctx.stream_dict.capacity()
 }
 
@@ -8589,10 +8627,9 @@ pub fn ZSTD_DCtx_isOverflow(
     neededInBuffSize: usize,
     neededOutBuffSize: usize,
 ) -> i32 {
-    let retained = zds.stream_in_buffer.capacity() + zds.stream_out_buffer.capacity();
-    let needed = (neededInBuffSize + neededOutBuffSize)
-        * crate::common::zstd_internal::ZSTD_WORKSPACETOOLARGE_FACTOR;
-    (retained >= needed) as i32
+    ((zds.stream_in_buffer.len() + zds.outBuffSize)
+        >= (neededInBuffSize + neededOutBuffSize)
+            * crate::common::zstd_internal::ZSTD_WORKSPACETOOLARGE_FACTOR) as i32
 }
 
 /// Port of `ZSTD_DCtx_updateOversizedDuration`.
@@ -8608,6 +8645,12 @@ pub fn ZSTD_DCtx_updateOversizedDuration(
     }
 }
 
+/// Port of `ZSTD_DCtx_isOversizedTooLong`.
+pub fn ZSTD_DCtx_isOversizedTooLong(zds: &ZSTD_DCtx) -> i32 {
+    (zds.oversizedDuration >= crate::common::zstd_internal::ZSTD_WORKSPACETOOLARGE_MAXDURATION)
+        as i32
+}
+
 /// Port of `ZSTD_checkOutBuffer`. The stable-output-buffer mode isn't
 /// exposed by this Rust port yet, so every output buffer is accepted.
 #[inline]
@@ -8615,26 +8658,52 @@ pub fn ZSTD_checkOutBuffer(_zds: &ZSTD_DCtx, _output: &[u8], _output_pos: usize)
     0
 }
 
-/// Port of `ZSTD_decompressContinueStream`, adapted to Rust slices.
-/// It calls the legacy `ZSTD_decompressContinue` transition and
-/// advances `output_pos` by the decoded byte count.
+/// Port of `ZSTD_decompressContinueStream` (buffered output mode; the
+/// stable-output mode is not supported). Upstream's `outBuff` ring is the
+/// rolling `historyBuffer` here, so `outStart..outEnd` indexes into it.
+/// `src` may be shorter than `srcSize` for skippable-frame content, which
+/// upstream passes without reading (see `zdss_load`).
 pub fn ZSTD_decompressContinueStream(
     zds: &mut ZSTD_DCtx,
-    output: &mut [u8],
-    output_pos: &mut usize,
+    _output: &mut [u8],
+    _op: &mut usize,
     src: &[u8],
+    srcSize: usize,
 ) -> usize {
-    let dstSize = if ZSTD_isSkipFrame(zds) != 0 {
+    let isSkipFrame = ZSTD_isSkipFrame(zds) != 0;
+    let decodedSize = if isSkipFrame {
+        let rc = ZSTD_decompressContinue_skipFrame(zds, srcSize);
+        if crate::common::error::ERR_isError(rc) {
+            return rc;
+        }
         0
     } else {
-        output.len() - *output_pos
+        match ZSTD_decompressContinue_into_history(zds, &src[..srcSize]) {
+            Ok(produced) => produced.len(),
+            Err(error) => return error,
+        }
     };
-    let decodedSize =
-        ZSTD_decompressContinue(zds, &mut output[*output_pos..*output_pos + dstSize], src);
-    if crate::common::error::ERR_isError(decodedSize) {
-        return decodedSize;
+    if decodedSize == 0 && !isSkipFrame {
+        zds.streamStage = ZSTD_dStreamStage::zdss_read;
+    } else {
+        zds.outEnd = zds.historyBuffer.len();
+        zds.outStart = zds.outEnd - decodedSize;
+        zds.streamStage = ZSTD_dStreamStage::zdss_flush;
     }
-    *output_pos += decodedSize;
+    0
+}
+
+/// Rust-only helper: the `ZSTDds_skipFrame` transition of
+/// `ZSTD_decompressContinue`, taking only the content size. Upstream
+/// passes `inBuff` with the full skippable size and never reads it; a
+/// Rust slice of that length would mean buffering the whole frame.
+fn ZSTD_decompressContinue_skipFrame(dctx: &mut ZSTD_DCtx, srcSize: usize) -> usize {
+    if dctx.stage != ZSTD_dStage::ZSTDds_skipFrame || srcSize != dctx.expected {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    }
+    dctx.processedCSize = dctx.processedCSize.wrapping_add(srcSize as u64);
+    dctx.expected = 0;
+    dctx.stage = ZSTD_dStage::ZSTDds_getFrameHeaderSize;
     0
 }
 
@@ -8665,11 +8734,13 @@ fn ZSTD_restoreStreamingDictAtFrameBoundary(zds: &mut ZSTD_DCtx) -> usize {
     }
 }
 
-/// Port of `ZSTD_decompressStream`. Input is staged only until the next
-/// exact chunk requested by the translated block decoder is available.
-/// Decoded output is retained at most one block at a time while the rolling
-/// history stays bounded by the frame window. In particular, neither buffer
-/// grows with the complete compressed or decompressed frame.
+/// Port of `ZSTD_decompressStream` (`zstd_decompress.c`), with
+/// `ZSTD_inBuffer`/`ZSTD_outBuffer` unpacked into slices plus positions.
+///
+/// Rust divergences: no legacy-format or stable-output-buffer support,
+/// no `refMultipleDDicts` lookup, and the frame header is consumed through
+/// `ZSTD_decompressContinue`'s header stages because this port keeps the
+/// active dictionary in DCtx fields rather than behind a `ZSTD_DDict*`.
 pub fn ZSTD_decompressStream(
     zds: &mut ZSTD_DCtx,
     output: &mut [u8],
@@ -8677,115 +8748,318 @@ pub fn ZSTD_decompressStream(
     input: &[u8],
     input_pos: &mut usize,
 ) -> usize {
-    if *output_pos > output.len() {
-        return ERROR(ErrorCode::DstSizeTooSmall);
-    }
+    use crate::common::error::ERR_isError;
+    use crate::common::zstd_internal::ZSTD_limitCopy;
+    use crate::decompress::zstd_decompress_block::ZSTD_blockHeaderSize;
+
     if *input_pos > input.len() {
         return ERROR(ErrorCode::SrcSizeWrong);
     }
-    if zds.stream_out_drained > zds.stream_out_buffer.len() {
-        return ERROR(ErrorCode::Generic);
+    if *output_pos > output.len() {
+        return ERROR(ErrorCode::DstSizeTooSmall);
+    }
+    let istart = *input_pos;
+    let iend = input.len();
+    let mut ip = istart;
+    let ostart = *output_pos;
+    let oend = output.len();
+    let mut op = ostart;
+    let mut someMoreWork = true;
+
+    let rc = ZSTD_checkOutBuffer(zds, output, *output_pos);
+    if ERR_isError(rc) {
+        return rc;
     }
 
-    loop {
-        // Drain the at-most-one-block output staged by the prior step.
-        let avail = output.len() - *output_pos;
-        let pending = zds.stream_out_buffer.len() - zds.stream_out_drained;
-        let n = avail.min(pending);
-        if n > 0 {
-            output[*output_pos..*output_pos + n].copy_from_slice(
-                &zds.stream_out_buffer[zds.stream_out_drained..zds.stream_out_drained + n],
-            );
-            zds.stream_out_drained += n;
-            *output_pos += n;
-        }
-        let pending = zds.stream_out_buffer.len() - zds.stream_out_drained;
-        if pending > 0 {
-            return pending.max(1);
-        }
-        zds.stream_out_buffer.clear();
-        zds.stream_out_drained = 0;
-
-        let mut expected = ZSTD_nextSrcSizeToDecompress(zds);
-        if expected == 0 {
-            let result = ZSTD_restoreStreamingDictAtFrameBoundary(zds);
-            if crate::common::error::ERR_isError(result) {
-                return result;
+    while someMoreWork {
+        match zds.streamStage {
+            ZSTD_dStreamStage::zdss_init => {
+                // Rust: the per-frame decoder state lives in the DCtx, so a
+                // finished frame is reset here and a persistent dictionary
+                // re-applied (upstream does this via
+                // `ZSTD_decompressBegin_usingDDict` in `zdss_loadHeader`).
+                if ZSTD_nextSrcSizeToDecompress(zds) == 0 {
+                    let rc = ZSTD_restoreStreamingDictAtFrameBoundary(zds);
+                    if ERR_isError(rc) {
+                        return rc;
+                    }
+                    ZSTD_DCtx_resetFrameState(zds);
+                }
+                zds.streamStage = ZSTD_dStreamStage::zdss_loadHeader;
+                zds.lhSize = 0;
+                zds.inPos = 0;
+                zds.outStart = 0;
+                zds.outEnd = 0;
+                zds.hostageByte = 0;
+                // fall through to zdss_loadHeader
             }
-            if *input_pos == input.len() && zds.stream_in_buffer.is_empty() {
-                return 0;
+
+            ZSTD_dStreamStage::zdss_loadHeader => {
+                let hSize = ZSTD_getFrameHeader_advanced(
+                    &mut zds.fParams,
+                    &zds.headerBuffer[..zds.lhSize],
+                    zds.format,
+                );
+                if ERR_isError(hSize) {
+                    return hSize;
+                }
+                if hSize != 0 {
+                    // need more input
+                    let toLoad = hSize - zds.lhSize;
+                    let remainingInput = iend - ip;
+                    if toLoad > remainingInput {
+                        // not enough input to load full header
+                        if remainingInput > 0 {
+                            zds.headerBuffer[zds.lhSize..zds.lhSize + remainingInput]
+                                .copy_from_slice(&input[ip..iend]);
+                            zds.lhSize += remainingInput;
+                        }
+                        *input_pos = input.len();
+                        // check first few bytes
+                        let rc = ZSTD_getFrameHeader_advanced(
+                            &mut zds.fParams,
+                            &zds.headerBuffer[..zds.lhSize],
+                            zds.format,
+                        );
+                        if ERR_isError(rc) {
+                            return rc;
+                        }
+                        // return hint input size: remaining header bytes + next block header
+                        return (ZSTD_FRAMEHEADERSIZE_MIN(zds.format).max(hSize) - zds.lhSize)
+                            + ZSTD_blockHeaderSize;
+                    }
+                    zds.headerBuffer[zds.lhSize..hSize].copy_from_slice(&input[ip..ip + toLoad]);
+                    zds.lhSize = hSize;
+                    ip += toLoad;
+                    continue;
+                }
+
+                // check for single-pass mode opportunity
+                if zds.fParams.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN
+                    && zds.fParams.frameType != ZSTD_FrameType_e::ZSTD_skippableFrame
+                    && (oend - op) as u64 >= zds.fParams.frameContentSize
+                {
+                    let cSize =
+                        ZSTD_findFrameCompressedSize_advanced(&input[istart..iend], zds.format);
+                    if cSize <= iend - istart {
+                        // shortcut : using single-pass mode. Upstream calls
+                        // `ZSTD_decompress_usingDDict(zds, .., ZSTD_getDDict(zds))`;
+                        // here the DCtx's own dictionary state plays that role.
+                        let mut rep =
+                            crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default();
+                        let mut xxh = crate::common::xxhash::XXH64_state_t::default();
+                        let decompressedSize = ZSTD_decompressDCtx_withState(
+                            zds,
+                            &mut rep,
+                            &mut xxh,
+                            &mut output[op..oend],
+                            &input[istart..istart + cSize],
+                        );
+                        if ERR_isError(decompressedSize) {
+                            return decompressedSize;
+                        }
+                        ip = istart + cSize;
+                        op += decompressedSize;
+                        zds.expected = 0;
+                        zds.streamStage = ZSTD_dStreamStage::zdss_init;
+                        someMoreWork = false;
+                        continue;
+                    }
+                }
+
+                // Consume header (see ZSTDds_decodeFrameHeader). Rust: fed
+                // through `ZSTD_decompressContinue`'s header stages, which
+                // also handle skippable headers and the window limit.
+                let header = zds.headerBuffer;
+                let lhSize = zds.lhSize;
+                let first = ZSTD_startingInputLength(zds.format);
+                let rc = ZSTD_decompressContinue(zds, &mut [], &header[..first]);
+                if ERR_isError(rc) {
+                    return rc;
+                }
+                if lhSize > first {
+                    let rc = ZSTD_decompressContinue(zds, &mut [], &header[first..lhSize]);
+                    if ERR_isError(rc) {
+                        return rc;
+                    }
+                }
+
+                // control buffer memory usage
+                zds.fParams.windowSize = zds
+                    .fParams
+                    .windowSize
+                    .max(1u64 << ZSTD_WINDOWLOG_ABSOLUTEMIN);
+                if zds.fParams.windowSize > zds.d_maxWindowSize {
+                    return ERROR(ErrorCode::FrameParameterWindowTooLarge);
+                }
+
+                // Adapt buffer sizes to frame header instructions
+                {
+                    let neededInBuffSize = (zds.fParams.blockSizeMax as usize).max(4);
+                    let neededOutBuffSize = ZSTD_decodingBufferSize_internal(
+                        zds.fParams.windowSize,
+                        zds.fParams.frameContentSize,
+                        zds.fParams.blockSizeMax as usize,
+                    );
+                    ZSTD_DCtx_updateOversizedDuration(zds, neededInBuffSize, neededOutBuffSize);
+                    let tooSmall = zds.stream_in_buffer.len() < neededInBuffSize
+                        || zds.outBuffSize < neededOutBuffSize;
+                    let tooLarge = ZSTD_DCtx_isOversizedTooLong(zds) != 0;
+                    if tooSmall || tooLarge {
+                        zds.stream_in_buffer = vec![0u8; neededInBuffSize];
+                        zds.outBuffSize = neededOutBuffSize;
+                    }
+                }
+                zds.streamStage = ZSTD_dStreamStage::zdss_read;
+                // fall through to zdss_read
             }
-            expected = ZSTD_resetDStream(zds);
-            if crate::common::error::ERR_isError(expected) {
-                return expected;
+
+            ZSTD_dStreamStage::zdss_read => {
+                let neededInSize = ZSTD_nextSrcSizeToDecompressWithInputSize(zds, iend - ip);
+                if neededInSize == 0 {
+                    // end of frame
+                    zds.streamStage = ZSTD_dStreamStage::zdss_init;
+                    someMoreWork = false;
+                    continue;
+                }
+                if iend - ip >= neededInSize {
+                    // decode directly from src
+                    let rc = ZSTD_decompressContinueStream(
+                        zds,
+                        output,
+                        &mut op,
+                        &input[ip..ip + neededInSize],
+                        neededInSize,
+                    );
+                    if ERR_isError(rc) {
+                        return rc;
+                    }
+                    ip += neededInSize;
+                    continue;
+                }
+                if ip == iend {
+                    // no more input
+                    someMoreWork = false;
+                    continue;
+                }
+                zds.streamStage = ZSTD_dStreamStage::zdss_load;
+                // fall through to zdss_load
+            }
+
+            ZSTD_dStreamStage::zdss_load => {
+                let neededInSize = ZSTD_nextSrcSizeToDecompress(zds);
+                let toLoad = neededInSize - zds.inPos;
+                let isSkipFrame = ZSTD_isSkipFrame(zds) != 0;
+                let loadedSize;
+                if isSkipFrame {
+                    loadedSize = toLoad.min(iend - ip);
+                } else {
+                    if toLoad > zds.stream_in_buffer.len() - zds.inPos {
+                        return ERROR(ErrorCode::CorruptionDetected);
+                    }
+                    let inPos = zds.inPos;
+                    loadedSize = ZSTD_limitCopy(
+                        &mut zds.stream_in_buffer[inPos..inPos + toLoad],
+                        &input[ip..iend],
+                    );
+                }
+                if loadedSize != 0 {
+                    ip += loadedSize;
+                    zds.inPos += loadedSize;
+                }
+                if loadedSize < toLoad {
+                    // not enough input, wait for more
+                    someMoreWork = false;
+                    continue;
+                }
+
+                // decode loaded input
+                zds.inPos = 0;
+                let inBuff = core::mem::take(&mut zds.stream_in_buffer);
+                let staged = if isSkipFrame {
+                    &inBuff[..0]
+                } else {
+                    &inBuff[..]
+                };
+                let rc = ZSTD_decompressContinueStream(zds, output, &mut op, staged, neededInSize);
+                zds.stream_in_buffer = inBuff;
+                if ERR_isError(rc) {
+                    return rc;
+                }
+            }
+
+            ZSTD_dStreamStage::zdss_flush => {
+                let toFlushSize = zds.outEnd - zds.outStart;
+                let flushedSize = ZSTD_limitCopy(
+                    &mut output[op..oend],
+                    &zds.historyBuffer[zds.outStart..zds.outEnd],
+                );
+                op += flushedSize;
+                zds.outStart += flushedSize;
+                if flushedSize == toFlushSize {
+                    // flush completed
+                    zds.streamStage = ZSTD_dStreamStage::zdss_read;
+                    if (zds.outBuffSize as u64) < zds.fParams.frameContentSize
+                        && zds.outStart + zds.fParams.blockSizeMax as usize > zds.outBuffSize
+                    {
+                        zds.outStart = 0;
+                        zds.outEnd = 0;
+                    }
+                    continue;
+                }
+                // cannot complete flush
+                someMoreWork = false;
             }
         }
+    }
 
-        // Header parsing and skippable frames don't produce output. Keep
-        // consuming them even when the caller's output buffer is exactly
-        // full, so trailing metadata can complete in the current call.
-        // Once a regular frame header has been identified, wait for output
-        // space before consuming any block data.
-        if *output_pos == output.len()
-            && !matches!(
-                zds.stage,
-                ZSTD_dStage::ZSTDds_getFrameHeaderSize
-                    | ZSTD_dStage::ZSTDds_decodeSkippableHeader
-                    | ZSTD_dStage::ZSTDds_skipFrame
-            )
-        {
-            return expected.max(1);
-        }
+    // result
+    *input_pos = ip;
+    *output_pos = op;
 
-        let needed = expected.saturating_sub(zds.stream_in_buffer.len());
-        let available_input = input.len() - *input_pos;
-        let take = needed.min(available_input);
-        zds.stream_in_buffer
-            .extend_from_slice(&input[*input_pos..*input_pos + take]);
-        *input_pos += take;
-        zds.stream_active |= take != 0;
-        if zds.stream_in_buffer.len() < expected {
-            return (expected - zds.stream_in_buffer.len()).max(1);
-        }
-
-        let mut chunk = std::mem::take(&mut zds.stream_in_buffer);
-        if zds.stage == ZSTD_dStage::ZSTDds_getFrameHeaderSize
-            && zds.format == ZSTD_format_e::ZSTD_f_zstd1
-            && chunk.len() >= ZSTD_FRAMEIDSIZE
-        {
-            let magic = MEM_readLE32(&chunk[..ZSTD_FRAMEIDSIZE]);
-            if magic != ZSTD_MAGICNUMBER
-                && (magic & ZSTD_MAGIC_SKIPPABLE_MASK) != ZSTD_MAGIC_SKIPPABLE_START
-            {
-                chunk.clear();
-                zds.stream_in_buffer = chunk;
-                return ERROR(ErrorCode::PrefixUnknown);
+    if ip == istart && op == ostart {
+        // no forward progress
+        zds.noForwardProgress += 1;
+        if zds.noForwardProgress >= ZSTD_NO_FORWARD_PROGRESS_MAX {
+            if op == oend {
+                return ERROR(ErrorCode::NoForwardProgressDestFull);
+            }
+            if ip == iend {
+                return ERROR(ErrorCode::NoForwardProgressInputEmpty);
             }
         }
-        let produced_len = match ZSTD_decompressContinue_into_history(zds, &chunk) {
-            Ok(produced) => produced.len(),
-            Err(error) => {
-                chunk.clear();
-                zds.stream_in_buffer = chunk;
-                return error;
+    } else {
+        zds.noForwardProgress = 0;
+    }
+    let mut nextSrcSizeHint = ZSTD_nextSrcSizeToDecompress(zds);
+    if nextSrcSizeHint == 0 {
+        // frame fully decoded
+        if zds.outEnd == zds.outStart {
+            // output fully flushed
+            if zds.hostageByte != 0 {
+                if *input_pos >= input.len() {
+                    // can't release hostage (not present)
+                    zds.streamStage = ZSTD_dStreamStage::zdss_read;
+                    return 1;
+                }
+                *input_pos += 1; // release hostage
             }
-        };
-        chunk.clear();
-        zds.stream_in_buffer = chunk;
-        let produced_end = zds.historyBuffer.len();
-        let produced_begin = produced_end - produced_len;
-        zds.stream_out_buffer.clear();
-        zds.stream_out_buffer
-            .extend_from_slice(&zds.historyBuffer[produced_begin..produced_end]);
-        zds.stream_out_drained = 0;
-
-        if zds.stream_out_buffer.is_empty()
-            && *input_pos == input.len()
-            && ZSTD_nextSrcSizeToDecompress(zds) == 0
-        {
             return 0;
         }
+        if zds.hostageByte == 0 {
+            // output not fully flushed; keep last byte as hostage; will be
+            // released when all output is flushed
+            *input_pos -= 1;
+            zds.hostageByte = 1;
+        }
+        return 1;
     }
+    // preload header of next block
+    if ZSTD_nextInputType(zds) == ZSTD_nextInputType_e::ZSTDnit_block {
+        nextSrcSizeHint += ZSTD_blockHeaderSize;
+    }
+    nextSrcSizeHint -= zds.inPos; // part already loaded
+    nextSrcSizeHint
 }
 
 /// Port of `ZSTD_decompressStream_simpleArgs` (`zstd.h:2611`). Upstream

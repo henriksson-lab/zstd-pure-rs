@@ -1736,6 +1736,31 @@ other = "ZSTD_decompressStream"
 other_path = "zstd/lib/decompress/zstd_decompress.c"
 
 [[entries]]
+rust  = "ZSTD_DCtx_isOverflow"
+other = "ZSTD_DCtx_isOverflow"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
+rust  = "ZSTD_DCtx_updateOversizedDuration"
+other = "ZSTD_DCtx_updateOversizedDuration"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
+rust  = "ZSTD_DCtx_isOversizedTooLong"
+other = "ZSTD_DCtx_isOversizedTooLong"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
+rust  = "ZSTD_checkOutBuffer"
+other = "ZSTD_checkOutBuffer"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
+rust  = "ZSTD_decompressContinueStream"
+other = "ZSTD_decompressContinueStream"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
 rust  = "ZSTD_decompress_usingDDict"
 other = "ZSTD_decompress_usingDDict"
 other_path = "zstd/lib/decompress/zstd_decompress.c"

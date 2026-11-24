@@ -1464,16 +1464,26 @@ pub struct ZSTD_DCtx {
     pub(crate) fse_ml_fresh: bool,
 
     // ---- Streaming-mode state (initDStream / decompressStream) ----
-    /// Pending compressed bytes staged by `ZSTD_decompressStream`.
+    /// Upstream `inBuff`: staging for compressed input that arrives in
+    /// pieces (`zdss_load`). Its length is upstream `inBuffSize`.
     pub(crate) stream_in_buffer: Vec<u8>,
-    /// Decoded output awaiting drain into the caller's output buffer.
-    pub(crate) stream_out_buffer: Vec<u8>,
-    /// Bytes already drained from `stream_out_buffer` into the caller.
-    pub(crate) stream_out_drained: usize,
-    /// Whether `ZSTD_decompressStream` has begun a frame since the last
-    /// session reset. Parameter and dictionary setters are gated on this
-    /// state even after the frame's buffered output has been drained.
-    pub(crate) stream_active: bool,
+    /// Upstream `streamStage`.
+    pub(crate) streamStage: crate::decompress::zstd_decompress::ZSTD_dStreamStage,
+    /// Upstream `lhSize`: header bytes accumulated in `headerBuffer`.
+    pub(crate) lhSize: usize,
+    /// Upstream `inPos`: bytes staged in `stream_in_buffer`.
+    pub(crate) inPos: usize,
+    /// Upstream `outStart` / `outEnd`. Upstream's `outBuff` is the
+    /// rolling `historyBuffer` here, so these index into it.
+    pub(crate) outStart: usize,
+    pub(crate) outEnd: usize,
+    /// Upstream `outBuffSize` (accounting only; `historyBuffer` manages
+    /// its own capacity).
+    pub(crate) outBuffSize: usize,
+    /// Upstream `hostageByte`.
+    pub(crate) hostageByte: u32,
+    /// Upstream `noForwardProgress`.
+    pub(crate) noForwardProgress: i32,
     /// Whether the current stream session has parsed a regular frame header.
     /// Skippable frames must not consume a one-shot prefix dictionary.
     pub(crate) stream_regular_frame_started: bool,
@@ -1665,9 +1675,14 @@ impl Default for ZSTD_DCtx {
             fse_of_fresh: false,
             fse_ml_fresh: false,
             stream_in_buffer: Vec::new(),
-            stream_out_buffer: Vec::new(),
-            stream_out_drained: 0,
-            stream_active: false,
+            streamStage: crate::decompress::zstd_decompress::ZSTD_dStreamStage::zdss_init,
+            lhSize: 0,
+            inPos: 0,
+            outStart: 0,
+            outEnd: 0,
+            outBuffSize: 0,
+            hostageByte: 0,
+            noForwardProgress: 0,
             stream_regular_frame_started: false,
             oversizedDuration: 0,
             stream_dict: Vec::new(),

@@ -3636,11 +3636,12 @@ fn zstd_cstream_with_loaded_dictionary_roundtrips() {
     let mut out = vec![0u8; src.len() + 64];
     let mut dp = 0usize;
     let mut icursor = 0usize;
-    ZSTD_decompressStream(&mut ds, &mut out, &mut dp, &staged, &mut icursor);
+    // Upstream contract: re-present the same input until the frame is
+    // complete (r == 0) and all input, including the hostage byte, is consumed.
     loop {
-        let mut p = 0usize;
-        let r = ZSTD_decompressStream(&mut ds, &mut out, &mut dp, &[], &mut p);
-        if r == 0 {
+        let r = ZSTD_decompressStream(&mut ds, &mut out, &mut dp, &staged, &mut icursor);
+        assert!(!crate::common::error::ERR_isError(r));
+        if r == 0 && icursor == staged.len() {
             break;
         }
     }
@@ -6966,11 +6967,12 @@ fn zstd_streaming_dict_symmetric_roundtrip() {
     let mut out = vec![0u8; src.len() + 64];
     let mut dp = 0usize;
     let mut icursor = 0usize;
-    ZSTD_decompressStream(&mut dctx, &mut out, &mut dp, &staged, &mut icursor);
+    // Upstream contract: re-present the same input until the frame is
+    // complete (r == 0) and all input, including the hostage byte, is consumed.
     loop {
-        let mut p = 0usize;
-        let r = ZSTD_decompressStream(&mut dctx, &mut out, &mut dp, &[], &mut p);
-        if r == 0 {
+        let r = ZSTD_decompressStream(&mut dctx, &mut out, &mut dp, &staged, &mut icursor);
+        assert!(!crate::common::error::ERR_isError(r));
+        if r == 0 && icursor == staged.len() {
             break;
         }
     }
@@ -7261,23 +7263,17 @@ fn zstd_stream_decompress_handles_multi_frame_concat() {
     let mut decoded = vec![0u8; payload_a.len() + payload_b.len() + 64];
     let mut dp = 0usize;
 
-    // Feed the entire concatenation at once.
+    // Upstream decodes one frame per call; keep presenting the remaining
+    // input until both frames are done.
     let mut ip = 0usize;
-    let _ = ZSTD_decompressStream(&mut dctx, &mut decoded, &mut dp, &combined, &mut ip);
-
-    // Drain any remaining output.
     loop {
-        let mut p = 0usize;
-        let r = ZSTD_decompressStream(&mut dctx, &mut decoded, &mut dp, &[], &mut p);
-        if r == 0 {
+        let r = ZSTD_decompressStream(&mut dctx, &mut decoded, &mut dp, &combined, &mut ip);
+        assert!(!crate::common::error::ERR_isError(r));
+        if r == 0 && ip == combined.len() {
             break;
         }
     }
 
-    // Our streaming decoder transparently decodes consecutive
-    // frames in one init+feed cycle (the drain loop's
-    // re-probe-next-frame step handles it). Expect
-    // payload_a || payload_b.
     let mut expected = payload_a;
     expected.extend_from_slice(&payload_b);
     assert_eq!(&decoded[..dp], &expected[..], "multi-frame mismatch");
@@ -7315,24 +7311,20 @@ fn zstd_stream_full_roundtrip_via_streaming_decompress() {
     ZSTD_initDStream(&mut dctx);
     let mut decoded = vec![0u8; src.len() + 64];
     let mut dp = 0usize;
+    // Present the input 64 bytes at a time (growing window over the same
+    // buffer, as a caller reading from a socket would).
     let mut cursor = 0usize;
-    while cursor < compressed.len() {
+    loop {
         let chunk_end = (cursor + 64).min(compressed.len());
-        let mut cp = 0usize;
-        ZSTD_decompressStream(
+        let r = ZSTD_decompressStream(
             &mut dctx,
             &mut decoded,
             &mut dp,
-            &compressed[cursor..chunk_end],
-            &mut cp,
+            &compressed[..chunk_end],
+            &mut cursor,
         );
-        cursor += cp;
-    }
-    // Final drain call in case output buffer space wasn't enough earlier.
-    loop {
-        let mut cp = 0usize;
-        let r = ZSTD_decompressStream(&mut dctx, &mut decoded, &mut dp, &[], &mut cp);
-        if r == 0 {
+        assert!(!crate::common::error::ERR_isError(r));
+        if r == 0 && cursor == compressed.len() {
             break;
         }
     }

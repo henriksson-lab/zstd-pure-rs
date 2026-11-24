@@ -228,6 +228,13 @@ Deliberate divergences, made for soundness:
 - `ZSTD_customMem` is validated and stored but the allocator callbacks are not
   invoked. Contexts are ordinary `Box`es that callers may drop directly.
 - `ZSTD_decompressDCtx` takes upstream's `(dctx, dst, src)`.
+- `ZSTD_decompressStream` now follows upstream exactly: at most one frame per
+  call (returns 0 at each frame boundary with the input position on it), the
+  frame's last input byte is held back until its output is flushed, and the
+  return value is upstream's next-input hint. Callers must keep presenting
+  the remaining input until it returns 0 *and* all input is consumed. A call
+  with empty input still drains buffered output, but cannot release the
+  held-back byte.
 
 For performance measurements:
 

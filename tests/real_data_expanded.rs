@@ -272,38 +272,27 @@ fn streaming_decompress(frame: &[u8], expected_len: usize, chunk_size: usize) ->
     assert_eq!(init, 5, "init dstream returned wrong first-input hint");
     let mut out = vec![0u8; expected_len.max(1)];
     let mut out_pos = 0usize;
+    // Upstream contract: present input in growing windows of the same
+    // buffer; a call stops at each frame boundary (r == 0) and may hold back
+    // a frame's last byte until its output is flushed. Done once r == 0 and
+    // all input has been consumed.
     let mut cursor = 0usize;
-    while cursor < frame.len() {
-        let end = (cursor + chunk_size).min(frame.len());
-        let mut in_pos = 0usize;
+    let mut avail = 0usize;
+    loop {
+        avail = (avail.max(cursor) + chunk_size).min(frame.len());
         let rc = ZSTD_decompressStream(
             &mut dctx,
             &mut out,
             &mut out_pos,
-            &frame[cursor..end],
-            &mut in_pos,
+            &frame[..avail],
+            &mut cursor,
         );
         assert!(
             !ERR_isError(rc),
             "decompressStream failed: {}",
             ERR_getErrorName(rc)
         );
-        assert_eq!(
-            in_pos,
-            end - cursor,
-            "decompressStream did not consume chunk"
-        );
-        cursor = end;
-    }
-    loop {
-        let mut in_pos = 0usize;
-        let rc = ZSTD_decompressStream(&mut dctx, &mut out, &mut out_pos, &[], &mut in_pos);
-        assert!(
-            !ERR_isError(rc),
-            "decompressStream drain failed: {}",
-            ERR_getErrorName(rc)
-        );
-        if rc == 0 {
+        if rc == 0 && cursor == frame.len() {
             break;
         }
     }

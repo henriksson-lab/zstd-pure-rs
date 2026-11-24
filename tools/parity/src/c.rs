@@ -67,6 +67,7 @@ extern "C" {
     ) -> usize;
     pub fn ZSTD_freeCDict(cdict: *mut CDict) -> usize;
     pub fn ZSTD_compressBegin_usingDict(cctx: *mut CCtx, dict: *const c_void, dictSize: usize, level: c_int) -> usize;
+    pub fn ZSTD_compressBegin(cctx: *mut CCtx, level: c_int) -> usize;
     pub fn ZSTD_compressContinue(cctx: *mut CCtx, dst: *mut c_void, cap: usize, src: *const c_void, size: usize) -> usize;
     pub fn ZSTD_compressEnd(cctx: *mut CCtx, dst: *mut c_void, cap: usize, src: *const c_void, size: usize) -> usize;
 

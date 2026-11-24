@@ -855,7 +855,49 @@ fn bench() -> Vec<(String, f64)> {
         ratios.push((format!("compress_l{level}"), tr / tc));
         ratios.push((format!("decompress_l{level}"), dr / dc));
     }
+    // Block-level API with contiguous chunks of one buffer: Rust keeps a
+    // copy of each chunk as window history (upstream points at the caller's
+    // buffer), so this isolates the cost of that copy.
+    for level in [1, 3] {
+        for chunk in [4096usize, 65536] {
+            let chunks: Vec<&[u8]> = src.chunks(chunk).collect();
+            let mut out = vec![0u8; c_compress_bound(chunk) + 32];
+            let tc = time(|| unsafe {
+                let cctx = c::ZSTD_createCCtx();
+                let rc = c::ZSTD_compressBegin(cctx, level);
+                assert!(!c::is_error(rc));
+                for (i, ch) in chunks.iter().enumerate() {
+                    let f = if i + 1 == chunks.len() { c::ZSTD_compressEnd } else { c::ZSTD_compressContinue };
+                    let n = f(cctx, out.as_mut_ptr() as *mut c_void, out.len(), ch.as_ptr() as *const c_void, ch.len());
+                    assert!(!c::is_error(n));
+                }
+                c::ZSTD_freeCCtx(cctx);
+            });
+            let tr = time(|| {
+                let mut cctx = ZSTD_createCCtx().unwrap();
+                let rc = ZSTD_compressBegin(&mut cctx, level);
+                assert!(!ZSTD_isError(rc));
+                for (i, ch) in chunks.iter().enumerate() {
+                    let n = if i + 1 == chunks.len() {
+                        ZSTD_compressEnd(&mut cctx, &mut out, ch)
+                    } else {
+                        ZSTD_compressContinue(&mut cctx, &mut out, ch)
+                    };
+                    assert!(!ZSTD_isError(n));
+                }
+            });
+            println!(
+                "continue level {level} chunk {chunk:6}: C {:7.1} MB/s Rust {:7.1} MB/s ratio {:.2}",
+                src.len() as f64 / tc / 1e6, src.len() as f64 / tr / 1e6, tr / tc,
+            );
+            ratios.push((format!("continue{chunk}_l{level}"), tr / tc));
+        }
+    }
     ratios
+}
+
+fn c_compress_bound(n: usize) -> usize {
+    unsafe { c::ZSTD_compressBound(n) }
 }
 
 /// `seqdiff <level> <input> <dictmode: none|cdict|cdict-attach|load|prefix>`:
@@ -1041,6 +1083,29 @@ fn main() {
         Some("bench") => {
             let rest: Vec<String> = args.collect();
             std::process::exit(bench_cmd(&rest));
+        }
+        Some("contprof") => {
+            // `contprof <level> <chunk> <reps>`: Rust block-level API only,
+            // for profiling the window-copy cost.
+            let rest: Vec<String> = args.collect();
+            let level: c_int = rest[0].parse().unwrap();
+            let chunk: usize = rest[1].parse().unwrap();
+            let reps: usize = rest[2].parse().unwrap();
+            let input = big_input();
+            let mut out = vec![0u8; ZSTD_compressBound(chunk) + 32];
+            for _ in 0..reps {
+                let mut cctx = ZSTD_createCCtx().unwrap();
+                ZSTD_compressBegin(&mut cctx, level);
+                let chunks: Vec<&[u8]> = input.data.chunks(chunk).collect();
+                for (i, ch) in chunks.iter().enumerate() {
+                    let n = if i + 1 == chunks.len() {
+                        ZSTD_compressEnd(&mut cctx, &mut out, ch)
+                    } else {
+                        ZSTD_compressContinue(&mut cctx, &mut out, ch)
+                    };
+                    assert!(!ZSTD_isError(n));
+                }
+            }
         }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
         Some("blkdiff") => {

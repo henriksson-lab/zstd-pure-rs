@@ -47,9 +47,8 @@ that disagrees with its memory is an error, not an out-of-bounds read.
 
 ## Steps
 
-Status (2026-11-24): steps 1-4 done; step 5 partly (jobs compress prefix
-and input as one contiguous buffer; the MT layer itself is not yet 1-1).
-Results in `PARITY_STATUS.md`.
+Status (2026-11-24): steps 1-5 done; compressed output is byte-identical
+to upstream on the whole parity grid. Results in `PARITY_STATUS.md`.
 
 1. `dictMatchState` by shared reference (no per-frame clone of CDict tables).
 2. Match finders: one Rust function per upstream block compressor, all taking

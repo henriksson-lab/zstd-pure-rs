@@ -9,24 +9,34 @@ port of the compression orchestration (`docs/COMPRESS_PORT_PLAN.md`).
 
 | check | result |
 |---|---|
-| corrupt frames (Rust output upstream cannot decode) | 0 of 2913 cases |
+| corrupt frames (Rust output upstream cannot decode) | 0 of 2931 cases |
 | panics / errors where upstream succeeds | 0 |
 | decoder call traces on identical frames | identical in all cases |
 | decoder parameters (stable output, multiple DDicts, max block size) | 26/26 identical traces |
 | `ZDICT_finalizeDictionary` | byte-identical |
-| compressed bytes identical | 2895 of 2913 cases (18 differ, all decodable) |
+| compressed bytes identical | 2931 of 2931 cases |
 
-History of the byte-identical count: 2550 before the port, 2858 after
-steps 1-2 and the first fixes, 2895 now.
+History of the byte-identical count: 2550 of 2913 before the port, 2858
+after steps 1-2, 2895 after step 4, 2913 of 2913 after the fixes listed
+below; the grid then gained the multi-threaded dictionary cases (2931).
 
-## Remaining byte-parity gaps
+## Gaps closed in the last round
 
-All produce valid frames.
+Found by tracing the first differing sequence against an instrumented
+copy of upstream (see `tools/parity/README.md`):
 
-| area | cases | notes |
-|---|---|---|
-| multi-threaded compression (`nbWorkers > 0`) on the 4.3 MB input | 12 | job/block layout differs from upstream's; the job compression itself is 1-1 (prefix and input contiguous, as upstream) but the MT layer (`zstdmt_compress`) is not yet a 1-1 port: no dictionary support (frames with dictionaries are compressed single-threaded), serial LDM is a Rust design |
-| level 19 with `windowLog=12`, streaming | 6 | from block 208 of 222 on: the optimal parser picks a 4-byte instead of a 5-byte match for a candidate in the extDict right after the 8 KB stream buffer wraps; not yet traced to the cause |
+- optimal parser / lazy binary tree: a candidate starting in the extDict
+  whose common length already reaches the prefix was counted from the
+  wrong position (`base + matchIndex + matchLength` must be computed in
+  32-bit index arithmetic);
+- double-fast: `ZSTD_selectAddr` accepts `index >= lowLimit` (upstream's
+  comment says `>`), so a match at the first prefix byte counts;
+- multi-threaded: each job is compressed in 512 KB chunks (chunk ends
+  steer block splitting); the serial LDM step runs over a window spanning
+  the round buffer, not only the job's overlap; dictionaries are handled
+  by the MT context (a raw prefix becomes the first job's prefix, other
+  dictionaries a CDict for the first job) instead of falling back to one
+  thread.
 
 ## Rust-specific representation (output identical to upstream)
 
@@ -38,7 +48,8 @@ where upstream would keep referencing caller memory after a call:
   their input into the context (appended when the input continues the
   previous one in memory, which keeps upstream's contiguous case);
 - prefix and dictionary bytes given as slices are copied
-  (`ZSTD_CCtx_refPrefix`, `ZSTD_compressBegin_usingDict`, ...);
+  (`ZSTD_CCtx_refPrefix`, `ZSTD_compressBegin_usingDict`, ...; also by the
+  multi-threaded context, for the first job's prefix and the LDM window);
 - a CDict keeps its dictionary twice (`dictContent` and its match state's
   window memory).
 
@@ -55,17 +66,19 @@ where upstream would keep referencing caller memory after a call:
 - `ZSTD_resetCCtx_internal` resolves unresolved advanced parameters
   (row match finder, block splitter, LDM, max block size) instead of
   asserting.
-- Multi-threaded compression with a dictionary runs single-threaded (see
-  above).
+- Multi-threaded compression runs the serial LDM step on the calling
+  thread when a job is created (upstream: on the worker, in job order);
+  output is the same.
 - `ZSTD_customMem` is stored but not invoked (soundness, see README).
 - Static (`ZSTD_initStatic*`) contexts still allocate their internal buffers.
 
-## Decoder gap found on the way
+## Block-level decoding
 
-`ZSTD_insertBlock` records only the address of the inserted block, so
-`ZSTD_decompressBlock` cannot read history that lives in another buffer
-(the old compressor never produced such blocks). Tracked by the ignored
-test `insertBlock_history_feeds_standalone_decompressBlock`.
+`ZSTD_decompressBlock` / `ZSTD_insertBlock` decode with the caller's earlier
+blocks as history, which upstream reads by pointer. Rust keeps a copy of
+that history (cut to the previous segment when a block is not contiguous
+with the one before, as upstream's window moves). It grows with long runs
+of contiguous blocks, as upstream's readable history does.
 
 ## Fuzzing
 

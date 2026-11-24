@@ -1779,18 +1779,17 @@ fn ZSTD_allocateLiteralsBuffer(
     if dctx.litExtraBuffer.len() < needed {
         dctx.litExtraBuffer.resize(needed, 0);
     }
-    if litSize > ZSTD_LITBUFFEREXTRASIZE {
-        if splitImmediately != 0 {
-            dctx.litBuffer_offset =
-                expectedWriteSize - litSize + ZSTD_LITBUFFEREXTRASIZE - WILDCOPY_OVERLENGTH;
-            dctx.litBufferEnd_offset = dctx.litBuffer_offset + litSize - ZSTD_LITBUFFEREXTRASIZE;
-        } else {
-            dctx.litBuffer_offset = expectedWriteSize - litSize;
-            dctx.litBufferEnd_offset = expectedWriteSize;
-        }
-        dctx.litBufferLocation = ZSTD_litLocation_e::ZSTD_split;
-        return;
-    }
+    // Rust divergence (soundness): upstream may place large literal sections
+    // at the end of `dst` (ZSTD_split), where the output being written can
+    // catch up with and overlap them; it copies with memmove. Here the
+    // literals would be reached through a raw pointer while `dst` is also
+    // held as `&mut [u8]` (and passed down as such), which Rust's aliasing
+    // rules forbid; the compiler turned the overlapping memmove into memcpy
+    // (found by fuzzing with ASan). The literals always fit in
+    // `litExtraBuffer` (resized above), so stage them there instead. The
+    // decoded output and all positions/return values are unchanged; the cost
+    // is one copy of the literals for blocks that would have split.
+    let _ = (expectedWriteSize, splitImmediately);
     dctx.litBuffer_offset = 0;
     dctx.litBufferEnd_offset = litSize;
     dctx.litBufferLocation = ZSTD_litLocation_e::ZSTD_not_in_dst;
@@ -5487,7 +5486,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_literals_block_rle_can_use_split_literal_buffer() {
+    fn decode_literals_block_rle_large_literals_stay_out_of_dst() {
         let lit_size = ZSTD_LITBUFFEREXTRASIZE + 128;
         let header = ((lit_size as u32) << 4) | (3 << 2) | 1;
         let src = [
@@ -5507,15 +5506,12 @@ mod tests {
         );
         assert_eq!(rc, 4);
         assert_eq!(dctx.litSize, lit_size);
-        assert_eq!(dctx.litBufferLocation, ZSTD_litLocation_e::ZSTD_split);
-        assert!(dctx.litPtr_from_dst);
-        assert_eq!(dctx.litBufferEnd_offset - dctx.litBuffer_offset, 128);
-        assert!(dst[dctx.litBuffer_offset..dctx.litBufferEnd_offset]
-            .iter()
-            .all(|&b| b == 0xA5));
-        assert!(dctx.litExtraBuffer[..ZSTD_LITBUFFEREXTRASIZE]
-            .iter()
-            .all(|&b| b == 0xA5));
+        // Upstream would split these literals between the end of `dst` and the
+        // extra buffer (ZSTD_split). This port stages them all in the DCtx
+        // buffer so they never alias `dst` (see ZSTD_allocateLiteralsBuffer).
+        assert_eq!(dctx.litBufferLocation, ZSTD_litLocation_e::ZSTD_not_in_dst);
+        assert!(!dctx.litPtr_from_dst);
+        assert!(dctx.litExtraBuffer[..lit_size].iter().all(|&b| b == 0xA5));
     }
 
     #[test]

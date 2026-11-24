@@ -1279,6 +1279,7 @@ fn cctx_is_in_init_stage(cctx: &ZSTD_CCtx) -> bool {
 }
 
 fn cctx_mark_stream_frame_completed(cctx: &mut ZSTD_CCtx) {
+    cctx.stream_disable_windowed = false;
     cctx.stream_in_buffer.clear();
     cctx.stream_params_snapshot = None;
     cctx.stream_out_buffer.clear();
@@ -2440,6 +2441,12 @@ pub fn ZSTD_compressContinue_internal(
     }
     if continuation {
         ms.window.lowLimit = ms.window.dictLimit;
+        // Upstream would now be in extDict mode, which takes precedence over
+        // an attached dictionary (`ZSTD_matchState_dictMode`). Keeping the
+        // attachment here would compute dictionary offsets as if the dict
+        // sat right before this segment, skipping the earlier chunks:
+        // corrupt output.
+        ms.dictMatchState = None;
     }
     if cctx.appliedParams.ldmEnable == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable
     {
@@ -3938,6 +3945,7 @@ pub fn ZSTD_CCtx_reset(cctx: &mut ZSTD_CCtx, reset: ZSTD_ResetDirective) -> usiz
         return ERROR(ErrorCode::StageWrong);
     }
     if clear_session {
+        cctx.stream_disable_windowed = false;
         cctx.stream_in_buffer.clear();
         cctx.stream_params_snapshot = None;
         cctx.stream_out_buffer.clear();
@@ -12141,6 +12149,15 @@ pub fn ZSTD_compressStream_generic(
     if input.pos > input.size {
         return ERROR(ErrorCode::SrcSizeWrong);
     }
+    // A frame that starts with a dictionary, CDict or prefix keeps it in the
+    // match state for its whole lifetime; the windowed path cannot take
+    // such a frame over later (the single-use prefix flag is cleared once
+    // the frame starts), so pin the decision for this frame.
+    if zcs.stage == ZSTD_compressionStage_e::ZSTDcs_created
+        && (zcs.stream_cdict.is_some() || !zcs.stream_dict.is_empty() || zcs.prefix_is_single_use)
+    {
+        zcs.stream_disable_windowed = true;
+    }
     let stable_rc = ZSTD_checkBufferStability(zcs, output, input, flushMode);
     if ERR_isError(stable_rc) {
         return stable_rc;
@@ -13909,7 +13926,16 @@ fn zstd_endStream_buffered(
             } else {
                 vec![0u8; bound.max(32)]
             };
-            let n = if let Some(cd) = cdict {
+            let n = if zcs.stage == ZSTD_compressionStage_e::ZSTDcs_ongoing {
+                // Earlier flushes already started this frame (and applied any
+                // dictionary): finish it. Re-beginning here would emit a second
+                // frame header inside the unfinished frame.
+                if direct_to_output {
+                    ZSTD_compressEnd_public(zcs, &mut output[*output_pos..], &src)
+                } else {
+                    ZSTD_compressEnd_public(zcs, &mut compressed, &src)
+                }
+            } else if let Some(cd) = cdict {
                 let init = ZSTD_compressBegin_usingCDict_internal(zcs, cd, params.fParams, pledged);
                 if ERR_isError(init) {
                     init

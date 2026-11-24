@@ -679,13 +679,16 @@ pub fn ZSTD_insertBt1(
 
         // Upstream reads `base + matchIndex + matchLength` once the common
         // length reaches the prefix (`matchIndex` itself may be in the
-        // extDict, below `base`): wrapping arithmetic keeps that position.
+        // extDict, below `base`): compute that position from the index
+        // (32-bit wrapping, as the window's index arithmetic).
         let mut match_pos = matchIndex.wrapping_sub(ms.window.base_offset) as usize;
         if !extDict || matchIndex.wrapping_add(matchLength as u32) >= dictLimit {
             matchLength += ZSTD_count(
                 buf,
                 ip_pos + matchLength,
-                match_pos.wrapping_add(matchLength),
+                matchIndex
+                    .wrapping_add(matchLength as u32)
+                    .wrapping_sub(ms.window.base_offset) as usize,
                 iend_pos,
             );
         } else {
@@ -1210,7 +1213,9 @@ pub fn ZSTD_insertBtAndGetAllMatches(
             matchLength += ZSTD_count(
                 buf,
                 ip_pos + matchLength,
-                match_pos.wrapping_add(matchLength),
+                matchIndex
+                    .wrapping_add(matchLength as u32)
+                    .wrapping_sub(ms.window.base_offset) as usize,
                 ilimit_pos,
             );
         } else {

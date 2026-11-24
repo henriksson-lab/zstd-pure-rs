@@ -3615,25 +3615,28 @@ pub fn ZSTD_insertDUBT1(
             || matchIndex.wrapping_add(matchLength as u32) >= dict_limit
             || curr_in_dict
         {
-            let (match_buf, match_pos) = if dictMode == ZSTD_dictMode_e::ZSTD_extDict
+            // Position of `match + matchLength`. `matchIndex` may lie below
+            // `base` (in the extDict) while `matchIndex + matchLength` is in
+            // the prefix: compute it from the index, 32-bit wrapping.
+            let (match_buf, match_end_pos) = if dictMode == ZSTD_dictMode_e::ZSTD_extDict
                 && matchIndex.wrapping_add(matchLength as u32) < dict_limit
             {
                 (
                     dictBase,
-                    matchIndex.wrapping_sub(dict_base_off) as usize,
+                    matchIndex
+                        .wrapping_add(matchLength as u32)
+                        .wrapping_sub(dict_base_off) as usize,
                 )
             } else {
-                (buf, matchIndex.wrapping_sub(base_off) as usize)
+                (
+                    buf,
+                    matchIndex
+                        .wrapping_add(matchLength as u32)
+                        .wrapping_sub(base_off) as usize,
+                )
             };
             debug_assert!(core::ptr::eq(ip_buf.as_ptr(), match_buf.as_ptr()));
-            // `matchIndex` may lie below `base` (in the extDict) while
-            // `matchIndex + matchLength` is in the prefix: wrapping add.
-            matchLength += ZSTD_count(
-                match_buf,
-                ip_pos + matchLength,
-                match_pos.wrapping_add(matchLength),
-                ip_limit,
-            );
+            matchLength += ZSTD_count(match_buf, ip_pos + matchLength, match_end_pos, ip_limit);
         } else {
             let prefixStart = dict_limit.wrapping_sub(base_off) as usize;
             let dict_pos = matchIndex.wrapping_sub(dict_base_off) as usize;

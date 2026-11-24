@@ -34,7 +34,10 @@ All produce valid frames; they differ from upstream's bytes.
 One-shot `ZSTD_compress2` without dictionaries matches upstream for every
 level, strategy and parameter in the grid on inputs up to ~1 MB. On the
 4.3 MB input, which is larger than level 3's 2 MB window, even plain level 3
-differs, so window sliding is the next thing to look at there.
+differs, but barely: the frames have the same size and exactly one of
+293,884 sequences differs (input position 3.53 MB, both a 5-byte match,
+offsets 993,587 upstream vs 993,322 here, well inside the window). One
+double-fast hash slot holds a different candidate; not yet traced.
 
 ## Root cause: the compression window model
 

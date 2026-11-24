@@ -758,6 +758,15 @@ pub fn ZSTD_ldm_generateSequences_internal(
                 }
                 let (cur_fwd, cur_bwd) = if extDict {
                     let match_in_dict = cur.offset < dictLimit;
+                    // Rust divergence (temporary): the extDict bytes live in
+                    // `ms.dictContent`, not in `window_buf`, so candidates in
+                    // the extDict cannot be read from here (indexing them in
+                    // `window_buf` compared the wrong bytes or ran past its
+                    // end; found by fuzzing). Skip them until the extDict
+                    // buffer is passed in. Correct output; fewer LDM matches.
+                    if match_in_dict {
+                        continue;
+                    }
                     let pMatch = if match_in_dict {
                         cur.offset.saturating_sub(dictBase_offset) as usize
                     } else {
@@ -789,16 +798,17 @@ pub fn ZSTD_ldm_generateSequences_internal(
                     if cur_fwd < minMatchLength {
                         continue;
                     }
-                    let cur_bwd = ZSTD_ldm_countBackwardsMatch_2segments(
+                    // Rust (temporary, see above): extend backwards within the
+                    // prefix only; continuing into the extDict would read it
+                    // from `window_buf`, where it does not live.
+                    let _ = (lowMatchPtr, dictStart, dictEnd);
+                    let cur_bwd = ZSTD_ldm_countBackwardsMatch(
                         window_buf,
                         split_pos,
                         anchor,
                         window_buf,
                         pMatch,
-                        lowMatchPtr,
-                        window_buf,
-                        dictStart,
-                        dictEnd,
+                        lowPrefixPtr,
                     );
                     (cur_fwd, cur_bwd)
                 } else {

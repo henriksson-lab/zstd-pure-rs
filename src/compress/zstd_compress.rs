@@ -2801,10 +2801,15 @@ pub fn ZSTD_loadCEntropy(
 /// resetting the compressed-block entropy state up front.
 pub fn ZSTD_compress_insertDictionary(
     cctx: &mut ZSTD_CCtx,
-    params: &ZSTD_CCtx_params,
+    _params: &ZSTD_CCtx_params,
     dict: &[u8],
     dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
 ) -> usize {
+    // Upstream passes `&cctx->appliedParams` (set and LDM-adjusted by
+    // ZSTD_resetCCtx_internal just before); the caller's params may still
+    // have unadjusted LDM parameters (minMatchLength 0, wrong hash rate).
+    let applied = cctx.appliedParams;
+    let params = &applied;
     use crate::common::error::{ERR_isError, ErrorCode, ERROR};
     use crate::common::mem::MEM_readLE32;
     use crate::compress::zstd_fast::{ZSTD_dictTableLoadMethod_e, ZSTD_tableFillPurpose_e};
@@ -6128,13 +6133,22 @@ pub fn ZSTD_shouldAttachDict(
         .get(strategy)
         .copied()
         .unwrap_or(attachDictSizeCutoffs[1]);
-    cdict.dedicatedDictSearch != 0 || {
+    // Rust divergence (temporary): with LDM enabled the dictionary is never
+    // attached. LDM compresses the gaps between its matches starting
+    // mid-block, and this port has no window-aware dictMatchState variants
+    // for the fast/dfast/bt match finders, so the attached-dictionary path
+    // read out of bounds and produced corrupt frames (found by fuzzing).
+    // Loading the dictionary instead keeps every block in the noDict/extDict
+    // modes, which have window-aware variants. Remove once those exist.
+    let ldm = params.ldmEnable == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable
+        || params.ldmParams.enableLdm == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable;
+    !ldm && (cdict.dedicatedDictSearch != 0 || {
         let fits = pledgedSrcSize <= cutoff as u64
             || pledgedSrcSize == ZSTD_CONTENTSIZE_UNKNOWN
             || params.attachDictPref == ZSTD_dictAttachPref_e::ZSTD_dictForceAttach;
         fits && params.attachDictPref != ZSTD_dictAttachPref_e::ZSTD_dictForceCopy
             && params.forceWindow == 0
-    }
+    })
 }
 
 /// Port of `ZSTD_resetCCtx_internal` (`zstd_compress.c:2145`).
@@ -6509,7 +6523,7 @@ pub fn ZSTD_loadDictionaryContent(
     use crate::compress::zstd_fast::{ZSTD_fillHashTable, HASH_READ_SIZE};
     use crate::compress::zstd_lazy::{ZSTD_insertAndFindFirstIndex, ZSTD_row_update};
     use crate::compress::zstd_ldm::{
-        ZSTD_ParamSwitch_e, ZSTD_ldm_fillHashTable, ZSTD_ldm_getMaxNbSeq,
+        ZSTD_ParamSwitch_e, ZSTD_ldm_fillHashTable,
     };
     use crate::compress::zstd_opt::ZSTD_updateTree;
 
@@ -6542,18 +6556,25 @@ pub fn ZSTD_loadDictionaryContent(
 
     if let Some(ldmState) = ls.as_deref_mut() {
         if params.ldmParams.enableLdm == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
-            ZSTD_window_update(&mut ldmState.window, dictStart, dict.len(), false);
-            ldmState.loadedDictEnd = if params.forceWindow != 0 {
-                0
-            } else {
-                dictStart.wrapping_add(dict.len() as u32)
-            };
+            // Rust: (re)create the LDM tables before updating the window;
+            // doing it afterwards discarded the window update covering the
+            // dictionary while the table was then filled with its positions.
             if ldmState.hashTable.is_empty() || ldmState.bucketOffsets.is_empty() {
                 *ldmState = crate::compress::zstd_ldm::ldmState_t::new(&params.ldmParams);
             }
-            let neededSeq = ZSTD_ldm_getMaxNbSeq(params.ldmParams, dict.len());
-            let _ = neededSeq;
-            ZSTD_ldm_fillHashTable(ldmState, dict, 0, &params.ldmParams);
+            // Upstream updates both windows from the same `src` pointer, so the
+            // LDM window maps the dictionary exactly like the match state's.
+            // Rust: copy that mapping, and fill the LDM table at the
+            // dictionary's real index (it was filled at index 0, putting every
+            // LDM dictionary match off by the window start: corrupt frames).
+            ldmState.window = ms.window;
+            let dict_abs = ms.window.nextSrc.wrapping_sub(dict.len() as u32);
+            ldmState.loadedDictEnd = if params.forceWindow != 0 {
+                0
+            } else {
+                dict_abs.wrapping_add(dict.len() as u32)
+            };
+            ZSTD_ldm_fillHashTable(ldmState, dict, dict_abs, &params.ldmParams);
         }
     }
 

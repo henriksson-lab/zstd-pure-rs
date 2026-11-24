@@ -59,7 +59,22 @@ fuzz_target!(|data: &[u8]| {
             ZSTD_EndDirective::ZSTD_e_continue
         };
         let r = ZSTD_compressStream2(&mut cctx, &mut dst[..osize], &mut op, &src[..isize], &mut ip, mode);
-        assert!(!ERR_isError(r), "compressStream2 failed: {}", ERR_getErrorName(r));
+        if ERR_isError(r) {
+            // Acceptable only if upstream rejects the same setup too.
+            let mut params = vec![(100, level), (201, checksum as i32), (160, ldm)];
+            if window != 0 {
+                params.push((101, window));
+            }
+            if strategy != 0 {
+                params.push((107, strategy));
+            }
+            assert!(
+                !c::compress_ok(&params, dict, src),
+                "compressStream2 failed where upstream succeeds: {}",
+                ERR_getErrorName(r)
+            );
+            return;
+        }
         if last && r == 0 && ip == src.len() {
             break;
         }

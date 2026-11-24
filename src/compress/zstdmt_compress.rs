@@ -91,7 +91,6 @@ pub struct SerialState {
     pub nextJobID: u32,
     pub params: ZSTD_CCtx_params,
     pub ldmState: Option<ldmState_t>,
-    pub ldmNextSrc: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -561,6 +560,8 @@ pub fn ZSTDMT_serialState_reset(
         ZSTD_ldm_adjustParameters(&mut params.ldmParams, &params.cParams);
         ZSTDMT_setNbSeq(seqPool, ZSTD_ldm_getMaxNbSeq(params.ldmParams, jobSize));
         let mut state = ldmState_t::new(&params.ldmParams);
+        // Reset the window
+        crate::compress::match_state::ZSTD_window_init(&mut state.window);
         if let Some(dict) = dict.filter(|dict| !dict.is_empty()) {
             ZSTD_ldm_fillHashTable(&mut state, dict, ZSTD_WINDOW_START_INDEX, &params.ldmParams);
             state.loadedDictEnd = if params.forceWindow != 0 {
@@ -577,7 +578,6 @@ pub fn ZSTDMT_serialState_reset(
     params.jobSize = jobSize;
     serialState.params = params;
     serialState.ldmState = ldmState;
-    serialState.ldmNextSrc = ZSTD_WINDOW_START_INDEX;
     0
 }
 
@@ -592,7 +592,6 @@ pub fn ZSTDMT_serialState_free(serialState: &mut SerialState) {
     serialState.nextJobID = 0;
     serialState.params = ZSTD_CCtx_params::default();
     serialState.ldmState = None;
-    serialState.ldmNextSrc = ZSTD_WINDOW_START_INDEX;
 }
 
 /// Serial-state step used by the upstream `ZSTDMT_serialState_genSequences`
@@ -854,13 +853,13 @@ fn ZSTDMT_runQueuedJob(opaque: *mut core::ffi::c_void) {
 
 /// Serial LDM generation step corresponding to upstream
 /// `ZSTDMT_serialState_genSequences`. When LDM is disabled, only
-/// advances `serial.nextJobID`; otherwise builds the `rawSeqStore`
-/// over `prefix ++ src` and parks it on the job slot.
+/// advances `serial.nextJobID`; otherwise runs LDM over the serial
+/// window and parks the `rawSeqStore` on the job slot. Runs on the
+/// calling thread when the job is created, in job order.
 fn ZSTDMT_prepareJobSequences(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
     let Some(job) = mtctx.jobs.get(wJobID) else {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::Generic);
     };
-    let prefix_range = job.prefix;
     let src_range = job.src;
     let job_id = job.jobID;
 
@@ -879,10 +878,8 @@ fn ZSTDMT_prepareJobSequences(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
         return 0;
     }
 
-    let prefix = range_as_slice(prefix_range);
-    let src = range_as_slice(src_range);
     let ldmParams: ldmParams_t = serial_params.ldmParams;
-    let required_capacity = ZSTD_ldm_getMaxNbSeq(ldmParams, src.len()).max(1);
+    let required_capacity = ZSTD_ldm_getMaxNbSeq(ldmParams, src_range.size).max(1);
 
     let mut rawSeqStore = if let Some(seqPool) = mtctx.seqPool.as_mut() {
         let mut seq = ZSTDMT_getSeq(seqPool);
@@ -902,45 +899,56 @@ fn ZSTDMT_prepareJobSequences(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
     rawSeqStore.pos = 0;
     rawSeqStore.posInSequence = 0;
 
-    if mtctx.serial.ldmState.is_none() {
-        mtctx.serial.ldmState = Some(ldmState_t::new(&ldmParams));
-        mtctx.serial.ldmNextSrc = ZSTD_WINDOW_START_INDEX;
-    }
-    let ldmState = mtctx
-        .serial
-        .ldmState
-        .as_mut()
-        .expect("LDM state initialized");
-    // The serial LDM tables persist across jobs, but this Rust MT shim
-    // only materializes `prefix ++ src` for matching. Older table
-    // entries remain available when they point into that prefix; entries
-    // older than the carried prefix are rejected by the low-limit below.
-    let src_abs_start = mtctx.serial.ldmNextSrc;
-    let window_abs_start = src_abs_start.wrapping_sub(prefix.len() as u32);
-    ldmState.window.base_offset = window_abs_start;
-    ldmState.window.nextSrc = window_abs_start.wrapping_add((prefix.len() + src.len()) as u32);
-    ldmState.window.dictBase_offset = window_abs_start;
-    ldmState.window.dictLimit = window_abs_start;
-    ldmState.window.lowLimit = window_abs_start;
-    if !prefix.is_empty() {
-        ZSTD_ldm_fillHashTable(ldmState, prefix, window_abs_start, &ldmParams);
-    }
-    let mut window_buf = Vec::with_capacity(prefix.len() + src.len());
-    window_buf.extend_from_slice(prefix);
-    window_buf.extend_from_slice(src);
-    let rc = ZSTD_ldm_generateSequences(
-        ldmState,
-        &mut rawSeqStore,
-        &ldmParams,
-        &window_buf,
-        &[],
-        prefix.len(),
-        window_buf.len(),
+    // Upstream: `ZSTD_window_update(&ldmState.window, src.start, src.size, 0)`
+    // then `ZSTD_ldm_generateSequences` over that window. Job input lives
+    // in the round buffer, so the LDM window spans it (prefix and, after
+    // the buffer wraps, extDict), not only this job's overlap.
+    let roundStart = mtctx.roundBuff.buffer.start();
+    let round: &[u8] = &mtctx.roundBuff.buffer.data;
+    let Some(pos) = src_range
+        .start
+        .checked_sub(roundStart)
+        .filter(|&pos| pos + src_range.size <= round.len())
+    else {
+        return crate::common::error::ERROR(crate::common::error::ErrorCode::Generic);
+    };
+    let Some(ldmState) = mtctx.serial.ldmState.as_mut() else {
+        return crate::common::error::ERROR(crate::common::error::ErrorCode::MemoryAllocation);
+    };
+    let mem = crate::compress::match_state::ZSTD_winMem::Input(roundStart);
+    crate::compress::match_state::ZSTD_window_update(
+        &mut ldmState.window,
+        mem,
+        pos,
+        src_range.size,
+        false,
     );
+    let src = crate::compress::zstd_compress::ZSTD_src {
+        mem,
+        buf: round,
+        pos,
+        size: src_range.size,
+        dictMem: if ldmState.window.dictBase_mem == mem { round } else { &[] },
+    };
+    let rc = match crate::compress::zstd_compress::ZSTD_blockView_enter(&mut ldmState.window, &src) {
+        Ok(view) => {
+            let rc = ZSTD_ldm_generateSequences(
+                ldmState,
+                &mut rawSeqStore,
+                &ldmParams,
+                view.window,
+                view.dictBase,
+                view.istart,
+                view.window.len(),
+            );
+            crate::compress::zstd_compress::ZSTD_blockView_exit(&mut ldmState.window, &view);
+            rc
+        }
+        Err(e) => e,
+    };
     if crate::common::error::ERR_isError(rc) {
         return rc;
     }
-    mtctx.serial.ldmNextSrc = src_abs_start.wrapping_add(src.len() as u32);
     ZSTDMT_serialState_noteSequencesFinished(
         &mut mtctx.serial,
         &mut rawSeqStore,
@@ -1173,35 +1181,48 @@ pub fn ZSTDMT_getInputDataInUse(mtctx: &ZSTDMT_CCtx) -> Range {
     Range::default()
 }
 
-/// Port of `ZSTDMT_doesOverlapWindow`.
-pub fn ZSTDMT_doesOverlapWindow(buffer: &Buffer, window: Range) -> i32 {
-    let extDict = Range {
-        start: window.start,
-        size: 0,
+/// Port of `ZSTDMT_doesOverlapWindow`. Window memory is named by tag;
+/// only the round buffer (`roundStart`) can overlap an input section.
+pub fn ZSTDMT_doesOverlapWindow(
+    buffer: &Buffer,
+    window: &crate::compress::match_state::ZSTD_window_t,
+    roundStart: usize,
+) -> i32 {
+    let mem = crate::compress::match_state::ZSTD_winMem::Input(roundStart);
+    let extDict = if window.dictBase_mem == mem {
+        Range {
+            start: roundStart
+                .wrapping_add(window.lowLimit.wrapping_sub(window.dictBase_offset) as usize),
+            size: window.dictLimit.wrapping_sub(window.lowLimit) as usize,
+        }
+    } else {
+        Range::default()
     };
-    let prefix = Range {
-        start: window.start,
-        size: window.size,
+    let prefix = if window.base_mem == mem {
+        Range {
+            start: roundStart
+                .wrapping_add(window.dictLimit.wrapping_sub(window.base_offset) as usize),
+            size: window.nextSrc.wrapping_sub(window.dictLimit) as usize,
+        }
+    } else {
+        Range::default()
     };
-    if ZSTDMT_isOverlapped(buffer, extDict) != 0 {
-        return 1;
-    }
-    ZSTDMT_isOverlapped(buffer, prefix)
+    (ZSTDMT_isOverlapped(buffer, extDict) != 0 || ZSTDMT_isOverlapped(buffer, prefix) != 0) as i32
 }
 
-/// Port of `ZSTDMT_waitForLdmComplete`.
+/// Port of `ZSTDMT_waitForLdmComplete`. Upstream waits until the serial
+/// LDM step of the jobs in flight has moved its window past `buffer`.
+/// Here that step runs when each job is created, so it is already done:
+/// the window is final and does not overlap (the round buffer is sized
+/// for the LDM window, as upstream).
 pub fn ZSTDMT_waitForLdmComplete(mtctx: &mut ZSTDMT_CCtx, buffer: &Buffer) {
-    if mtctx.params.ldmParams.enableLdm != ZSTD_ParamSwitch_e::ZSTD_ps_enable {
-        return;
-    }
-
-    let mut attempts = 0u32;
-    while attempts < 2 {
-        let inUse = ZSTDMT_getInputDataInUse(mtctx);
-        if ZSTDMT_doesOverlapWindow(buffer, inUse) == 0 {
-            break;
+    if mtctx.params.ldmParams.enableLdm == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
+        if let Some(ldmState) = mtctx.serial.ldmState.as_ref() {
+            debug_assert_eq!(
+                ZSTDMT_doesOverlapWindow(buffer, &ldmState.window, mtctx.roundBuff.buffer.start()),
+                0
+            );
         }
-        attempts += 1;
     }
 }
 
@@ -1656,7 +1677,6 @@ pub fn ZSTDMT_initCStream_internal(
             nextJobID: 0,
             params: mtctx.params,
             ldmState: None,
-            ldmNextSrc: ZSTD_WINDOW_START_INDEX,
         };
     }
     0
@@ -1769,7 +1789,6 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
             nextJobID: job.jobID + 1,
             params: job.params,
             ldmState: None,
-            ldmNextSrc: ZSTD_WINDOW_START_INDEX,
         },
         cctx,
         &job.rawSeqStore,
@@ -2235,8 +2254,10 @@ mod tests {
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
         assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 0), 0);
 
+        // Job input lives in the round buffer, as upstream.
         let src = vec![b'a'; 4096];
-        mt.inBuff.buffer = Buffer::from_vec(src.clone());
+        assert_eq!(ZSTDMT_tryGetInputRange(&mut mt), 1);
+        assert!(ZSTDMT_copyToInputBuffer(&mut mt, &src));
         mt.inBuff.filled = src.len();
 
         assert_eq!(
@@ -2245,6 +2266,9 @@ mod tests {
         );
         let job = &mt.jobs[0];
         assert!(job.rawSeqStore.capacity > 0);
+        // The serial LDM window now covers the job input.
+        let window = mt.serial.ldmState.as_ref().expect("ldm state").window;
+        assert_eq!(window.nextSrc - ZSTD_WINDOW_START_INDEX, src.len() as u32);
         assert!(mt
             .serial
             .ldmState

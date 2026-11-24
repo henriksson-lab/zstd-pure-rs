@@ -467,15 +467,15 @@ pub(crate) struct ZSTD_blockView<'a> {
     pub(crate) window: &'a [u8],
     pub(crate) dictBase: &'a [u8],
     pub(crate) istart: usize,
-    prefixPos: usize,
-    realDictBase: u32,
+    /// `view offset - real offset` for `base` and `dictBase`.
+    baseDelta: u32,
+    dictDelta: u32,
 }
 
 pub(crate) fn ZSTD_blockView_enter<'a>(
-    ms: &mut crate::compress::match_state::ZSTD_MatchState_t,
+    w: &mut crate::compress::match_state::ZSTD_window_t,
     src: &ZSTD_src<'a>,
 ) -> Result<ZSTD_blockView<'a>, usize> {
-    let w = ms.window;
     let blockEnd = src.pos + src.size;
     let prefixPos = w.dictLimit.wrapping_sub(w.base_offset) as usize;
     if prefixPos > src.pos || blockEnd > src.buf.len() {
@@ -491,25 +491,27 @@ pub(crate) fn ZSTD_blockView_enter<'a>(
     } else {
         &[]
     };
-    ms.window.base_offset = w.dictLimit;
-    ms.window.dictBase_offset = w.lowLimit;
+    let baseDelta = w.dictLimit.wrapping_sub(w.base_offset);
+    let dictDelta = w.lowLimit.wrapping_sub(w.dictBase_offset);
+    w.base_offset = w.dictLimit;
+    w.dictBase_offset = w.lowLimit;
     Ok(ZSTD_blockView {
         window: &src.buf[prefixPos..blockEnd],
         dictBase,
         istart: src.pos - prefixPos,
-        prefixPos,
-        realDictBase: w.dictBase_offset,
+        baseDelta,
+        dictDelta,
     })
 }
 
 pub(crate) fn ZSTD_blockView_exit(
-    ms: &mut crate::compress::match_state::ZSTD_MatchState_t,
+    w: &mut crate::compress::match_state::ZSTD_window_t,
     view: &ZSTD_blockView<'_>,
 ) {
-    // `ZSTD_initStats_ultra` may move `base` (upstream `base -= srcSize`):
-    // carry the change back into the real offset.
-    ms.window.base_offset = ms.window.base_offset.wrapping_sub(view.prefixPos as u32);
-    ms.window.dictBase_offset = view.realDictBase;
+    // `ZSTD_initStats_ultra` (`base -= srcSize`) and overflow correction
+    // move the offsets while the view is active: carry the change back.
+    w.base_offset = w.base_offset.wrapping_sub(view.baseDelta);
+    w.dictBase_offset = w.dictBase_offset.wrapping_sub(view.dictDelta);
 }
 
 /// Rust-only: block-compressor dispatch over a block view (upstream calls
@@ -583,7 +585,7 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
 
     // select and store sequences
     cctx.next_rep = cctx.prev_rep;
-    let view = match ZSTD_blockView_enter(ms, src) {
+    let view = match ZSTD_blockView_enter(&mut ms.window, src) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -592,7 +594,7 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
     {
         debug_assert!(cctx.appliedParams.ldmEnable == ZSTD_ParamSwitch_e::ZSTD_ps_disable);
         if ZSTD_hasExtSeqProd(&cctx.appliedParams) {
-            ZSTD_blockView_exit(ms, &view);
+            ZSTD_blockView_exit(&mut ms.window, &view);
             return ERROR(ErrorCode::ParameterCombinationUnsupported);
         }
         // Updates ldmSeqStore.pos
@@ -608,35 +610,39 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
         )
     } else if cctx.appliedParams.ldmEnable == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
         if ZSTD_hasExtSeqProd(&cctx.appliedParams) {
-            ZSTD_blockView_exit(ms, &view);
+            ZSTD_blockView_exit(&mut ms.window, &view);
             return ERROR(ErrorCode::ParameterCombinationUnsupported);
         }
         let ldmParams = cctx.appliedParams.ldmParams;
         let Some(ldmState) = cctx.ldmState.as_mut() else {
-            ZSTD_blockView_exit(ms, &view);
+            ZSTD_blockView_exit(&mut ms.window, &view);
             return ERROR(ErrorCode::Generic);
         };
         let rawSeqStore = &mut cctx.ldmSequences;
         rawSeqStore.size = 0;
         rawSeqStore.pos = 0;
         rawSeqStore.posInSequence = 0;
-        // The LDM window tracks the same memory as the match state's
-        // window; give it the same view.
-        let ldmRealBase = ldmState.window.base_offset;
-        ldmState.window.base_offset = ms.window.base_offset;
-        let lowestIndex = ldmState.window.dictLimit.max(ms.window.base_offset);
-        let rc = ZSTD_ldm_generateSequences(
-            ldmState,
-            rawSeqStore,
-            &ldmParams,
-            view.window,
-            view.istart,
-            view.window.len(),
-            lowestIndex,
-        );
-        ldmState.window.base_offset = ldmRealBase;
+        // The LDM window references the same memory as the match state's
+        // window (upstream updates both with the same `src`), with its own
+        // limits.
+        let rc = match ZSTD_blockView_enter(&mut ldmState.window, src) {
+            Ok(ldmView) => {
+                let rc = ZSTD_ldm_generateSequences(
+                    ldmState,
+                    rawSeqStore,
+                    &ldmParams,
+                    ldmView.window,
+                    ldmView.dictBase,
+                    ldmView.istart,
+                    ldmView.window.len(),
+                );
+                ZSTD_blockView_exit(&mut ldmState.window, &ldmView);
+                rc
+            }
+            Err(e) => e,
+        };
         if ERR_isError(rc) {
-            ZSTD_blockView_exit(ms, &view);
+            ZSTD_blockView_exit(&mut ms.window, &view);
             return rc;
         }
         // Updates ldmSeqStore.pos
@@ -667,7 +673,7 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
         // Return early if there is no error, since we don't need to worry
         // about last literals.
         if !ERR_isError(nbPostProcessedSeqs) {
-            ZSTD_blockView_exit(ms, &view);
+            ZSTD_blockView_exit(&mut ms.window, &view);
             let extSeqs = &extSeqs[..nbPostProcessedSeqs];
             let mut seqPos = ZSTD_SequencePosition::default();
             let seqLenSum = ZSTD_fastSequenceLengthSum(extSeqs);
@@ -692,7 +698,7 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
         }
         // Propagate the error if fallback is disabled
         if cctx.appliedParams.enableMatchFinderFallback == 0 {
-            ZSTD_blockView_exit(ms, &view);
+            ZSTD_blockView_exit(&mut ms.window, &view);
             return nbPostProcessedSeqs;
         }
         // Fallback to software matchfinder
@@ -719,7 +725,7 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
             resolvedUseRowMatchFinder,
         )
     };
-    ZSTD_blockView_exit(ms, &view);
+    ZSTD_blockView_exit(&mut ms.window, &view);
     if ERR_isError(lastLLSize) {
         return lastLLSize;
     }
@@ -6555,27 +6561,17 @@ pub fn ZSTD_shouldAttachDict(
     pledgedSrcSize: u64,
 ) -> bool {
     use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
-    let strategy = cdict.cParams.strategy as usize;
+    let strategy = cdict.matchState.cParams.strategy as usize;
     let cutoff = attachDictSizeCutoffs
         .get(strategy)
         .copied()
         .unwrap_or(attachDictSizeCutoffs[1]);
-    // Rust divergence (temporary): with LDM enabled the dictionary is never
-    // attached. LDM compresses the gaps between its matches starting
-    // mid-block, and this port has no window-aware dictMatchState variants
-    // for the fast/dfast/bt match finders, so the attached-dictionary path
-    // read out of bounds and produced corrupt frames (found by fuzzing).
-    // Loading the dictionary instead keeps every block in the noDict/extDict
-    // modes, which have window-aware variants. Remove once those exist.
-    let ldm = params.ldmEnable == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable
-        || params.ldmParams.enableLdm == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable;
-    !ldm && (cdict.dedicatedDictSearch != 0 || {
-        let fits = pledgedSrcSize <= cutoff as u64
+    cdict.matchState.dedicatedDictSearch != 0
+        || ((pledgedSrcSize <= cutoff as u64
             || pledgedSrcSize == ZSTD_CONTENTSIZE_UNKNOWN
-            || params.attachDictPref == ZSTD_dictAttachPref_e::ZSTD_dictForceAttach;
-        fits && params.attachDictPref != ZSTD_dictAttachPref_e::ZSTD_dictForceCopy
-            && params.forceWindow == 0
-    })
+            || params.attachDictPref == ZSTD_dictAttachPref_e::ZSTD_dictForceAttach)
+            && params.attachDictPref != ZSTD_dictAttachPref_e::ZSTD_dictForceCopy
+            && params.forceWindow == 0)
 }
 
 

@@ -4770,7 +4770,11 @@ fn zstd_public_api_surface_touches_every_entry_point() {
         entropy: ZSTD_entropyCTables_t::default(),
         rep: ZSTD_REP_START_VALUE,
         dedicatedDictSearch: 1,
-        matchState: crate::compress::match_state::ZSTD_MatchState_t::new(cp).into(),
+        matchState: {
+            let mut ms = crate::compress::match_state::ZSTD_MatchState_t::new(cp);
+            ms.dedicatedDictSearch = 1;
+            ms.into()
+        },
         customMem: ZSTD_customMem::default(),
     });
     let mut attach_params = ZSTD_CCtx_params::default();

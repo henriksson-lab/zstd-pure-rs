@@ -933,9 +933,9 @@ fn ZSTDMT_prepareJobSequences(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
         &mut rawSeqStore,
         &ldmParams,
         &window_buf,
+        &[],
         prefix.len(),
         window_buf.len(),
-        0,
     );
     if crate::common::error::ERR_isError(rc) {
         return rc;

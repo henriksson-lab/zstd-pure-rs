@@ -557,9 +557,10 @@ pub fn ZSTD_ldm_countBackwardsMatch_2segments(
         pMatch_pos,
         pMatchBase_pos,
     );
-    // Match either entirely inside segment, or segment *is* ext-dict.
-    if pMatch_pos.saturating_sub(matchLength) != pMatchBase_pos
-        || pMatchBase_pos == pExtDictStart_pos
+    // Match either entirely inside segment, or segment *is* ext-dict
+    // (upstream: `pMatchBase == pExtDictStart`, a pointer comparison).
+    if pMatch_pos - matchLength != pMatchBase_pos
+        || (core::ptr::eq(pMatch.as_ptr(), pExtDict.as_ptr()) && pMatchBase_pos == pExtDictStart_pos)
     {
         return matchLength;
     }
@@ -653,9 +654,9 @@ pub fn ZSTD_ldm_generateSequences_internal(
     rawSeqStore: &mut RawSeqStore_t,
     params: &ldmParams_t,
     window_buf: &[u8],
+    dict_buf: &[u8],
     ip_pos: usize,
     iend_pos: usize,
-    _lowestIndex: u32,
 ) -> usize {
     let minMatchLength = params.minMatchLength as usize;
     let entsPerBucket = 1u32 << params.bucketSizeLog;
@@ -674,17 +675,20 @@ pub fn ZSTD_ldm_generateSequences_internal(
     } else {
         dictLimit
     };
-    let lowPrefixPtr = dictLimit.saturating_sub(base_offset) as usize;
+    let lowPrefixPtr = dictLimit.wrapping_sub(base_offset) as usize;
     let dictStart = if extDict {
-        ldmState.window.lowLimit.saturating_sub(dictBase_offset) as usize
+        ldmState.window.lowLimit.wrapping_sub(dictBase_offset) as usize
     } else {
         0
     };
     let dictEnd = if extDict {
-        dictLimit.saturating_sub(dictBase_offset) as usize
+        dictLimit.wrapping_sub(dictBase_offset) as usize
     } else {
         0
     };
+    // Rust: the extDict memory must hold [dictStart, dictEnd); without it
+    // (no extDict passed) its candidates are skipped.
+    let extDictReadable = extDict && dictStart <= dictEnd && dictEnd <= dict_buf.len();
 
     let istart = ip_pos;
     let srcSize = iend_pos - istart;
@@ -758,64 +762,56 @@ pub fn ZSTD_ldm_generateSequences_internal(
                 }
                 let (cur_fwd, cur_bwd) = if extDict {
                     let match_in_dict = cur.offset < dictLimit;
-                    // Rust divergence (temporary): the extDict bytes live in
-                    // `ms.dictContent`, not in `window_buf`, so candidates in
-                    // the extDict cannot be read from here (indexing them in
-                    // `window_buf` compared the wrong bytes or ran past its
-                    // end; found by fuzzing). Skip them until the extDict
-                    // buffer is passed in. Correct output; fewer LDM matches.
-                    if match_in_dict {
+                    if match_in_dict && !extDictReadable {
                         continue;
                     }
-                    let pMatch = if match_in_dict {
-                        cur.offset.saturating_sub(dictBase_offset) as usize
+                    let (match_buf, pMatch, matchEnd, lowMatchPtr) = if match_in_dict {
+                        (
+                            dict_buf,
+                            cur.offset.wrapping_sub(dictBase_offset) as usize,
+                            dictEnd,
+                            dictStart,
+                        )
                     } else {
-                        cur.offset.saturating_sub(base_offset) as usize
+                        (
+                            window_buf,
+                            cur.offset.wrapping_sub(base_offset) as usize,
+                            iend_pos,
+                            lowPrefixPtr,
+                        )
                     };
-                    if (!match_in_dict && pMatch >= split_pos)
-                        || pMatch.saturating_add(minMatchLength) > window_buf.len()
-                    {
+                    // Rust: candidates must lie in their memory before the
+                    // split (upstream relies on the table invariant).
+                    if pMatch >= matchEnd || pMatch < lowMatchPtr || (!match_in_dict && pMatch >= split_pos) {
                         continue;
                     }
-                    let matchEnd = if match_in_dict { dictEnd } else { iend_pos };
-                    if matchEnd > window_buf.len() || pMatch >= matchEnd {
-                        continue;
-                    }
-                    let lowMatchPtr = if match_in_dict {
-                        dictStart
-                    } else {
-                        lowPrefixPtr
-                    };
                     let cur_fwd = ZSTD_count_2segments(
                         window_buf,
                         split_pos,
                         iend_pos,
                         lowPrefixPtr,
-                        window_buf,
+                        match_buf,
                         pMatch,
                         matchEnd,
                     );
                     if cur_fwd < minMatchLength {
                         continue;
                     }
-                    // Rust (temporary, see above): extend backwards within the
-                    // prefix only; continuing into the extDict would read it
-                    // from `window_buf`, where it does not live.
-                    let _ = (lowMatchPtr, dictStart, dictEnd);
-                    let cur_bwd = ZSTD_ldm_countBackwardsMatch(
+                    let cur_bwd = ZSTD_ldm_countBackwardsMatch_2segments(
                         window_buf,
                         split_pos,
                         anchor,
-                        window_buf,
+                        match_buf,
                         pMatch,
-                        lowPrefixPtr,
+                        lowMatchPtr,
+                        if extDictReadable { dict_buf } else { &[] },
+                        dictStart,
+                        if extDictReadable { dictEnd } else { 0 },
                     );
                     (cur_fwd, cur_bwd)
                 } else {
-                    let pMatch = cur.offset.saturating_sub(base_offset) as usize;
-                    if pMatch >= split_pos
-                        || pMatch.saturating_add(minMatchLength) > window_buf.len()
-                    {
+                    let pMatch = cur.offset.wrapping_sub(base_offset) as usize;
+                    if pMatch >= split_pos || pMatch < lowPrefixPtr {
                         continue;
                     }
                     let cur_fwd = ZSTD_count(window_buf, split_pos, pMatch, iend_pos);
@@ -999,9 +995,9 @@ pub fn ZSTD_ldm_generateSequences(
     sequences: &mut RawSeqStore_t,
     params: &ldmParams_t,
     window_buf: &[u8],
+    dict_buf: &[u8],
     src_pos: usize,
     src_end: usize,
-    lowestIndex: u32,
 ) -> usize {
     let srcSize = src_end - src_pos;
     let maxDist = 1u32 << params.windowLog;
@@ -1048,15 +1044,7 @@ pub fn ZSTD_ldm_generateSequences(
             &mut ldmState.loadedDictEnd,
         );
 
-        let newLeftoverSize = ZSTD_ldm_generateSequences_internal(
-            ldmState,
-            sequences,
-            params,
-            window_buf,
-            chunkStart,
-            chunkEnd,
-            lowestIndex,
-        );
+        let newLeftoverSize = ZSTD_ldm_generateSequences_internal(ldmState, sequences, params, window_buf, dict_buf, chunkStart, chunkEnd);
         if crate::common::error::ERR_isError(newLeftoverSize) {
             return newLeftoverSize;
         }
@@ -1590,7 +1578,7 @@ mod tests {
         let mut store = RawSeqStore_t::with_capacity(1024);
 
         let leftover =
-            ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, 0, buf.len(), 0);
+            ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, &[], 0, buf.len());
         assert!(leftover <= buf.len());
         assert!(store.size > 0, "expected at least one LDM sequence");
 
@@ -1630,7 +1618,7 @@ mod tests {
         let mut st = ldmState_t::new(&lp);
         let mut store = RawSeqStore_t::with_capacity(0);
         let rc =
-            ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, 0, buf.len(), 0);
+            ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, &[], 0, buf.len());
 
         assert_eq!(
             crate::common::error::ERR_getErrorCode(rc),
@@ -1651,7 +1639,7 @@ mod tests {
         let mut store = RawSeqStore_t::with_capacity(1024);
 
         let leftover =
-            ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, 0, buf.len(), 0);
+            ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, &[], 0, buf.len());
         // Allowed to be zero sequences; most of the buffer stays
         // as leftover literals.
         assert_eq!(
@@ -1679,15 +1667,7 @@ mod tests {
             let mut store = RawSeqStore_t::with_capacity(4);
             let buf: Vec<u8> = (0..src_size as u8).collect();
 
-            let leftover = ZSTD_ldm_generateSequences_internal(
-                &mut st,
-                &mut store,
-                &lp,
-                &buf,
-                0,
-                buf.len(),
-                0,
-            );
+            let leftover = ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, &[], 0, buf.len());
 
             assert_eq!(leftover, src_size);
             assert_eq!(store.size, 0);
@@ -1712,15 +1692,7 @@ mod tests {
         st_zero.window.lowLimit = 0;
         st_zero.window.nextSrc = buf.len() as u32;
         let mut store_zero = RawSeqStore_t::with_capacity(1024);
-        let leftover_zero = ZSTD_ldm_generateSequences_internal(
-            &mut st_zero,
-            &mut store_zero,
-            &lp,
-            &buf,
-            0,
-            buf.len(),
-            0,
-        );
+        let leftover_zero = ZSTD_ldm_generateSequences_internal(&mut st_zero, &mut store_zero, &lp, &buf, &[], 0, buf.len());
 
         let mut st_shifted = ldmState_t::new(&lp);
         st_shifted.window.base_offset = 10_000;
@@ -1729,15 +1701,7 @@ mod tests {
         st_shifted.window.nextSrc = st_shifted.window.base_offset.wrapping_add(buf.len() as u32);
         let mut store_shifted = RawSeqStore_t::with_capacity(1024);
         let lowest = st_shifted.window.dictLimit;
-        let leftover_shifted = ZSTD_ldm_generateSequences_internal(
-            &mut st_shifted,
-            &mut store_shifted,
-            &lp,
-            &buf,
-            0,
-            buf.len(),
-            lowest,
-        );
+        let leftover_shifted = ZSTD_ldm_generateSequences_internal(&mut st_shifted, &mut store_shifted, &lp, &buf, &[], 0, buf.len());
 
         assert_eq!(leftover_shifted, leftover_zero);
         assert_eq!(store_shifted.size, store_zero.size);
@@ -1779,15 +1743,7 @@ mod tests {
 
         let mut store = RawSeqStore_t::with_capacity(1024);
         let lowest = st.window.lowLimit;
-        let leftover = ZSTD_ldm_generateSequences_internal(
-            &mut st,
-            &mut store,
-            &lp,
-            &buf,
-            dict.len(),
-            buf.len(),
-            lowest,
-        );
+        let leftover = ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, &[], dict.len(), buf.len());
 
         assert!(
             leftover < src.len(),
@@ -1824,15 +1780,7 @@ mod tests {
 
             let mut store = RawSeqStore_t::with_capacity(1024);
             let lowest = st.window.lowLimit;
-            let leftover = ZSTD_ldm_generateSequences_internal(
-                &mut st,
-                &mut store,
-                &lp,
-                &buf,
-                dict.len(),
-                buf.len(),
-                lowest,
-            );
+            let leftover = ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, &[], dict.len(), buf.len());
             assert!(!crate::common::error::ERR_isError(leftover));
             (
                 leftover,
@@ -2053,7 +2001,7 @@ mod tests {
         let mut st = ldmState_t::new(&lp);
         let mut store = RawSeqStore_t::with_capacity(4096);
 
-        ZSTD_ldm_generateSequences(&mut st, &mut store, &lp, &buf, 0, buf.len(), 0);
+        ZSTD_ldm_generateSequences(&mut st, &mut store, &lp, &buf, &[], 0, buf.len());
         assert!(store.size > 0);
         // A repeat that starts at >1 MB distance should be caught.
         let hit = store.seq[..store.size].iter().any(|s| {
@@ -2099,22 +2047,14 @@ mod tests {
         let lp = ldm_params_for(3);
         let mut probe_st = ldmState_t::new(&lp);
         let mut probe_store = RawSeqStore_t::with_capacity(4096);
-        let probe_rc = ZSTD_ldm_generateSequences(
-            &mut probe_st,
-            &mut probe_store,
-            &lp,
-            &buf,
-            0,
-            CHUNK_SIZE,
-            0,
-        );
+        let probe_rc = ZSTD_ldm_generateSequences(&mut probe_st, &mut probe_store, &lp, &buf, &[], 0, CHUNK_SIZE);
         assert_eq!(probe_rc, 0);
         assert!(probe_store.size > 0);
 
         let mut st = ldmState_t::new(&lp);
         let mut store = RawSeqStore_t::with_capacity(probe_store.size);
 
-        let rc = ZSTD_ldm_generateSequences(&mut st, &mut store, &lp, &buf, 0, buf.len(), 0);
+        let rc = ZSTD_ldm_generateSequences(&mut st, &mut store, &lp, &buf, &[], 0, buf.len());
 
         assert_eq!(store.size, store.capacity);
         assert_eq!(rc, 0);
@@ -2156,15 +2096,7 @@ mod tests {
         st.loadedDictEnd = 50;
 
         let data = vec![0u8; 2048];
-        let rc = ZSTD_ldm_generateSequences(
-            &mut st,
-            &mut RawSeqStore_t::with_capacity(8),
-            &lp,
-            &data,
-            0,
-            data.len(),
-            0,
-        );
+        let rc = ZSTD_ldm_generateSequences(&mut st, &mut RawSeqStore_t::with_capacity(8), &lp, &data, &[], 0, data.len());
 
         assert_eq!(rc, 0);
         assert_eq!(st.window.lowLimit, 2048 - (1u32 << lp.windowLog));

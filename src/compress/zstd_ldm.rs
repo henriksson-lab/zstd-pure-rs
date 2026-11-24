@@ -1079,34 +1079,31 @@ pub fn ZSTD_ldm_blockCompress(
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; 3],
     src: &[u8],
+    src_start: usize,
     useRowMatchFinder: ZSTD_ParamSwitch_e,
 ) -> usize {
-    use crate::compress::match_state::{
-        ZSTD_dictMode_e, ZSTD_matchState_dictMode, ZSTD_resolveRowMatchFinderMode,
-        ZSTD_rowMatchFinderUsed,
-    };
+    // Rust signature note: `src` is the window buffer up to the block end
+    // (`src[0]` has index `ms.window.base_offset`) and the block starts at
+    // `src_start`. Upstream passes the block pointer and reaches history
+    // through `ms->window.base`; the inner compressors here get the same
+    // view through `ZSTD_blockCompressor_window`.
+    use crate::compress::match_state::ZSTD_resolveRowMatchFinderMode;
     use crate::compress::seq_store::{ZSTD_storeSeq, OFFSET_TO_OFFBASE};
-    use crate::compress::zstd_compress::ZSTD_selectBlockCompressor;
-    use crate::compress::zstd_compress_sequences::{
-        ZSTD_btlazy2, ZSTD_dfast, ZSTD_fast, ZSTD_greedy, ZSTD_lazy, ZSTD_lazy2,
-    };
+    use crate::compress::zstd_compress::ZSTD_blockCompressor_window;
 
     let cParams = ms.cParams;
     let minMatch = cParams.minMatch;
-    let istart = 0usize;
+    let resolvedUseRowMatchFinder = ZSTD_resolveRowMatchFinderMode(useRowMatchFinder, &cParams);
+    let istart = src_start;
     let iend = src.len();
     let mut ip = istart;
 
     if cParams.strategy >= ZSTD_btopt {
-        let blockCompressor = ZSTD_selectBlockCompressor(
-            cParams.strategy,
-            useRowMatchFinder,
-            ZSTD_matchState_dictMode(ms),
-        );
         ms.ldmSeqStore = Some(rawSeqStore.clone());
-        let lastLLSize = blockCompressor(ms, seqStore, rep, src);
+        let lastLLSize =
+            ZSTD_blockCompressor_window(ms, seqStore, rep, src, istart, resolvedUseRowMatchFinder);
         ms.ldmSeqStore = None;
-        ZSTD_ldm_skipRawSeqStoreBytes(rawSeqStore, src.len());
+        ZSTD_ldm_skipRawSeqStoreBytes(rawSeqStore, iend - istart);
         return lastLLSize;
     }
 
@@ -1128,78 +1125,14 @@ pub fn ZSTD_ldm_blockCompress(
 
         let literal_start = ip;
         let literal_end = ip + sequence.litLength as usize;
-        let newLitLength = match ZSTD_matchState_dictMode(ms) {
-            ZSTD_dictMode_e::ZSTD_noDict if cParams.strategy == ZSTD_fast => {
-                crate::compress::zstd_fast::ZSTD_compressBlock_fast_noDict_generic(
-                    ms,
-                    seqStore,
-                    rep,
-                    &src[..literal_end],
-                    literal_start,
-                    cParams.minMatch,
-                )
-            }
-            ZSTD_dictMode_e::ZSTD_noDict if cParams.strategy == ZSTD_dfast => {
-                crate::compress::zstd_double_fast::ZSTD_compressBlock_doubleFast_noDict_generic(
-                    ms,
-                    seqStore,
-                    rep,
-                    &src[..literal_end],
-                    literal_start,
-                    cParams.minMatch,
-                )
-            }
-            ZSTD_dictMode_e::ZSTD_noDict
-                if cParams.strategy == ZSTD_greedy
-                    || cParams.strategy == ZSTD_lazy
-                    || cParams.strategy == ZSTD_lazy2 =>
-            {
-                let searchMethod = if ZSTD_rowMatchFinderUsed(cParams.strategy, useRowMatchFinder) {
-                    crate::compress::zstd_lazy::searchMethod_e::search_rowHash
-                } else {
-                    crate::compress::zstd_lazy::searchMethod_e::search_hashChain
-                };
-                let depth = if cParams.strategy == ZSTD_greedy {
-                    0
-                } else if cParams.strategy == ZSTD_lazy {
-                    1
-                } else {
-                    2
-                };
-                crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                    ms,
-                    seqStore,
-                    rep,
-                    &src[..literal_end],
-                    literal_start,
-                    searchMethod,
-                    depth,
-                    ZSTD_dictMode_e::ZSTD_noDict,
-                )
-            }
-            ZSTD_dictMode_e::ZSTD_noDict if cParams.strategy == ZSTD_btlazy2 => {
-                crate::compress::zstd_lazy::ZSTD_compressBlock_btlazy2_window(
-                    ms,
-                    seqStore,
-                    rep,
-                    &src[..literal_end],
-                    literal_start,
-                    literal_end,
-                )
-            }
-            dictMode => {
-                let blockCompressor = ZSTD_selectBlockCompressor(
-                    cParams.strategy,
-                    ZSTD_resolveRowMatchFinderMode(useRowMatchFinder, &cParams),
-                    dictMode,
-                );
-                let saved_base = ms.window.base_offset;
-                ms.window.base_offset = block_base.wrapping_add(literal_start as u32);
-                let rc = blockCompressor(ms, seqStore, rep, &src[literal_start..literal_end]);
-                ms.window.base_offset = saved_base;
-                rc
-            }
-        };
+        let newLitLength = ZSTD_blockCompressor_window(
+            ms,
+            seqStore,
+            rep,
+            &src[..literal_end],
+            literal_start,
+            resolvedUseRowMatchFinder,
+        );
         if crate::common::error::ERR_isError(newLitLength) {
             return newLitLength;
         }
@@ -1219,73 +1152,7 @@ pub fn ZSTD_ldm_blockCompress(
 
     ZSTD_ldm_limitTableUpdate(ms, block_base.wrapping_add(ip as u32));
     ZSTD_ldm_fillFastTables(ms, &src[..ip]);
-    match ZSTD_matchState_dictMode(ms) {
-        ZSTD_dictMode_e::ZSTD_noDict if cParams.strategy == ZSTD_fast => {
-            crate::compress::zstd_fast::ZSTD_compressBlock_fast_noDict_generic(
-                ms,
-                seqStore,
-                rep,
-                src,
-                ip,
-                cParams.minMatch,
-            )
-        }
-        ZSTD_dictMode_e::ZSTD_noDict if cParams.strategy == ZSTD_dfast => {
-            crate::compress::zstd_double_fast::ZSTD_compressBlock_doubleFast_noDict_generic(
-                ms,
-                seqStore,
-                rep,
-                src,
-                ip,
-                cParams.minMatch,
-            )
-        }
-        ZSTD_dictMode_e::ZSTD_noDict
-            if cParams.strategy == ZSTD_greedy
-                || cParams.strategy == ZSTD_lazy
-                || cParams.strategy == ZSTD_lazy2 =>
-        {
-            let searchMethod = if ZSTD_rowMatchFinderUsed(cParams.strategy, useRowMatchFinder) {
-                crate::compress::zstd_lazy::searchMethod_e::search_rowHash
-            } else {
-                crate::compress::zstd_lazy::searchMethod_e::search_hashChain
-            };
-            let depth = if cParams.strategy == ZSTD_greedy {
-                0
-            } else if cParams.strategy == ZSTD_lazy {
-                1
-            } else {
-                2
-            };
-            crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                ms,
-                seqStore,
-                rep,
-                src,
-                ip,
-                searchMethod,
-                depth,
-                ZSTD_dictMode_e::ZSTD_noDict,
-            )
-        }
-        ZSTD_dictMode_e::ZSTD_noDict if cParams.strategy == ZSTD_btlazy2 => {
-            crate::compress::zstd_lazy::ZSTD_compressBlock_btlazy2_window(
-                ms, seqStore, rep, src, ip, iend,
-            )
-        }
-        dictMode => {
-            let blockCompressor = ZSTD_selectBlockCompressor(
-                cParams.strategy,
-                ZSTD_resolveRowMatchFinderMode(useRowMatchFinder, &cParams),
-                dictMode,
-            );
-            let saved_base = ms.window.base_offset;
-            ms.window.base_offset = block_base.wrapping_add(ip as u32);
-            let rc = blockCompressor(ms, seqStore, rep, &src[ip..]);
-            ms.window.base_offset = saved_base;
-            rc
-        }
-    }
+    ZSTD_blockCompressor_window(ms, seqStore, rep, src, ip, resolvedUseRowMatchFinder)
 }
 
 #[cfg(test)]
@@ -2145,6 +2012,7 @@ mod tests {
             &mut seq,
             &mut rep,
             src,
+            0,
             ZSTD_ParamSwitch_e::ZSTD_ps_disable,
         );
 
@@ -2314,6 +2182,7 @@ mod tests {
             &mut seq,
             &mut rep,
             b"x",
+            0,
             ZSTD_ParamSwitch_e::ZSTD_ps_disable,
         );
         assert_eq!(rc, 1);
@@ -2350,6 +2219,7 @@ mod tests {
             &mut seq,
             &mut rep,
             src,
+            0,
             ZSTD_ParamSwitch_e::ZSTD_ps_disable,
         );
 
@@ -2403,6 +2273,7 @@ mod tests {
             &mut seq,
             &mut rep,
             src,
+            0,
             ZSTD_ParamSwitch_e::ZSTD_ps_disable,
         );
 
@@ -2457,6 +2328,7 @@ mod tests {
             &mut seq,
             &mut rep,
             src,
+            0,
             ZSTD_ParamSwitch_e::ZSTD_ps_disable,
         );
 

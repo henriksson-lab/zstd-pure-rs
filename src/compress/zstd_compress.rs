@@ -5253,7 +5253,8 @@ fn ZSTD_buildSeqStore_selectMatches_with_window(
             ms,
             seqStore,
             &mut cctx.next_rep,
-            src,
+            window_to_block_end,
+            src_pos,
             cctx.appliedParams.useRowMatchFinder,
         )
     } else if cctx.appliedParams.ldmEnable == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
@@ -5271,7 +5272,12 @@ fn ZSTD_buildSeqStore_selectMatches_with_window(
         rawSeqStore.size = 0;
         rawSeqStore.pos = 0;
         rawSeqStore.posInSequence = 0;
-        let lowestIndex = ldmState.window.dictLimit;
+        // `window_buf[0]` has index `ms.window.base_offset`; the LDM window
+        // must use the same mapping (the stream path trims and rebases the
+        // buffer and only moved the match state's base). Matches may not
+        // reach below the buffer's first byte.
+        ldmState.window.base_offset = ms.window.base_offset;
+        let lowestIndex = ldmState.window.dictLimit.max(ms.window.base_offset);
         let _ = ZSTD_ldm_generateSequences(
             ldmState,
             rawSeqStore,
@@ -5286,7 +5292,8 @@ fn ZSTD_buildSeqStore_selectMatches_with_window(
             ms,
             seqStore,
             &mut cctx.next_rep,
-            src,
+            window_to_block_end,
+            src_pos,
             cctx.appliedParams.useRowMatchFinder,
         )
     } else if let Some(sequenceProducer) = cctx.appliedParams.extSeqProdFunc {
@@ -5352,295 +5359,321 @@ fn ZSTD_buildSeqStore_selectMatches_with_window(
         {
             return ZSTD_buildSeqStore_select_e::Final(ERROR(ErrorCode::Generic));
         }
-        match (cctx.appliedParams.cParams.strategy, dictMode) {
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_fast =>
-            {
-                crate::compress::zstd_fast::ZSTD_compressBlock_fast_noDict_generic(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    ms.cParams.minMatch,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_dfast =>
-            {
-                crate::compress::zstd_double_fast::ZSTD_compressBlock_doubleFast_noDict_generic(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    ms.cParams.minMatch,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_greedy =>
-            {
-                let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
-                    ms.cParams.strategy,
-                    resolvedUseRowMatchFinder,
-                ) {
-                    crate::compress::zstd_lazy::searchMethod_e::search_rowHash
-                } else {
-                    crate::compress::zstd_lazy::searchMethod_e::search_hashChain
-                };
-                crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    searchMethod,
-                    0,
-                    ZSTD_dictMode_e::ZSTD_noDict,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_lazy =>
-            {
-                let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
-                    ms.cParams.strategy,
-                    resolvedUseRowMatchFinder,
-                ) {
-                    crate::compress::zstd_lazy::searchMethod_e::search_rowHash
-                } else {
-                    crate::compress::zstd_lazy::searchMethod_e::search_hashChain
-                };
-                crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    searchMethod,
-                    1,
-                    ZSTD_dictMode_e::ZSTD_noDict,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_lazy2 =>
-            {
-                let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
-                    ms.cParams.strategy,
-                    resolvedUseRowMatchFinder,
-                ) {
-                    crate::compress::zstd_lazy::searchMethod_e::search_rowHash
-                } else {
-                    crate::compress::zstd_lazy::searchMethod_e::search_hashChain
-                };
-                crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    searchMethod,
-                    2,
-                    ZSTD_dictMode_e::ZSTD_noDict,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_btlazy2 =>
-            {
-                crate::compress::zstd_lazy::ZSTD_compressBlock_btlazy2_window(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    src_end,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_btopt =>
-            {
-                crate::compress::zstd_opt::ZSTD_compressBlock_btopt_window(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    src_end,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_btultra =>
-            {
-                crate::compress::zstd_opt::ZSTD_compressBlock_btultra_window(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    src_end,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_noDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_btultra2 =>
-            {
-                crate::compress::zstd_opt::ZSTD_compressBlock_btultra2_window(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    src_end,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_fast =>
-            {
-                crate::compress::zstd_fast::ZSTD_compressBlock_fast_extDict_generic_with_start(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_dfast =>
-            {
-                crate::compress::zstd_double_fast::ZSTD_compressBlock_doubleFast_extDict_generic_with_start(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_greedy =>
-            {
-                let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
-                    ms.cParams.strategy,
-                    resolvedUseRowMatchFinder,
-                ) {
-                    crate::compress::zstd_lazy::searchMethod_e::search_rowHash
-                } else {
-                    crate::compress::zstd_lazy::searchMethod_e::search_hashChain
-                };
-                crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    searchMethod,
-                    0,
-                    ZSTD_dictMode_e::ZSTD_extDict,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_lazy =>
-            {
-                let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
-                    ms.cParams.strategy,
-                    resolvedUseRowMatchFinder,
-                ) {
-                    crate::compress::zstd_lazy::searchMethod_e::search_rowHash
-                } else {
-                    crate::compress::zstd_lazy::searchMethod_e::search_hashChain
-                };
-                crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    searchMethod,
-                    1,
-                    ZSTD_dictMode_e::ZSTD_extDict,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_lazy2 =>
-            {
-                let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
-                    ms.cParams.strategy,
-                    resolvedUseRowMatchFinder,
-                ) {
-                    crate::compress::zstd_lazy::searchMethod_e::search_rowHash
-                } else {
-                    crate::compress::zstd_lazy::searchMethod_e::search_hashChain
-                };
-                crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    searchMethod,
-                    2,
-                    ZSTD_dictMode_e::ZSTD_extDict,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_btlazy2 =>
-            {
-                crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    crate::compress::zstd_lazy::searchMethod_e::search_binaryTree,
-                    2,
-                    ZSTD_dictMode_e::ZSTD_extDict,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_btopt =>
-            {
-                crate::compress::zstd_opt::ZSTD_compressBlock_btopt_extDict_window(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    src_end,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_btultra =>
-            {
-                crate::compress::zstd_opt::ZSTD_compressBlock_btultra_extDict_window(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    src_end,
-                )
-            }
-            (s, ZSTD_dictMode_e::ZSTD_extDict)
-                if s == crate::compress::zstd_compress_sequences::ZSTD_btultra2 =>
-            {
-                crate::compress::zstd_opt::ZSTD_compressBlock_btultra2_extDict_window(
-                    ms,
-                    seqStore,
-                    &mut cctx.next_rep,
-                    window_to_block_end,
-                    src_pos,
-                    src_end,
-                )
-            }
-            _ => {
-                ms.ldmSeqStore = None;
-                let blockCompressor = ZSTD_selectBlockCompressor(
-                    cctx.appliedParams.cParams.strategy,
-                    resolvedUseRowMatchFinder,
-                    dictMode,
-                );
-                blockCompressor(ms, seqStore, &mut cctx.next_rep, src)
-            }
-        }
+        crate::compress::zstd_compress::ZSTD_blockCompressor_window(
+            ms,
+            seqStore,
+            &mut cctx.next_rep,
+            window_to_block_end,
+            src_pos,
+            resolvedUseRowMatchFinder,
+        )
     };
     ZSTD_buildSeqStore_select_e::LastLiterals(lastLLSize)
+}
+
+/// Rust-only helper: the strategy/dictMode dispatch of the window-aware
+/// block compressors (positions in `window` map to window indices
+/// `base_offset + pos`; the block is `window[src_pos..]`). Shared by the
+/// default match finding path and LDM, so both address history the same
+/// way. Selects among existing ports; no upstream counterpart.
+pub(crate) fn ZSTD_blockCompressor_window(
+    ms: &mut crate::compress::match_state::ZSTD_MatchState_t,
+    seqStore: &mut SeqStore_t,
+    rep: &mut [u32; 3],
+    window: &[u8],
+    src_pos: usize,
+    resolvedUseRowMatchFinder: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+) -> usize {
+    use crate::compress::match_state::{ZSTD_dictMode_e, ZSTD_matchState_dictMode};
+    let src = &window[src_pos..];
+    let dictMode = ZSTD_matchState_dictMode(ms);
+    match (ms.cParams.strategy, dictMode) {
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_fast =>
+        {
+            crate::compress::zstd_fast::ZSTD_compressBlock_fast_noDict_generic(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                ms.cParams.minMatch,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_dfast =>
+        {
+            crate::compress::zstd_double_fast::ZSTD_compressBlock_doubleFast_noDict_generic(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                ms.cParams.minMatch,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_greedy =>
+        {
+            let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
+                ms.cParams.strategy,
+                resolvedUseRowMatchFinder,
+            ) {
+                crate::compress::zstd_lazy::searchMethod_e::search_rowHash
+            } else {
+                crate::compress::zstd_lazy::searchMethod_e::search_hashChain
+            };
+            crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                searchMethod,
+                0,
+                ZSTD_dictMode_e::ZSTD_noDict,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_lazy =>
+        {
+            let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
+                ms.cParams.strategy,
+                resolvedUseRowMatchFinder,
+            ) {
+                crate::compress::zstd_lazy::searchMethod_e::search_rowHash
+            } else {
+                crate::compress::zstd_lazy::searchMethod_e::search_hashChain
+            };
+            crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                searchMethod,
+                1,
+                ZSTD_dictMode_e::ZSTD_noDict,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_lazy2 =>
+        {
+            let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
+                ms.cParams.strategy,
+                resolvedUseRowMatchFinder,
+            ) {
+                crate::compress::zstd_lazy::searchMethod_e::search_rowHash
+            } else {
+                crate::compress::zstd_lazy::searchMethod_e::search_hashChain
+            };
+            crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                searchMethod,
+                2,
+                ZSTD_dictMode_e::ZSTD_noDict,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_btlazy2 =>
+        {
+            crate::compress::zstd_lazy::ZSTD_compressBlock_btlazy2_window(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                window.len(),
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_btopt =>
+        {
+            crate::compress::zstd_opt::ZSTD_compressBlock_btopt_window(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                window.len(),
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_btultra =>
+        {
+            crate::compress::zstd_opt::ZSTD_compressBlock_btultra_window(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                window.len(),
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_noDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_btultra2 =>
+        {
+            crate::compress::zstd_opt::ZSTD_compressBlock_btultra2_window(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                window.len(),
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_fast =>
+        {
+            crate::compress::zstd_fast::ZSTD_compressBlock_fast_extDict_generic_with_start(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_dfast =>
+        {
+            crate::compress::zstd_double_fast::ZSTD_compressBlock_doubleFast_extDict_generic_with_start(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_greedy =>
+        {
+            let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
+                ms.cParams.strategy,
+                resolvedUseRowMatchFinder,
+            ) {
+                crate::compress::zstd_lazy::searchMethod_e::search_rowHash
+            } else {
+                crate::compress::zstd_lazy::searchMethod_e::search_hashChain
+            };
+            crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                searchMethod,
+                0,
+                ZSTD_dictMode_e::ZSTD_extDict,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_lazy =>
+        {
+            let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
+                ms.cParams.strategy,
+                resolvedUseRowMatchFinder,
+            ) {
+                crate::compress::zstd_lazy::searchMethod_e::search_rowHash
+            } else {
+                crate::compress::zstd_lazy::searchMethod_e::search_hashChain
+            };
+            crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                searchMethod,
+                1,
+                ZSTD_dictMode_e::ZSTD_extDict,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_lazy2 =>
+        {
+            let searchMethod = if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
+                ms.cParams.strategy,
+                resolvedUseRowMatchFinder,
+            ) {
+                crate::compress::zstd_lazy::searchMethod_e::search_rowHash
+            } else {
+                crate::compress::zstd_lazy::searchMethod_e::search_hashChain
+            };
+            crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                searchMethod,
+                2,
+                ZSTD_dictMode_e::ZSTD_extDict,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_btlazy2 =>
+        {
+            crate::compress::zstd_lazy::ZSTD_compressBlock_lazy_generic_with_istart(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                crate::compress::zstd_lazy::searchMethod_e::search_binaryTree,
+                2,
+                ZSTD_dictMode_e::ZSTD_extDict,
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_btopt =>
+        {
+            crate::compress::zstd_opt::ZSTD_compressBlock_btopt_extDict_window(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                window.len(),
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_btultra =>
+        {
+            crate::compress::zstd_opt::ZSTD_compressBlock_btultra_extDict_window(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                window.len(),
+            )
+        }
+        (s, ZSTD_dictMode_e::ZSTD_extDict)
+            if s == crate::compress::zstd_compress_sequences::ZSTD_btultra2 =>
+        {
+            crate::compress::zstd_opt::ZSTD_compressBlock_btultra2_extDict_window(
+                ms,
+                seqStore,
+                rep,
+                window,
+                src_pos,
+                window.len(),
+            )
+        }
+        _ => {
+            ms.ldmSeqStore = None;
+            let blockCompressor = ZSTD_selectBlockCompressor(
+                ms.cParams.strategy,
+                resolvedUseRowMatchFinder,
+                dictMode,
+            );
+            blockCompressor(ms, seqStore, rep, src)
+        }
+    }
 }
 
 /// Port of `ZSTD_buildSeqStore` (`zstd_compress.c:3288`). Runs the
@@ -5718,6 +5751,7 @@ pub fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &[u8]) -> usize {
             seqStore,
             &mut cctx.next_rep,
             src,
+            0,
             cctx.appliedParams.useRowMatchFinder,
         )
     } else if cctx.appliedParams.ldmEnable == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
@@ -5749,6 +5783,7 @@ pub fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &[u8]) -> usize {
             seqStore,
             &mut cctx.next_rep,
             src,
+            0,
             cctx.appliedParams.useRowMatchFinder,
         )
     } else if let Some(sequenceProducer) = cctx.appliedParams.extSeqProdFunc {

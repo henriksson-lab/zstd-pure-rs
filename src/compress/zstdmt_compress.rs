@@ -14,7 +14,6 @@ use crate::common::pool::{
     POOL_add, POOL_ctx, POOL_free, POOL_resize, POOL_sizeof, ZSTD_createThreadPool,
 };
 use crate::common::xxhash::XXH64_state_t;
-use crate::compress::match_state::ZSTD_WINDOW_START_INDEX;
 use crate::compress::zstd_compress::ZSTD_customMem_validate;
 use crate::compress::zstd_compress::ZSTD_WINDOWLOG_MAX;
 use crate::compress::zstd_compress::{
@@ -91,7 +90,15 @@ pub struct SerialState {
     pub nextJobID: u32,
     pub params: ZSTD_CCtx_params,
     pub ldmState: Option<ldmState_t>,
+    /// Rust: copy of the raw-content dictionary the LDM window starts
+    /// with (upstream keeps a pointer to the caller's dictionary). Window
+    /// memory tag `ZSTDMT_SERIAL_DICT_MEM`.
+    pub ldmDict: Vec<u8>,
 }
+
+/// Window memory tag of `SerialState::ldmDict`.
+const ZSTDMT_SERIAL_DICT_MEM: crate::compress::match_state::ZSTD_winMem =
+    crate::compress::match_state::ZSTD_winMem::Owned(0);
 
 #[derive(Debug, Clone, Default)]
 pub struct ZSTDMT_jobDescription {
@@ -107,6 +114,8 @@ pub struct ZSTDMT_jobDescription {
     pub dstFlushed: usize,
     pub frameChecksumNeeded: u32,
     pub params: ZSTD_CCtx_params,
+    /// Set for the first job only.
+    pub cdict: Option<crate::compress::zstd_compress::ZSTD_CDict>,
     pub fullFrameSize: u64,
     pub rawSeqStore: RawSeqStore_t,
 }
@@ -240,6 +249,12 @@ pub struct ZSTDMT_CCtx {
     pub produced: u64,
     pub xxhState: XXH64_state_t,
     pub cMem: ZSTD_customMem,
+    pub cdictLocal: Option<crate::compress::zstd_compress::ZSTD_CDict>,
+    pub cdict: Option<crate::compress::zstd_compress::ZSTD_CDict>,
+    /// Rust: copy of a raw-content dictionary used as the first job's
+    /// prefix (`inBuff.prefix` points into it; upstream points at the
+    /// caller's dictionary, which must outlive the frame).
+    prefixDict: Vec<u8>,
 }
 
 impl Default for ZSTDMT_CCtx {
@@ -272,6 +287,9 @@ impl Default for ZSTDMT_CCtx {
             produced: 0,
             xxhState: XXH64_state_t::default(),
             cMem: ZSTD_customMem::default(),
+            cdictLocal: None,
+            cdict: None,
+            prefixDict: Vec::new(),
         }
     }
 }
@@ -553,7 +571,8 @@ pub fn ZSTDMT_serialState_reset(
     seqPool: &mut ZSTDMT_seqPool,
     mut params: ZSTD_CCtx_params,
     jobSize: usize,
-    dict: Option<&[u8]>,
+    dict: &[u8],
+    dictContentType: ZSTD_dictContentType_e,
 ) -> i32 {
     let mut ldmState = None;
     if params.ldmParams.enableLdm == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
@@ -562,13 +581,24 @@ pub fn ZSTDMT_serialState_reset(
         let mut state = ldmState_t::new(&params.ldmParams);
         // Reset the window
         crate::compress::match_state::ZSTD_window_init(&mut state.window);
-        if let Some(dict) = dict.filter(|dict| !dict.is_empty()) {
-            ZSTD_ldm_fillHashTable(&mut state, dict, ZSTD_WINDOW_START_INDEX, &params.ldmParams);
-            state.loadedDictEnd = if params.forceWindow != 0 {
-                0
-            } else {
-                dict.len().min(u32::MAX as usize) as u32
-            };
+        // Update window state and fill hash table with dict
+        state.loadedDictEnd = 0;
+        serialState.ldmDict.clear();
+        if !dict.is_empty() && dictContentType == ZSTD_dictContentType_e::ZSTD_dct_rawContent {
+            // Rust: the window references a copy (upstream: the caller's
+            // dictionary).
+            serialState.ldmDict.extend_from_slice(dict);
+            crate::compress::match_state::ZSTD_window_update(
+                &mut state.window,
+                ZSTDMT_SERIAL_DICT_MEM,
+                0,
+                dict.len(),
+                false,
+            );
+            let base = state.window.base_offset;
+            ZSTD_ldm_fillHashTable(&mut state, dict, base, &params.ldmParams);
+            // dictEnd - window.base
+            state.loadedDictEnd = if params.forceWindow != 0 { 0 } else { state.window.nextSrc };
         }
         ldmState = Some(state);
     } else {
@@ -928,7 +958,13 @@ fn ZSTDMT_prepareJobSequences(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
         buf: round,
         pos,
         size: src_range.size,
-        dictMem: if ldmState.window.dictBase_mem == mem { round } else { &[] },
+        dictMem: if ldmState.window.dictBase_mem == mem {
+            round
+        } else if ldmState.window.dictBase_mem == ZSTDMT_SERIAL_DICT_MEM {
+            &mtctx.serial.ldmDict
+        } else {
+            &[]
+        },
     };
     let rc = match crate::compress::zstd_compress::ZSTD_blockView_enter(&mut ldmState.window, &src) {
         Ok(view) => {
@@ -1391,6 +1427,7 @@ pub fn ZSTDMT_createCompressionJob(
         job.lastJob = endFrame as u32;
         job.dstFlushed = 0;
         job.params = mtctx.params;
+        job.cdict = if mtctx.nextJobID == 0 { mtctx.cdict.clone() } else { None };
         job.fullFrameSize = mtctx.frameContentSize;
         job.frameChecksumNeeded =
             (mtctx.params.fParams.checksumFlag != 0 && endFrame && mtctx.nextJobID > 0) as u32;
@@ -1584,20 +1621,24 @@ pub fn ZSTDMT_createCCtx_advanced_internal(
 /// Port of `ZSTDMT_initCStream_internal`.
 pub fn ZSTDMT_initCStream_internal(
     mtctx: &mut ZSTDMT_CCtx,
+    dict: &[u8],
+    dictContentType: ZSTD_dictContentType_e,
+    cdict: Option<&crate::compress::zstd_compress::ZSTD_CDict>,
     mut params: ZSTD_CCtx_params,
     pledgedSrcSize: u64,
 ) -> usize {
-    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
-
-    params.cParams = ZSTD_getCParamsFromCCtxParams(
-        &params,
-        pledgedSrcSize,
-        0,
-        ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
-    );
-    if pledgedSrcSize == ZSTD_CONTENTSIZE_UNKNOWN {
-        params.cParams.windowLog = params.cParams.windowLog.max(20);
+    // params supposed partially fully validated at this point (upstream
+    // asserts it). Rust: callers that bypass ZSTD_CCtx_init_compressStream2
+    // (transparent init, internal tests) may pass unresolved cParams.
+    if params.cParams.windowLog == 0 {
+        params.cParams = ZSTD_getCParamsFromCCtxParams(
+            &params,
+            pledgedSrcSize,
+            0,
+            ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
+        );
     }
+    debug_assert!(dict.is_empty() || cdict.is_none()); // either dict or cdict, not both
     if params.nbWorkers != mtctx.params.nbWorkers {
         let resize_error = ZSTDMT_resize(mtctx, params.nbWorkers as u32);
         if crate::common::error::ERR_isError(resize_error) {
@@ -1610,6 +1651,22 @@ pub fn ZSTDMT_initCStream_internal(
     ZSTDMT_releaseAllJobResources(mtctx);
     mtctx.params = params;
     mtctx.frameContentSize = pledgedSrcSize;
+    mtctx.cdictLocal = None;
+    if !dict.is_empty() {
+        // note : a loadPrefix becomes an internal CDict
+        let Some(cdictLocal) = crate::compress::zstd_compress::ZSTD_createCDict_advanced(
+            dict,
+            crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy,
+            dictContentType,
+            params.cParams,
+        ) else {
+            return crate::common::error::ERROR(crate::common::error::ErrorCode::MemoryAllocation);
+        };
+        mtctx.cdictLocal = Some(*cdictLocal);
+        mtctx.cdict = mtctx.cdictLocal.clone();
+    } else {
+        mtctx.cdict = cdict.cloned();
+    }
     mtctx.targetPrefixSize = ZSTDMT_computeOverlapSize(&mtctx.params);
     mtctx.targetSectionSize = if mtctx.params.jobSize == 0 {
         1usize << ZSTDMT_computeTargetJobLog(&mtctx.params)
@@ -1664,19 +1721,54 @@ pub fn ZSTDMT_initCStream_internal(
     crate::common::xxhash::XXH64_reset(&mut mtctx.xxhState, 0);
     mtctx.inBuff.prefix = Range::default();
     mtctx.roundBuff.pos = 0;
+
+    // update dictionary
+    mtctx.cdictLocal = None;
+    mtctx.cdict = None;
+    mtctx.prefixDict.clear();
+    if !dict.is_empty() {
+        if dictContentType == ZSTD_dictContentType_e::ZSTD_dct_rawContent {
+            mtctx.prefixDict.extend_from_slice(dict);
+            mtctx.inBuff.prefix = Range {
+                start: mtctx.prefixDict.as_ptr() as usize,
+                size: dict.len(),
+            };
+        } else {
+            // note : a loadPrefix becomes an internal CDict (by reference
+            // upstream; Rust CDicts hold their own copy)
+            let Some(cdictLocal) = crate::compress::zstd_compress::ZSTD_createCDict_advanced(
+                dict,
+                crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
+                dictContentType,
+                params.cParams,
+            ) else {
+                return crate::common::error::ERROR(crate::common::error::ErrorCode::MemoryAllocation);
+            };
+            mtctx.cdictLocal = Some(*cdictLocal);
+            mtctx.cdict = mtctx.cdictLocal.clone();
+        }
+    } else {
+        mtctx.cdict = cdict.cloned();
+    }
+
     if let Some(seqPool) = mtctx.seqPool.as_mut() {
-        let _ = ZSTDMT_serialState_reset(
+        if ZSTDMT_serialState_reset(
             &mut mtctx.serial,
             seqPool,
             mtctx.params,
             mtctx.targetSectionSize,
-            None,
-        );
+            dict,
+            dictContentType,
+        ) != 0
+        {
+            return crate::common::error::ERROR(crate::common::error::ErrorCode::MemoryAllocation);
+        }
     } else {
         mtctx.serial = SerialState {
             nextJobID: 0,
             params: mtctx.params,
             ldmState: None,
+            ldmDict: Vec::new(),
         };
     }
     0
@@ -1718,9 +1810,9 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
     // (window memory `ZSTD_winMem::Input`); `range_as_slice` ranges point
     // into buffers owned by the MT context.
     let adjacent = job.prefix.size == 0 || job.prefix.start + job.prefix.size == job.src.start;
-    debug_assert!(adjacent);
-    // Not adjacent (not expected): compress the input alone, with the
-    // prefix as a separate (copied) dictionary.
+    // Not adjacent (the first job's prefix is a raw-content dictionary):
+    // compress the input alone, with the prefix as a separate (copied)
+    // dictionary; the window then holds it as extDict, as upstream's.
     let (mem, prefixSize) = if adjacent {
         (
             range_as_slice(Range {
@@ -1744,7 +1836,18 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
         job.src.size as u64
     };
     let prefixSrc = crate::compress::zstd_compress::ZSTD_src::input(mem, 0, prefixSize);
-    let initError = if adjacent {
+    let initError = if let Some(cdict) = job.cdict.clone() {
+        debug_assert!(job.firstJob != 0); // only allowed for first job
+        ZSTD_compressBegin_advanced_internal(
+            cctx,
+            None,
+            ZSTD_dictContentType_e::ZSTD_dct_auto,
+            crate::compress::zstd_fast::ZSTD_dictTableLoadMethod_e::ZSTD_dtlm_fast,
+            Some(&cdict),
+            &jobParams,
+            job.fullFrameSize,
+        )
+    } else if adjacent {
         ZSTD_compressBegin_advanced_internal(
             cctx,
             if prefixSize != 0 { Some(&prefixSrc) } else { None },
@@ -1789,6 +1892,7 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
             nextJobID: job.jobID + 1,
             params: job.params,
             ldmState: None,
+            ldmDict: Vec::new(),
         },
         cctx,
         &job.rawSeqStore,
@@ -1923,7 +2027,14 @@ pub fn ZSTDMT_compressStream_generic(
         let mut params = mtctx.params;
         ZSTD_CCtxParams_init(&mut params, ZSTD_CLEVEL_DEFAULT);
         params.nbWorkers = params.nbWorkers.max(1);
-        let init = ZSTDMT_initCStream_internal(mtctx, params, ZSTD_CONTENTSIZE_UNKNOWN);
+        let init = ZSTDMT_initCStream_internal(
+            mtctx,
+            &[],
+            ZSTD_dictContentType_e::ZSTD_dct_auto,
+            None,
+            params,
+            ZSTD_CONTENTSIZE_UNKNOWN,
+        );
         if ERR_isError(init) {
             return init;
         }
@@ -2128,7 +2239,7 @@ mod tests {
         ZSTD_CCtxParams_init(&mut params, 3);
         params.nbWorkers = 1;
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
-        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 1), 0);
+        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 1), 0);
         let mut dst = [0u8; 128];
         let mut dp = 0usize;
         let mut sp = 0usize;
@@ -2252,7 +2363,7 @@ mod tests {
         params.ldmParams.hashRateLog = 4;
 
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
-        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 0), 0);
+        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 0), 0);
 
         // Job input lives in the round buffer, as upstream.
         let src = vec![b'a'; 4096];
@@ -2268,7 +2379,10 @@ mod tests {
         assert!(job.rawSeqStore.capacity > 0);
         // The serial LDM window now covers the job input.
         let window = mt.serial.ldmState.as_ref().expect("ldm state").window;
-        assert_eq!(window.nextSrc - ZSTD_WINDOW_START_INDEX, src.len() as u32);
+        assert_eq!(
+            window.nextSrc - crate::compress::match_state::ZSTD_WINDOW_START_INDEX,
+            src.len() as u32
+        );
         assert!(mt
             .serial
             .ldmState
@@ -2283,7 +2397,7 @@ mod tests {
         params.nbWorkers = 1;
 
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
-        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 0), 0);
+        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 0), 0);
         {
             let pool = mt.bufPool.as_mut().expect("buf pool");
             ZSTDMT_setBufferSize(pool, 1024);
@@ -2314,7 +2428,7 @@ mod tests {
         params.overlapLog = 1;
 
         let mut mt = ZSTDMT_createCCtx(2).expect("mt");
-        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 0), 0);
+        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 0), 0);
 
         let nb_slack_buffers = 2 + usize::from(mt.targetPrefixSize > 0);
         let expected = mt
@@ -2334,7 +2448,7 @@ mod tests {
         params.overlapLog = 1;
 
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
-        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 0), 0);
+        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 0), 0);
 
         let round_start = mt.roundBuff.buffer.start();
         assert_eq!(ZSTDMT_tryGetInputRange(&mut mt), 1);
@@ -2404,7 +2518,7 @@ mod tests {
         params.nbWorkers = 1;
 
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
-        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 0), 0);
+        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 0), 0);
         assert_eq!(mt.cctxPool.as_ref().unwrap().cctxs.len(), 1);
 
         mt.inBuff.buffer = Buffer::from_vec(b"x".to_vec());
@@ -2431,7 +2545,7 @@ mod tests {
         params.nbWorkers = 1;
 
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
-        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 0), 0);
+        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 0), 0);
 
         let mut out = vec![0u8; ZSTD_compressBound(16) + 16];
         let mut out_pos = 0usize;
@@ -2496,7 +2610,7 @@ mod tests {
         params.nbWorkers = 1;
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
         assert_eq!(
-            ZSTDMT_initCStream_internal(&mut mt, params, src.len() as u64),
+            ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, src.len() as u64),
             0
         );
 
@@ -2601,7 +2715,7 @@ mod tests {
 
         let mut mt = ZSTDMT_createCCtx(2).expect("mt");
         assert_eq!(
-            ZSTDMT_initCStream_internal(&mut mt, params, ZSTD_CONTENTSIZE_UNKNOWN),
+            ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, ZSTD_CONTENTSIZE_UNKNOWN),
             0
         );
 
@@ -2677,7 +2791,7 @@ mod tests {
 
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
         assert_eq!(
-            ZSTDMT_initCStream_internal(&mut mt, params, src.len() as u64),
+            ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, src.len() as u64),
             0
         );
         assert_eq!(mt.targetSectionSize, ZSTDMT_JOBSIZE_MIN);
@@ -2867,7 +2981,7 @@ mod tests {
         params.rsyncable = 1;
 
         let mut mt = ZSTDMT_createCCtx(1).expect("mt");
-        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, params, 0), 0);
+        assert_eq!(ZSTDMT_initCStream_internal(&mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 0), 0);
 
         let rsync_bits = ZSTD_highbit32((ZSTDMT_JOBSIZE_MIN >> 10) as u32) + 10;
         assert_eq!(rsync_bits, 19);

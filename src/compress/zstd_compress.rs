@@ -3304,11 +3304,6 @@ pub(crate) fn ZSTD_CCtx_init_compressStream2(
         {
             params.nbWorkers = 0; // do not invoke multi-threading when src size is too small
         }
-        // Rust divergence: the MT context has no dictionary support yet;
-        // compress with dictionaries single-threaded.
-        if !prefixDict.dict.is_empty() || cdict.is_some() {
-            params.nbWorkers = 0;
-        }
         if params.nbWorkers > 0 {
             use crate::compress::zstdmt_compress::{
                 ZSTDMT_createCCtx, ZSTDMT_initCStream_internal, ZSTDMT_setRayonThreadPool,
@@ -3335,14 +3330,20 @@ pub(crate) fn ZSTD_CCtx_init_compressStream2(
             // mt compression
             let rc = ZSTDMT_initCStream_internal(
                 cctx.mtctx.as_mut().unwrap(),
+                &prefixDict.dict,
+                prefixDict.dictContentType,
+                cdict.as_ref(),
                 params,
                 cctx.pledgedSrcSizePlusOne.wrapping_sub(1),
             );
             if ERR_isError(rc) {
                 return rc;
             }
-            cctx.dictID = 0;
-            cctx.dictContentSize = 0;
+            cctx.dictID = cdict.as_ref().map_or(0, |cdict| cdict.dictID);
+            cctx.dictContentSize = match cdict.as_ref() {
+                Some(cdict) => cdict.dictContent.len(),
+                None => prefixDict.dict.len(),
+            };
             cctx.consumedSrcSize = 0;
             cctx.producedCSize = 0;
             cctx.streamStage = ZSTD_cStreamStage::zcss_load;

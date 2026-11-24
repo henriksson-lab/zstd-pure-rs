@@ -484,7 +484,7 @@ fn parity(filter: Option<String>) -> usize {
         for dict in &dicts {
             // Dictionaries only with a handful of configs to bound runtime.
             if !matches!(dict, DictMode::None)
-                && !["level1", "level3", "level9", "level19", "l3+flags", "big:l3"]
+                && !["level1", "level3", "level9", "level19", "l3+flags", "big:l3", "big:l3+mt2", "big:l3+mt2+ldm"]
                     .contains(&cfg.name.as_str())
             {
                 continue;

@@ -303,9 +303,11 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
 
             // Long-match check via CMOV-friendly pointer select.
             // Mirrors upstream's `ZSTD_selectAddr(idxl0, prefixLow,
-            // matchl0, dummy)` — the slice-indexing version emits a
-            // bounds-check `cmp/jb` per read, defeating CMOV.
-            let long_match_valid = idxl0 > prefixStartIndex
+            // matchl0, dummy)`, which selects the candidate for
+            // `idx >= lowLimit` (upstream's comment says `>`) — the
+            // slice-indexing version emits a bounds-check `cmp/jb` per
+            // read, defeating CMOV.
+            let long_match_valid = idxl0 >= prefixStartIndex
                 && idxl0 < curr
                 && matchl0
                     .checked_add(8)
@@ -343,7 +345,7 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
             // pattern as the long-match above — bypasses the slice
             // bounds check on `&src[matchs0..]` so both reads can issue
             // unconditionally.
-            let short_match_valid = idxs0 > prefixStartIndex
+            let short_match_valid = idxs0 >= prefixStartIndex
                 && idxs0 < curr
                 && matchs0
                     .checked_add(4)

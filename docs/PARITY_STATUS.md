@@ -73,6 +73,39 @@ once per block before the window-aware matchers, that the window agrees with
 the buffers they will read (O(1)); an inconsistency is an error instead of
 an out-of-bounds read.
 
+## Fuzzing
+
+`fuzz/` (cargo-fuzz, AddressSanitizer). `decompress` checks one-shot and
+streaming decoding against upstream on arbitrary input; `roundtrip`
+compresses arbitrary data with arbitrary level, window, strategy, LDM,
+dictionary, chunking and flushes, and requires the frame to decode back with
+both upstream and our decoder (an error is accepted only where upstream
+errors too).
+
+Found and fixed in the first runs (all saved inputs pass):
+
+- UB in the decoder's split-literal-buffer path (aliasing; the compiler
+  turned an overlapping memmove into memcpy);
+- one-shot decoding rejected oversized raw/RLE blocks that upstream accepts;
+- corrupt frames when ending a flushed dictionary stream with small output
+  buffers;
+- LDM + dictionary: corrupt frames (LDM table filled at the wrong index),
+  out-of-bounds reads and a use-after-free (attached dictionary with LDM),
+  divide-by-zero (unadjusted LDM parameters), index panics (extDict read
+  from the stream buffer).
+
+## Temporary divergences (safe, output differs from upstream)
+
+- With LDM enabled a dictionary is loaded rather than attached: the
+  attached-dictionary match finders lack window-aware variants for
+  fast/dfast/bt, needed because LDM compresses gaps starting mid-block.
+- LDM sequence generation ignores extDict candidates (the extDict lives in
+  `ms.dictContent`, not in the buffer LDM searches).
+- `ZSTD_compressContinue` continuation calls start a segment without
+  history (see above).
+- Literal sections upstream would split across the end of `dst` are staged
+  in the DCtx buffer instead (aliasing; no observable difference).
+
 ## Other open items
 
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not

@@ -5069,7 +5069,10 @@ fn loadDictionary_parses_malformed_magic_prefixed_full_dicts_at_init() {
     let mut dst = vec![0u8; 128];
     let rc = ZSTD_compress2(&mut auto, &mut dst, b"payload");
     assert!(ERR_isError(rc));
-    assert_eq!(ERR_getErrorCode(rc), ErrorCode::DictionaryCorrupted);
+    // Upstream digests the loaded dictionary into a local CDict at frame
+    // start; when that fails, ZSTD_initLocalDict reports memory_allocation
+    // (verified against the vendored C library).
+    assert_eq!(ERR_getErrorCode(rc), ErrorCode::MemoryAllocation);
 
     let mut full = ZSTD_createCCtx().unwrap();
     let rc = ZSTD_CCtx_loadDictionary_advanced(

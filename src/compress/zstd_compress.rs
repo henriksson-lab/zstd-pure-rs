@@ -109,6 +109,15 @@ pub struct ZSTD_CCtx {
     /// stream/session init routes through the CDict-backed begin path
     /// instead of degrading to a raw dictionary.
     pub(crate) stream_cdict: Option<ZSTD_CDict>,
+    /// Upstream `localDict.cdict`: the CDict digested from a dictionary
+    /// loaded with `ZSTD_CCtx_loadDictionary*`, built from the requested
+    /// parameters at first use and reused until the dictionary changes.
+    /// Keyed here by the dictionary bytes and content type.
+    pub(crate) localDict_cdict: Option<(
+        Vec<u8>,
+        crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
+        ZSTD_CDict,
+    )>,
     /// `ZSTD_c_checksumFlag`: emit an XXH64 trailer when true.
     pub(crate) param_checksum: bool,
     /// `ZSTD_c_contentSizeFlag`: emit the frame content-size field
@@ -289,6 +298,7 @@ impl Clone for ZSTD_CCtx {
             stream_dict_original: self.stream_dict_original.clone(),
             stream_dict_content_type: self.stream_dict_content_type,
             stream_cdict: self.stream_cdict.clone(),
+            localDict_cdict: self.localDict_cdict.clone(),
             param_checksum: self.param_checksum,
             param_contentSize: self.param_contentSize,
             param_dictID: self.param_dictID,
@@ -372,6 +382,7 @@ impl Default for ZSTD_CCtx {
             stream_dict_content_type:
                 crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto,
             stream_cdict: None,
+            localDict_cdict: None,
             param_checksum: false,
             param_contentSize: true, // upstream default
             param_dictID: true,      // upstream default
@@ -10458,6 +10469,7 @@ pub fn ZSTD_generateSequences(
 /// session.
 pub fn ZSTD_clearAllDicts(cctx: &mut ZSTD_CCtx) {
     cctx.stream_cdict = None;
+    cctx.localDict_cdict = None;
     cctx.stream_dict.clear();
     cctx.stream_dict_original.clear();
     cctx.stream_dict_content_type =
@@ -13760,6 +13772,49 @@ pub fn ZSTD_checkBufferStability(
 /// `ZSTD_endStream()` wrapper and `ZSTD_compressStream2(..., e_end)`.
 /// On the first end call it compresses the staged input into
 /// `stream_out_buffer`, then drains that buffer into the caller.
+/// Rust-only helper for upstream `ZSTD_initLocalDict`'s caching: returns
+/// the local CDict for a loaded dictionary, digesting it with `params` on
+/// first use (`ZSTD_createCDict_advanced2`, by reference) and reusing it
+/// while the dictionary bytes and content type are unchanged.
+fn zstd_localDict_cdict(
+    zcs: &mut ZSTD_CCtx,
+    dict: &[u8],
+    dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
+    params: &ZSTD_CCtx_params,
+) -> Result<ZSTD_CDict, usize> {
+    if let Some((bytes, ty, cdict)) = zcs.localDict_cdict.as_ref() {
+        if bytes.as_slice() == dict && *ty == dictContentType {
+            return Ok(cdict.clone());
+        }
+    }
+    let cdict = ZSTD_createCDict_advanced2(
+        dict,
+        crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
+        dictContentType,
+        params,
+    )
+    .ok_or(ERROR(ErrorCode::MemoryAllocation))?;
+    let cdict = *cdict;
+    zcs.localDict_cdict = Some((dict.to_vec(), dictContentType, cdict.clone()));
+    Ok(cdict)
+}
+
+/// Upstream `ZSTD_compressBegin_internal` condition for using a CDict's
+/// tables (attach or copy) rather than loading its content into the CCtx.
+fn zstd_should_use_cdict_tables(
+    dictContentSize: usize,
+    cdictLevel: i32,
+    params: &ZSTD_CCtx_params,
+    pledgedSrcSize: u64,
+) -> bool {
+    dictContentSize > 0
+        && (pledgedSrcSize < ZSTD_USE_CDICT_PARAMS_SRCSIZE_CUTOFF
+            || pledgedSrcSize < dictContentSize as u64 * ZSTD_USE_CDICT_PARAMS_DICTSIZE_MULTIPLIER
+            || pledgedSrcSize == crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN
+            || cdictLevel == 0)
+        && params.attachDictPref != ZSTD_dictAttachPref_e::ZSTD_dictForceLoad
+}
+
 fn zstd_endStream_buffered(
     zcs: &mut ZSTD_CCtx,
     output: &mut [u8],
@@ -13817,6 +13872,7 @@ fn zstd_endStream_buffered(
         } else {
             None
         };
+        let prefix_snapshot_present: Option<()> = prefix_snapshot.as_ref().map(|_| ());
         #[cfg(feature = "mt")]
         let maybe_mt = if stream_params.requestedParams.nbWorkers > 0
             && src.len() > crate::compress::zstdmt_compress::ZSTDMT_JOBSIZE_MIN
@@ -13971,13 +14027,87 @@ fn zstd_endStream_buffered(
                     ZSTD_compressEnd_public(zcs, &mut compressed, &src)
                 }
             } else if let Some(cd) = cdict {
-                let init = ZSTD_compressBegin_usingCDict_internal(zcs, cd, params.fParams, pledged);
+                // Upstream ZSTD_CCtx_init_compressStream2: a referenced CDict's
+                // level takes priority; cParams use the CDict's parameter mode.
+                let mut cparams = params;
+                cparams.compressionLevel = cd.compressionLevel;
+                let mode = ZSTD_getCParamMode(Some(cd), &cparams, pledged);
+                cparams.cParams =
+                    ZSTD_getCParamsFromCCtxParams(&cparams, pledged, cd.dictContent.len(), mode);
+                let init = ZSTD_compressBegin_internal(
+                    zcs,
+                    &[],
+                    ZSTD_dictContentType_e::ZSTD_dct_auto,
+                    Some(cd),
+                    &cparams,
+                    pledged,
+                    ZSTD_buffered_policy_e::ZSTDb_buffered,
+                );
                 if ERR_isError(init) {
                     init
                 } else if direct_to_output {
                     ZSTD_compressEnd_public(zcs, &mut output[*output_pos..], &src)
                 } else {
                     ZSTD_compressEnd_public(zcs, &mut compressed, &src)
+                }
+            } else if !dict.is_empty()
+                && prefix_snapshot_present.is_none()
+                && zstd_should_use_cdict_tables(
+                    dict.len(),
+                    params.compressionLevel,
+                    &params,
+                    pledged,
+                )
+            {
+                // Upstream ZSTD_initLocalDict: a loaded dictionary is digested
+                // into a local CDict with the requested parameters and used
+                // through its tables (attach or copy).
+                match zstd_localDict_cdict(zcs, dict, dict_content_type, &params) {
+                    Err(e) => e,
+                    // Rust: this port's ZSTD_resetCCtx_byCopyingCDict does not
+                    // copy the CDict's tables and window like upstream, so only
+                    // the attach case goes through the local CDict; the copy
+                    // case keeps loading the dictionary content directly.
+                    Ok(local) if !ZSTD_shouldAttachDict(&local, &params, pledged) => {
+                        let init = ZSTD_compressBegin_internal(
+                            zcs,
+                            dict,
+                            dict_content_type,
+                            None,
+                            &params,
+                            pledged,
+                            ZSTD_buffered_policy_e::ZSTDb_buffered,
+                        );
+                        if ERR_isError(init) {
+                            init
+                        } else if direct_to_output {
+                            ZSTD_compressEnd_public(zcs, &mut output[*output_pos..], &src)
+                        } else {
+                            ZSTD_compressEnd_public(zcs, &mut compressed, &src)
+                        }
+                    }
+                    Ok(local) => {
+                        let mut lparams = params;
+                        let mode = ZSTD_getCParamMode(Some(&local), &lparams, pledged);
+                        lparams.cParams =
+                            ZSTD_getCParamsFromCCtxParams(&lparams, pledged, dict.len(), mode);
+                        let init = ZSTD_compressBegin_internal(
+                            zcs,
+                            &[],
+                            ZSTD_dictContentType_e::ZSTD_dct_auto,
+                            Some(&local),
+                            &lparams,
+                            pledged,
+                            ZSTD_buffered_policy_e::ZSTDb_buffered,
+                        );
+                        if ERR_isError(init) {
+                            init
+                        } else if direct_to_output {
+                            ZSTD_compressEnd_public(zcs, &mut output[*output_pos..], &src)
+                        } else {
+                            ZSTD_compressEnd_public(zcs, &mut compressed, &src)
+                        }
+                    }
                 }
             } else if !dict.is_empty() {
                 let init = ZSTD_compressBegin_internal(

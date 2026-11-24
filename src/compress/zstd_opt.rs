@@ -1673,7 +1673,7 @@ fn ZSTD_compressBlock_opt_generic(
 
         optState.priceTable[0].mlen = 0;
         optState.priceTable[0].litlen = litlen;
-        optState.priceTable[0].price = LL_PRICE(litlen, &optState, optLevel);
+        optState.priceTable[0].price = LL_PRICE(litlen, optState, optLevel);
         optState.priceTable[0].rep = *rep;
 
         {
@@ -1713,13 +1713,13 @@ fn ZSTD_compressBlock_opt_generic(
                 let offBase = optState.matchTable[matchNb].off;
                 let end = optState.matchTable[matchNb].len;
                 while pos <= end {
-                    let matchPrice = ZSTD_getMatchPrice(offBase, pos, &optState, optLevel) as i32;
+                    let matchPrice = ZSTD_getMatchPrice(offBase, pos, optState, optLevel) as i32;
                     let sequencePrice = optState.priceTable[0].price + matchPrice;
                     optState.priceTable[pos as usize].mlen = pos;
                     optState.priceTable[pos as usize].off = offBase;
                     optState.priceTable[pos as usize].litlen = 0;
                     optState.priceTable[pos as usize].price =
-                        sequencePrice + LL_PRICE(0, &optState, optLevel);
+                        sequencePrice + LL_PRICE(0, optState, optLevel);
                     pos += 1;
                 }
             }
@@ -1736,8 +1736,8 @@ fn ZSTD_compressBlock_opt_generic(
             let inr = ip + cur as usize;
             let litlen_here = optState.priceTable[cur as usize - 1].litlen + 1;
             let price = optState.priceTable[cur as usize - 1].price
-                + LIT_PRICE(&src[ip + cur as usize - 1..], &optState, optLevel)
-                + LL_INCPRICE(litlen_here, &optState, optLevel);
+                + LIT_PRICE(&src[ip + cur as usize - 1..], optState, optLevel)
+                + LL_INCPRICE(litlen_here, optState, optLevel);
             if price <= optState.priceTable[cur as usize].price {
                 let prevMatch = optState.priceTable[cur as usize];
                 optState.priceTable[cur as usize] = optState.priceTable[cur as usize - 1];
@@ -1745,16 +1745,16 @@ fn ZSTD_compressBlock_opt_generic(
                 optState.priceTable[cur as usize].price = price;
                 if optLevel >= 1
                     && prevMatch.litlen == 0
-                    && LL_INCPRICE(1, &optState, optLevel) < 0
+                    && LL_INCPRICE(1, optState, optLevel) < 0
                     && ip + (cur as usize) < iend
                     && (cur as usize + 1) < optState.priceTable.len()
                 {
                     let with1literal = prevMatch.price
-                        + LIT_PRICE(&src[ip + cur as usize..], &optState, optLevel)
-                        + LL_INCPRICE(1, &optState, optLevel);
+                        + LIT_PRICE(&src[ip + cur as usize..], optState, optLevel)
+                        + LL_INCPRICE(1, optState, optLevel);
                     let withMoreLiterals = price
-                        + LIT_PRICE(&src[ip + cur as usize..], &optState, optLevel)
-                        + LL_INCPRICE(litlen_here + 1, &optState, optLevel);
+                        + LIT_PRICE(&src[ip + cur as usize..], optState, optLevel)
+                        + LL_INCPRICE(litlen_here + 1, optState, optLevel);
                     if with1literal < withMoreLiterals
                         && with1literal < optState.priceTable[cur as usize + 1].price
                     {
@@ -1802,7 +1802,7 @@ fn ZSTD_compressBlock_opt_generic(
 
             let ll0 = u32::from(optState.priceTable[cur as usize].litlen == 0);
             let previousPrice = optState.priceTable[cur as usize].price;
-            let basePrice = previousPrice + LL_PRICE(0, &optState, optLevel);
+            let basePrice = previousPrice + LL_PRICE(0, optState, optLevel);
             let inr_abs = base_off.wrapping_add(src_pos.wrapping_add(inr) as u32);
             let mut nbMatches = ZSTD_btGetAllMatches_internal(
                 &mut optState.matchTable,
@@ -1868,7 +1868,7 @@ fn ZSTD_compressBlock_opt_generic(
                 loop {
                     let pos = cur + mlen;
                     let price =
-                        basePrice + ZSTD_getMatchPrice(offset, mlen, &optState, optLevel) as i32;
+                        basePrice + ZSTD_getMatchPrice(offset, mlen, optState, optLevel) as i32;
                     if pos > last_pos || price < optState.priceTable[pos as usize].price {
                         while last_pos < pos {
                             last_pos += 1;

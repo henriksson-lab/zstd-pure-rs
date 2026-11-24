@@ -4,6 +4,7 @@ A pure-Rust port of the [Zstandard (`zstd`)](https://github.com/facebook/zstd) c
 
 **Beware that translation is immature technology. Check that this crate works on your data to avoid data loss**
 
+* 2026-11-24: Correctness fixes from differential testing against upstream (`tools/parity`, `fuzz/`): corrupt output in dictionary streams with flushes and in LDM streams (including plain level 22), two segfaults, several panics. Remaining byte-parity gaps are listed in `docs/PARITY_STATUS.md`
 * 2026-11-24: 0.3.0. Breaking: the public API is now the `prelude` (plus `common::{error, xxhash, zstd_common}` and `dict_builder`); internal modules and context-struct fields are crate-private. Soundness fixes for GH #2 and #3, details under "Library Use"
 * 2026-10-07: Fixes for streaming. New 0.2.0 version due to API change
 * 2026-08-01: CI added

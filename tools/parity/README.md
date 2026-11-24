@@ -1,0 +1,56 @@
+# zstd-parity
+
+Differential checks of zstd-pure-rs against the vendored upstream C library
+(`../../zstd/lib`, compiled by `build.rs` with `ZSTD_DISABLE_ASM`, no legacy
+formats). Both sides go through the same public API calls. This is a
+standalone cargo workspace, not part of the published crate.
+
+```sh
+cd tools/parity
+cargo run --release -- parity                  # full grid (~1 h; debug assertions on)
+cargo run --release -- parity "level3 cdict"   # substring filter on the case label
+cargo run --release -- decparams               # decoder parameters vs upstream
+cargo build --profile perf && ./target/perf/zstd-parity bench --check BENCH_BASELINE.txt
+```
+
+## parity
+
+Every case label is `<config> <dict mode> <api> <input>`:
+
+- configs: levels -5..22, flag combinations, every strategy, window logs,
+  targetCBlockSize, block splitter levels, literal compression modes, row
+  match finder modes, magicless format, forceMaxWindow, srcSizeHint,
+  maxBlockSize, and on a larger input LDM, MT (2/4 workers, job size,
+  overlap log, rsyncable);
+- dict modes: none, `ZSTD_CCtx_loadDictionary`, `ZSTD_CCtx_refCDict`,
+  `ZSTD_CCtx_refPrefix`;
+- APIs: `ZSTD_compress2`, `ZSTD_compressStream2` with small input chunks,
+  with a small output buffer, and with `ZSTD_e_flush` after every chunk.
+
+For each case it reports:
+
+- `COMPRESS MISMATCH`: different bytes. The Rust frame is decoded with
+  upstream; `(Rust frame decodes correctly)` means a parity gap,
+  `** RUST FRAME CORRUPT **` means a correctness bug.
+- `COMPRESS RESULT MISMATCH`: one side errored (`Rust PANIC` if it panicked).
+- `DECODE MISMATCH`: for identical frames, the streaming decoder call trace
+  `(return value, input pos, output pos)` differs from upstream for one of
+  three chunkings, or the output differs.
+
+`PARITY_DUMP=dir` writes `c.zst`, `rs.zst` (and `dict.bin`) for the last
+byte mismatch. `PARITY_TRACE=1` prints each streaming compression call.
+
+## decparams
+
+Decoder parameters (`ZSTD_d_stableOutBuffer`, `ZSTD_d_refMultipleDDicts`,
+`ZSTD_d_maxBlockSize`, `ZSTD_d_disableHuffmanAssembly`) compared as call
+traces, including error cases, plus a byte check of
+`ZDICT_finalizeDictionary`.
+
+## bench
+
+Rust/C time ratios for one-shot compression and decompression at several
+levels on a ~4 MB source-code input. `--save FILE` writes a baseline,
+`--check FILE` fails when a ratio is more than 15% worse. Ratios cancel
+most machine load, but run on an idle machine: under load, individual
+ratios moved by up to 0.2 between consecutive runs.

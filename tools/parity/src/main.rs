@@ -791,7 +791,38 @@ fn time<F: FnMut()>(mut f: F) -> f64 {
     best
 }
 
-fn bench() {
+/// `bench [--save FILE | --check FILE]`: report Rust/C time ratios; save them
+/// as a baseline, or fail if any ratio is more than 15% worse than the
+/// baseline (ratios are compared, so machine load mostly cancels out).
+fn bench_cmd(args: &[String]) -> i32 {
+    let ratios = bench();
+    match (args.first().map(String::as_str), args.get(1)) {
+        (Some("--save"), Some(path)) => {
+            let text: String = ratios.iter().map(|(k, v)| format!("{k} {v:.3}\n")).collect();
+            std::fs::write(path, text).unwrap();
+            println!("saved baseline to {path}");
+            0
+        }
+        (Some("--check"), Some(path)) => {
+            let base = std::fs::read_to_string(path).unwrap();
+            let mut regressions = 0;
+            for line in base.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+                let v: f64 = v.parse().unwrap();
+                if let Some((_, now)) = ratios.iter().find(|(name, _)| name == k) {
+                    let verdict = if *now > v * 1.15 { regressions += 1; "REGRESSION" } else { "ok" };
+                    println!("{k}: baseline {v:.3} now {now:.3} {verdict}");
+                }
+            }
+            if regressions > 0 { 1 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+fn bench() -> Vec<(String, f64)> {
+    let mut ratios = Vec::new();
     let input = big_input();
     let src = &input.data;
     println!("input {} bytes; ratio = Rust time / C time (lower is better)", src.len());
@@ -821,13 +852,19 @@ fn bench() {
             src.len() as f64 / tc / 1e6, src.len() as f64 / tr / 1e6, tr / tc,
             src.len() as f64 / dc / 1e6, src.len() as f64 / dr / 1e6, dr / dc,
         );
+        ratios.push((format!("compress_l{level}"), tr / tc));
+        ratios.push((format!("decompress_l{level}"), dr / dc));
     }
+    ratios
 }
 
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("bench") => bench(),
+        Some("bench") => {
+            let rest: Vec<String> = args.collect();
+            std::process::exit(bench_cmd(&rest));
+        }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
         Some("parity") | None => {
             let failures = parity(args.next());

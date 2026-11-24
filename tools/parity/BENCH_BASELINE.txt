@@ -1,0 +1,12 @@
+compress_l-1 1.192
+decompress_l-1 1.126
+compress_l1 1.211
+decompress_l1 1.513
+compress_l3 1.212
+decompress_l3 1.170
+compress_l6 1.278
+decompress_l6 1.402
+compress_l9 1.139
+decompress_l9 1.246
+compress_l19 1.084
+decompress_l19 1.159

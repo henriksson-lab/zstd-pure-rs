@@ -2423,9 +2423,23 @@ pub fn ZSTD_compressContinue_internal(
     }
     let ms = cctx.ms.as_mut().unwrap();
     let srcAbs = ms.window.nextSrc;
-    if !ZSTD_window_update(&mut ms.window, srcAbs, src.len(), ms.forceNonContiguous) {
+    // Rust divergence: upstream keeps referencing the caller's previous
+    // input (as prefix if adjacent in memory, else as extDict). This port
+    // does not retain it, so a continuation call starts a non-contiguous
+    // segment with an empty extDict: no matches into earlier chunks, but
+    // no reads of bytes that are no longer available either.
+    let continuation = cctx.consumedSrcSize != 0;
+    if !ZSTD_window_update(
+        &mut ms.window,
+        srcAbs,
+        src.len(),
+        ms.forceNonContiguous || continuation,
+    ) {
         ms.forceNonContiguous = false;
         ms.nextToUpdate = ms.window.dictLimit;
+    }
+    if continuation {
+        ms.window.lowLimit = ms.window.dictLimit;
     }
     if cctx.appliedParams.ldmEnable == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable
     {
@@ -5322,6 +5336,14 @@ fn ZSTD_buildSeqStore_selectMatches_with_window(
     } else {
         ms.ldmSeqStore = None;
         let dictMode = ZSTD_matchState_dictMode(ms);
+        // Rust-only: the window-aware matchers below read history through
+        // `window_to_block_end` without bounds checks; refuse an inconsistent
+        // window instead of reading out of bounds.
+        if dictMode == ZSTD_dictMode_e::ZSTD_noDict
+            && !crate::compress::match_state::ZSTD_window_validForBuffers(ms, window_buf.len())
+        {
+            return ZSTD_buildSeqStore_select_e::Final(ERROR(ErrorCode::Generic));
+        }
         match (cctx.appliedParams.cParams.strategy, dictMode) {
             (s, ZSTD_dictMode_e::ZSTD_noDict)
                 if s == crate::compress::zstd_compress_sequences::ZSTD_fast =>
@@ -14251,10 +14273,15 @@ pub fn ZSTD_CCtx_init_compressStream2(
         }
     }
     cctx.requestedParams = params;
-    cctx.blockSizeMax = if params.maxBlockSize != 0 {
-        params.maxBlockSize.min(ZSTD_BLOCKSIZE_MAX)
-    } else {
-        (1usize << params.cParams.windowLog).min(ZSTD_BLOCKSIZE_MAX)
+    // Same formula as `ZSTD_resetCCtx_internal` (upstream sets it only there):
+    // MIN(maxBlockSize, windowSize), with windowSize capped by the pledged size.
+    cctx.blockSizeMax = {
+        let windowSize = core::cmp::max(
+            1usize,
+            ((1u64 << params.cParams.windowLog).min(cctx.pledgedSrcSizePlusOne.wrapping_sub(1)))
+                as usize,
+        );
+        crate::compress::match_state::ZSTD_resolveMaxBlockSize(params.maxBlockSize).min(windowSize)
     };
     if params.compressionLevel >= 8 && params.inBufferMode == ZSTD_bufferMode_e::ZSTD_bm_buffered {
         let pledged = cctx.pledgedSrcSizePlusOne.wrapping_sub(1);

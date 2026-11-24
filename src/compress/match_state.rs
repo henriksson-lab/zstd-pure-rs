@@ -53,6 +53,32 @@ pub struct ZSTD_window_t {
 
 pub const ZSTD_WINDOW_START_INDEX: u32 = 2;
 
+/// Rust-only safety check, run once per block before match finding.
+///
+/// Upstream's window holds raw pointers, so prefix and ext-dict bytes are
+/// valid by construction. This port addresses history through
+/// `window_buf`/`dictContent` with unchecked reads in the matchers, so a
+/// window state that disagrees with those buffers would read out of
+/// bounds. Returns false in that case; the caller turns it into an error.
+/// O(1); `prefix_len` is the length of the buffer whose element 0 has
+/// index `base_offset`.
+pub(crate) fn ZSTD_window_validForBuffers(ms: &ZSTD_MatchState_t, prefix_len: usize) -> bool {
+    let w = &ms.window;
+    if w.lowLimit > w.dictLimit || w.dictLimit > w.nextSrc || w.dictLimit < w.base_offset {
+        return false;
+    }
+    if (w.nextSrc - w.base_offset) as usize > prefix_len {
+        return false;
+    }
+    if w.lowLimit < w.dictLimit
+        && (w.dictBase_offset > w.lowLimit
+            || (w.dictLimit - w.dictBase_offset) as usize > ms.dictContent.len())
+    {
+        return false;
+    }
+    true
+}
+
 /// Port of `ZSTD_dictMode_e`. Tells block compressors how to treat
 /// the match state's dictionary linkage:
 ///   - `ZSTD_noDict`: no dictionary in play.

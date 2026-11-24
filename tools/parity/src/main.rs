@@ -518,7 +518,14 @@ fn parity(filter: Option<String>) -> usize {
                                     std::fs::write(dir.join("dict.bin"), d).unwrap();
                                 }
                             }
-                            println!("COMPRESS MISMATCH {label}: {}", first_diff(a, b));
+                            // Byte-different is a parity gap; undecodable is a correctness bug.
+                            let (_, dec) = c_decode_trace(b, dict, magicless, usize::MAX / 2, 1 << 24);
+                            let valid = dec.as_deref() == Ok(input.data.as_slice());
+                            println!(
+                                "COMPRESS MISMATCH {label}: {}{}",
+                                first_diff(a, b),
+                                if valid { " (Rust frame decodes correctly)" } else { " ** RUST FRAME CORRUPT **" }
+                            );
                             continue;
                         }
                         (Err(a), Err(b)) => {

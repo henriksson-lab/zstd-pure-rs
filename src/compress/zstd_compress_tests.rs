@@ -728,7 +728,7 @@ fn compressSequencesAndLiterals_rejects_sub_minmatch_with_validation_disabled() 
 }
 
 #[test]
-fn compressSequencesAndLiterals_accepts_exact_upstream_literal_capacity() {
+fn compressSequencesAndLiterals_exact_literal_capacity_matches_upstream() {
     let mut cctx = ZSTD_createCCtx().unwrap();
     cctx.requestedParams.blockDelimiters = ZSTD_SequenceFormat_e::ZSTD_sf_explicitBlockDelimiters;
     let literals = b"literal capacity".to_vec();
@@ -747,9 +747,14 @@ fn compressSequencesAndLiterals_accepts_exact_upstream_literal_capacity() {
         literals.len(),
         literals.len(),
     );
-    assert!(
-        !ERR_isError(rc),
-        "upstream only requires litCapacity >= litSize, rc={rc:#x}"
+    // Exact litCapacity passes the capacity check. Upstream (verified against
+    // the vendored C library) then rejects this 16-byte, literal-only input
+    // with `cannotProduce_uncompressedBlock`: the block size is capped at the
+    // 16-byte window, and this mode has no source to fall back to raw.
+    assert_eq!(
+        crate::common::error::ERR_getErrorCode(rc),
+        ErrorCode::CannotProduceUncompressedBlock,
+        "rc={rc:#x}"
     );
 }
 

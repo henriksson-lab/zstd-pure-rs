@@ -2993,3 +2993,213 @@ rust       = "ZSTD_get1BlockSummary"
 rust_path  = "src/compress/zstd_compress.rs"
 other      = "ZSTD_get1BlockSummary"
 other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressStream_generic"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressStream_generic"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_CCtx_init_compressStream2"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_CCtx_init_compressStream2"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_nextInputSizeHint"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_nextInputSizeHint"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_nextInputSizeHint_MTorST"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_nextInputSizeHint_MTorST"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_setBufferExpectations"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_setBufferExpectations"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_checkBufferStability"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_checkBufferStability"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressContinue_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressContinue_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressContinue_public"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressContinue_public"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressEnd_public"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressEnd_public"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compress_frameChunk"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compress_frameChunk"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressBlock_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressBlock_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressBlock_targetCBlockSize"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressBlock_targetCBlockSize"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressBlock_targetCBlockSize_body"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressBlock_targetCBlockSize_body"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressBlock_splitBlock"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressBlock_splitBlock"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_buildSeqStore"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_buildSeqStore"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_writeEpilogue"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_writeEpilogue"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressBegin_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressBegin_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressBegin_advanced_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressBegin_advanced_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_resetCCtx_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_resetCCtx_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_resetCCtx_usingCDict"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_resetCCtx_usingCDict"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_resetCCtx_byAttachingCDict"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_resetCCtx_byAttachingCDict"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_resetCCtx_byCopyingCDict"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_resetCCtx_byCopyingCDict"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_copyCDictTableIntoCCtx"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_copyCDictTableIntoCCtx"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compress_insertDictionary"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compress_insertDictionary"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_loadDictionaryContent"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_loadDictionaryContent"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_loadZstdDictionary"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_loadZstdDictionary"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_initLocalDict"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_initLocalDict"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_copyCCtx_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_copyCCtx_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_initCDict_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_initCDict_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_createCDict_advanced2"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_createCDict_advanced2"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compress_advanced_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compress_advanced_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compressBegin_usingCDict_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compressBegin_usingCDict_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_compress_usingCDict_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_compress_usingCDict_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_initCStream_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_initCStream_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "inBuffer_forEndFlush"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "inBuffer_forEndFlush"
+other_path = "zstd/lib/compress/zstd_compress.c"

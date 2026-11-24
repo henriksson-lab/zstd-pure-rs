@@ -2,7 +2,8 @@
 
 Measured with `tools/parity` (see its README) against the vendored upstream
 library, plus `fuzz/` (cargo-fuzz, AddressSanitizer, differential against
-upstream). Status as of 2026-11-24, branch `soundness-0.3`.
+upstream). Status as of 2026-11-24, branch `soundness-0.3`, after the 1-1
+port of the compression orchestration (`docs/COMPRESS_PORT_PLAN.md`).
 
 ## Summary
 
@@ -13,65 +14,58 @@ upstream). Status as of 2026-11-24, branch `soundness-0.3`.
 | decoder call traces on identical frames | identical in all cases |
 | decoder parameters (stable output, multiple DDicts, max block size) | 26/26 identical traces |
 | `ZDICT_finalizeDictionary` | byte-identical |
-| compressed bytes identical | 2550 of 2913 cases (363 differ, all decodable) |
+| compressed bytes identical | 2895 of 2913 cases (18 differ, all decodable) |
 
-Before this work the same grid found corrupt frames (dictionary streams with
-flushes; LDM streams, including plain level 22), segfaults (LDM streams,
-small windows) and panics (prefix streams, small windows). Those are fixed;
-see the commit log from `f3134ac` onward.
+History of the byte-identical count: 2550 before the port, 2858 after
+steps 1-2 and the first fixes, 2895 now.
 
 ## Remaining byte-parity gaps
 
-All produce valid frames; they differ from upstream's bytes.
+All produce valid frames.
 
-| area | cases | API paths | likely cause |
-|---|---|---|---|
-| dictionaries (load, CDict, prefix) | 283 | mostly streaming, 40 one-shot | dictionary paths outside the attach case are not 1-1 (see below) |
-| negative levels / literal compression modes | 34 | streaming | windowed stream path |
-| `srcSizeHint`, small windows, level 22 | 26 | streaming | windowed stream path |
-| the 4.3 MB input (plain level 3, LDM, MT) | 20 | one-shot and streaming | input larger than the window (window sliding / max-distance handling), LDM sequence generation, MT job split |
+| area | cases | notes |
+|---|---|---|
+| multi-threaded compression (`nbWorkers > 0`) on the 4.3 MB input | 12 | job/block layout differs from upstream's; the job compression itself is 1-1 (prefix and input contiguous, as upstream) but the MT layer (`zstdmt_compress`) is not yet a 1-1 port: no dictionary support (frames with dictionaries are compressed single-threaded), serial LDM is a Rust design |
+| level 19 with `windowLog=12`, streaming | 6 | from block 208 of 222 on: the optimal parser picks a 4-byte instead of a 5-byte match for a candidate in the extDict right after the 8 KB stream buffer wraps; not yet traced to the cause |
 
-One-shot `ZSTD_compress2` without dictionaries matches upstream for every
-level, strategy and parameter in the grid on inputs up to ~1 MB. On the
-4.3 MB input, which is larger than level 3's 2 MB window, even plain level 3
-differs, but barely: the frames have the same size and exactly one of
-293,884 sequences differs (input position 3.53 MB, both a 5-byte match,
-offsets 993,587 upstream vs 993,322 here, well inside the window). One
-double-fast hash slot holds a different candidate; not yet traced.
+## Rust-specific representation (output identical to upstream)
 
-## Root cause: the compression window model
+Upstream's window holds pointers into memory owned by others; Rust records
+which buffer each window pointer refers to (`ZSTD_winMem`) and keeps a copy
+where upstream would keep referencing caller memory after a call:
 
-Upstream's match finders address history through window pointers
-(`base`, `dictBase`) into memory that stays valid: the caller's earlier
-input, or the streaming ring buffer `inBuff`, whose old segment becomes the
-extDict when it wraps. This port uses virtual indices instead
-(`ms.window.base_offset` and friends) and history lives in Rust buffers:
+- `ZSTD_compressContinue` / `ZSTD_compressEnd` / `ZSTD_compressBlock` copy
+  their input into the context (appended when the input continues the
+  previous one in memory, which keeps upstream's contiguous case);
+- prefix and dictionary bytes given as slices are copied
+  (`ZSTD_CCtx_refPrefix`, `ZSTD_compressBegin_usingDict`, ...);
+- a CDict keeps its dictionary twice (`dictContent` and its match state's
+  window memory).
 
-- `ZSTD_compress_frameChunk` rebuilds history by copying dictionary + input
-  into a new `Vec` per call;
-- streaming uses a custom "windowed" path (`zstd_compressStream_windowed`,
-  `zstd_stream_*` helpers) and a "buffered" path
-  (`zstd_compressStream_continue_buffered`, `zstd_endStream_buffered`) in
-  place of upstream's `ZSTD_compressStream_generic` / `zcss_*` stages;
-- `ZSTD_compressStream2` has no transparent init stage, and
-  `ZSTD_CCtx_init_compressStream2` is only partly on the path;
-- `ZSTD_resetCCtx_byCopyingCDict` and `ZSTD_initLocalDict` are not ports
-  (the copy case loads dictionary bytes as a prefix; the local CDict is now
-  used only when upstream would attach it);
-- `ZSTD_compressContinue` across calls cannot see the previous call's input
-  (upstream keeps referencing it), so continuation calls now start a fresh
-  non-contiguous segment with no extDict: safe, but different output.
+## Behaviour that differs from upstream on purpose
 
-A 1-1 port of compression streaming (as was done for
-`ZSTD_decompressStream`, which now matches upstream call for call) needs a
-window that can reference retained buffers by index the way upstream does
-by pointer, under every matcher. That is the decision to make before
-chasing the remaining gaps one by one.
+- Stable input buffer (`ZSTD_c_stableInBuffer`): `ZSTD_flushStream` /
+  `ZSTD_endStream` cannot finish input that an earlier call reported as
+  consumed but did not compress (upstream re-reads the caller's buffer);
+  they return `stabilityCondition_notRespected`, and the caller finishes
+  with `ZSTD_compressStream2` and the same buffer. Upstream would also read
+  out of bounds if that input was never given; Rust returns the error.
+- `ZSTD_generateSequences` switches sequence collection off after the call
+  (upstream leaves the context collecting into the caller's array).
+- `ZSTD_resetCCtx_internal` resolves unresolved advanced parameters
+  (row match finder, block splitter, LDM, max block size) instead of
+  asserting.
+- Multi-threaded compression with a dictionary runs single-threaded (see
+  above).
+- `ZSTD_customMem` is stored but not invoked (soundness, see README).
+- Static (`ZSTD_initStatic*`) contexts still allocate their internal buffers.
 
-Rust-only safety net added meanwhile: `ZSTD_window_validForBuffers` checks,
-once per block before the window-aware matchers, that the window agrees with
-the buffers they will read (O(1)); an inconsistency is an error instead of
-an out-of-bounds read.
+## Decoder gap found on the way
+
+`ZSTD_insertBlock` records only the address of the inserted block, so
+`ZSTD_decompressBlock` cannot read history that lives in another buffer
+(the old compressor never produced such blocks). Tracked by the ignored
+test `insertBlock_history_feeds_standalone_decompressBlock`.
 
 ## Fuzzing
 
@@ -82,35 +76,8 @@ dictionary, chunking and flushes, and requires the frame to decode back with
 both upstream and our decoder (an error is accepted only where upstream
 errors too).
 
-Found and fixed in the first runs (all saved inputs pass):
-
-- UB in the decoder's split-literal-buffer path (aliasing; the compiler
-  turned an overlapping memmove into memcpy);
-- one-shot decoding rejected oversized raw/RLE blocks that upstream accepts;
-- corrupt frames when ending a flushed dictionary stream with small output
-  buffers;
-- LDM + dictionary: corrupt frames (LDM table filled at the wrong index),
-  out-of-bounds reads and a use-after-free (attached dictionary with LDM),
-  divide-by-zero (unadjusted LDM parameters), index panics (extDict read
-  from the stream buffer).
-
-## Temporary divergences (safe, output differs from upstream)
-
-- With LDM enabled a dictionary is loaded rather than attached: the
-  attached-dictionary match finders lack window-aware variants for
-  fast/dfast/bt, needed because LDM compresses gaps starting mid-block.
-- LDM sequence generation ignores extDict candidates (the extDict lives in
-  `ms.dictContent`, not in the buffer LDM searches).
-- `ZSTD_compressContinue` continuation calls start a segment without
-  history (see above).
-- Literal sections upstream would split across the end of `dst` are staged
-  in the DCtx buffer instead (aliasing; no observable difference).
-
 ## Other open items
 
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.
-- `ZSTD_customMem` is stored but not invoked (soundness, see README).
-- Static (`ZSTD_initStatic*`) contexts still allocate their internal buffers.
-- Speed vs upstream: `tools/parity/BENCH_BASELINE.txt`, Rust 1.1-1.5x
-  upstream's time (one-shot, levels -1..19).
+- Speed vs upstream: `tools/parity/BENCH_BASELINE.txt`.

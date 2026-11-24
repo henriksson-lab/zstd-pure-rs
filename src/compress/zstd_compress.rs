@@ -1199,8 +1199,8 @@ pub(crate) fn ZSTD_compressContinue_public(
 /// into a context-owned buffer that stands for the caller's memory:
 /// appended when `src` starts where the previous input ended (upstream's
 /// contiguous case), otherwise into the other buffer, which becomes the
-/// new segment. Returns the source to compress from.
-fn ZSTD_retainInput<'a>(cctx: &'a mut ZSTD_CCtx, src: &[u8]) -> (u8, usize) {
+/// new segment. Returns the buffer slot and the position of the copy.
+fn ZSTD_retainInput(cctx: &mut ZSTD_CCtx, src: &[u8]) -> (u8, usize) {
     use crate::compress::match_state::ZSTD_winMem;
     let addr = src.as_ptr() as usize;
     let base_mem = cctx
@@ -1215,6 +1215,32 @@ fn ZSTD_retainInput<'a>(cctx: &'a mut ZSTD_CCtx, src: &[u8]) -> (u8, usize) {
     };
     if !(adjacent && matches!(base_mem, ZSTD_winMem::Owned(k) if k == slot)) {
         cctx.winOwned[slot as usize].clear();
+    } else if let Some(ms) = cctx.ms.as_mut() {
+        // The window never reads its base memory below `dictLimit` (that
+        // part is the extDict, held elsewhere), so the copy can drop it
+        // once it is large: keeps memory bounded for long runs of adjacent
+        // input. Indexes are unchanged; `base_offset` moves with the data.
+        let buf = &mut cctx.winOwned[slot as usize];
+        let mut keep_from = ms.window.dictLimit.wrapping_sub(ms.window.base_offset) as usize;
+        if let Some(ldm) = cctx.ldmState.as_ref() {
+            if ldm.window.base_mem == ms.window.base_mem {
+                keep_from = keep_from
+                    .min(ldm.window.dictLimit.wrapping_sub(ldm.window.base_offset) as usize);
+            }
+        }
+        if ms.window.dictBase_mem != ms.window.base_mem
+            && keep_from <= buf.len()
+            && keep_from >= (1 << 20)
+            && keep_from >= buf.len() / 2
+        {
+            buf.drain(..keep_from);
+            ms.window.base_offset = ms.window.base_offset.wrapping_add(keep_from as u32);
+            if let Some(ldm) = cctx.ldmState.as_mut() {
+                if ldm.window.base_mem == ms.window.base_mem {
+                    ldm.window.base_offset = ldm.window.base_offset.wrapping_add(keep_from as u32);
+                }
+            }
+        }
     }
     let pos = cctx.winOwned[slot as usize].len();
     cctx.winOwned[slot as usize].extend_from_slice(src);
@@ -2214,7 +2240,7 @@ pub(crate) fn ZSTD_compressBegin_ownDict(
     let mut owned = core::mem::take(&mut cctx.winOwned[0]);
     owned.clear();
     owned.extend_from_slice(dict);
-    let rc = ZSTD_compressBegin_movedDict(
+    ZSTD_compressBegin_movedDict(
         cctx,
         owned,
         dictContentType,
@@ -2223,8 +2249,7 @@ pub(crate) fn ZSTD_compressBegin_ownDict(
         params,
         pledgedSrcSize,
         zbuff,
-    );
-    rc
+    )
 }
 
 /// Rust-only: `ZSTD_compressBegin_internal` with a dictionary the context
@@ -2946,7 +2971,7 @@ pub(crate) fn ZSTD_compressStream_generic(
                 // complete loading into inBuffer in buffered mode
                 if zcs.appliedParams.inBufferMode == ZSTD_bufferMode_e::ZSTD_bm_buffered {
                     let toLoad = zcs.inBuffTarget - zcs.inBuffPos;
-                    let loaded = ZSTD_limitCopy(
+                    let loaded = crate::common::zstd_internal::ZSTD_limitCopy(
                         &mut zcs.inBuff[zcs.inBuffPos..zcs.inBuffPos + toLoad],
                         &input[ip..iend],
                     );
@@ -3101,7 +3126,7 @@ pub(crate) fn ZSTD_compressStream_generic(
 fn ZSTD_compressStream_flushStage(zcs: &mut ZSTD_CCtx, output: &mut [u8], op: &mut usize) -> bool {
     debug_assert!(zcs.appliedParams.outBufferMode == ZSTD_bufferMode_e::ZSTD_bm_buffered);
     let toFlush = zcs.outBuffContentSize - zcs.outBuffFlushedSize;
-    let flushed = ZSTD_limitCopy(
+    let flushed = crate::common::zstd_internal::ZSTD_limitCopy(
         &mut output[*op..],
         &zcs.outBuff[zcs.outBuffFlushedSize..zcs.outBuffFlushedSize + toFlush],
     );
@@ -3122,16 +3147,6 @@ fn ZSTD_compressStream_flushStage(zcs: &mut ZSTD_CCtx, output: &mut [u8], op: &m
     true
 }
 
-/// Port of `ZSTD_limitCopy` (`zstd_internal.h`): copies
-/// `min(dst.len(), src.len())` bytes, returns the count.
-#[inline]
-fn ZSTD_limitCopy(dst: &mut [u8], src: &[u8]) -> usize {
-    let length = dst.len().min(src.len());
-    if length > 0 {
-        dst[..length].copy_from_slice(&src[..length]);
-    }
-    length
-}
 
 /// Port of `ZSTD_nextInputSizeHint_MTorST` (`zstd_compress.c:6315`).
 pub(crate) fn ZSTD_nextInputSizeHint_MTorST(cctx: &ZSTD_CCtx) -> usize {

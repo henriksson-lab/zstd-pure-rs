@@ -39,7 +39,17 @@ to the match finders as `ZSTD_windowBufs { prefix, ext }`:
   shared with the CDict (upstream: pointer to `cdict->matchState`), reading
   its own bytes from the CDict.
 
+As implemented, the slices handed to the match finders start at `dictLimit`
+(prefix) and `lowLimit` (extDict), and `ms.window.base_offset` /
+`dictBase_offset` are set to those indexes while a finder runs
+(`ZSTD_blockView_enter`/`_exit`). Slicing is the bounds check: a window
+that disagrees with its memory is an error, not an out-of-bounds read.
+
 ## Steps
+
+Status (2026-11-24): steps 1-4 done; step 5 partly (jobs compress prefix
+and input as one contiguous buffer; the MT layer itself is not yet 1-1).
+Results in `PARITY_STATUS.md`.
 
 1. `dictMatchState` by shared reference (no per-frame clone of CDict tables).
 2. Match finders: one Rust function per upstream block compressor, all taking

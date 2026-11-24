@@ -7666,3 +7666,46 @@ fn mt_jobs_with_prefix_roundtrip() {
     let first_bad = out.iter().zip(src.iter()).position(|(a, b)| a != b);
     assert_eq!(first_bad, None);
 }
+
+#[test]
+fn compressContinue_adjacent_chunks_bound_retained_history_and_roundtrip() {
+    use crate::decompress::zstd_decompress::ZSTD_decompress;
+    // 6 MB of adjacent 64 KB chunks with a 128 KB window: the retained copy
+    // of the input must stay bounded and the frame must decode.
+    let mut src = Vec::with_capacity(6 << 20);
+    let mut x = 7u32;
+    while src.len() < (6 << 20) {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        src.extend_from_slice(format!("rec {} {}\n", x % 5000, x % 13).as_bytes());
+    }
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut params = ZSTD_getParams(1, crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN, 0);
+    params.cParams.windowLog = 17;
+    params.fParams.contentSizeFlag = 0;
+    assert_eq!(
+        ZSTD_compressBegin_advanced(
+            &mut cctx,
+            &[],
+            params,
+            crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN
+        ),
+        0
+    );
+    let mut out = Vec::new();
+    let chunks: Vec<&[u8]> = src.chunks(1 << 16).collect();
+    for (i, ch) in chunks.iter().enumerate() {
+        let mut dst = vec![0u8; ZSTD_compressBound(ch.len()) + 32];
+        let n = if i + 1 == chunks.len() {
+            ZSTD_compressEnd(&mut cctx, &mut dst, ch)
+        } else {
+            ZSTD_compressContinue(&mut cctx, &mut dst, ch)
+        };
+        assert!(!ERR_isError(n), "{}", crate::common::error::ERR_getErrorName(n));
+        out.extend_from_slice(&dst[..n]);
+        assert!(cctx.winOwned[0].len() + cctx.winOwned[1].len() < 4 << 20);
+    }
+    let mut dec = vec![0u8; src.len()];
+    let d = ZSTD_decompress(&mut dec, &out);
+    assert_eq!(d, src.len());
+    assert!(dec == src);
+}

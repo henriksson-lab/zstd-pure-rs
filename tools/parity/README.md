@@ -47,6 +47,25 @@ Decoder parameters (`ZSTD_d_stableOutBuffer`, `ZSTD_d_refMultipleDDicts`,
 traces, including error cases, plus a byte check of
 `ZDICT_finalizeDictionary`.
 
+## seqdiff, blkdiff (debugging aids)
+
+```sh
+./target/release/zstd-parity seqdiff <level> <input> <none|cdict|cdict-attach|load|prefix> [truncate|-] [param=value...]
+./target/release/zstd-parity blkdiff <level> <input> <chunk> [nodict]
+```
+
+`seqdiff` runs `ZSTD_generateSequences` on both sides (so one-shot
+compression) and prints the first differing sequence with its input
+position; extra `param=value` pairs use upstream's numeric
+`ZSTD_cParameter` ids (e.g. `101=17` for windowLog 17). `blkdiff` uses the
+block-level API (`ZSTD_compressBegin_usingDict`, `ZSTD_compressContinue`
+per chunk, `ZSTD_compressEnd`) and prints the first differing chunk with its
+block headers.
+
+For streaming cases neither applies; `ZSTD_TRACE_SEQ_BLOCK=<n>` makes the
+Rust side print block `n`'s window and sequences, and the same print can be
+added to a scratch copy of the C library to compare.
+
 ## bench
 
 Rust/C time ratios for one-shot compression and decompression at several

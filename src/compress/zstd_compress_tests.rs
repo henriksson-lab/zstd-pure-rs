@@ -5931,7 +5931,7 @@ fn zstd_public_api_surface_touches_every_entry_point() {
         ..Default::default()
     };
     assert!(!ZSTD_dedicatedDictSearch_isSupported(&cp_bad));
-    let cdict = ZSTD_CDict {
+    let cdict = ZSTD_CDict::from(ZSTD_CDict_s {
         dictContent: Vec::new(),
         compressionLevel: 3,
         dictID: 0,
@@ -5942,7 +5942,7 @@ fn zstd_public_api_surface_touches_every_entry_point() {
         dedicatedDictSearch: 1,
         matchState: crate::compress::match_state::ZSTD_MatchState_t::new(cp),
         customMem: ZSTD_customMem::default(),
-    };
+    });
     let mut attach_params = ZSTD_CCtx_params::default();
     attach_params.attachDictPref = ZSTD_dictAttachPref_e::ZSTD_dictForceCopy;
     attach_params.forceWindow = 1;
@@ -8168,7 +8168,7 @@ fn zstd_sizeof_cdict_counts_seeded_match_state_allocations() {
     let dict = vec![0x5A; 4096];
     let cdict = ZSTD_createCDict(&dict, 5).unwrap();
     let reported = ZSTD_sizeof_CDict(&cdict);
-    let minimum = core::mem::size_of::<ZSTD_CDict>()
+    let minimum = core::mem::size_of::<ZSTD_CDict_s>()
         + cdict.dictContent.capacity()
         + cdict.matchState.dictContent.capacity()
         + cdict.matchState.hashTable.capacity() * core::mem::size_of::<u32>()

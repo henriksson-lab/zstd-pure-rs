@@ -4353,8 +4353,41 @@ pub fn ZSTD_compressCCtx(
 /// seeds so successive `ZSTD_compress_usingCDict` calls can attach or
 /// copy the prebuilt dictionary state instead of rescanning the input
 /// bytes from scratch.
+/// Shared handle to a digested compression dictionary.
+///
+/// Upstream's CCtx keeps a `const ZSTD_CDict*`. `ZSTD_CCtx_refCDict` takes a
+/// `&ZSTD_CDict` with no lifetime tie to the CCtx, so the CCtx holds a clone
+/// of this handle instead. Cloning bumps a reference count rather than copying
+/// the dictionary, match-state tables and entropy tables. Reads go through
+/// `Deref`; writes (only during creation) use copy-on-write.
 #[derive(Debug, Clone)]
-pub struct ZSTD_CDict {
+pub struct ZSTD_CDict(std::sync::Arc<ZSTD_CDict_s>);
+
+impl core::ops::Deref for ZSTD_CDict {
+    type Target = ZSTD_CDict_s;
+    #[inline]
+    fn deref(&self) -> &ZSTD_CDict_s {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for ZSTD_CDict {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ZSTD_CDict_s {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<ZSTD_CDict_s> for ZSTD_CDict {
+    fn from(inner: ZSTD_CDict_s) -> Self {
+        Self(std::sync::Arc::new(inner))
+    }
+}
+
+/// Upstream `struct ZSTD_CDict_s`: the dictionary data behind a
+/// [`ZSTD_CDict`] handle.
+#[derive(Debug, Clone)]
+pub struct ZSTD_CDict_s {
     pub(crate) dictContent: Vec<u8>,
     pub(crate) compressionLevel: i32,
     /// Parsed dictID (0 for raw-content dicts / any dict without the
@@ -6555,6 +6588,8 @@ pub fn ZSTD_initCDict_internal(
     use crate::decompress::zstd_ddict::ZSTD_dictContentType_e;
     use crate::decompress::zstd_decompress::ZSTD_MAGICNUMBER_DICTIONARY;
 
+    // One copy-on-write access up front, so the field borrows below are disjoint.
+    let cdict: &mut ZSTD_CDict_s = cdict;
     cdict.cParams = params.cParams;
     cdict.useRowMatchFinder = params.useRowMatchFinder;
     cdict.dedicatedDictSearch = params.enableDedicatedDictSearch;
@@ -6637,7 +6672,7 @@ pub fn ZSTD_createCDict_advanced_internal(
         return None;
     }
     ZSTD_customAllocBox(
-        ZSTD_CDict {
+        ZSTD_CDict::from(ZSTD_CDict_s {
             dictContent: Vec::new(),
             compressionLevel: ZSTD_NO_CLEVEL,
             dictID: 0,
@@ -6652,7 +6687,7 @@ pub fn ZSTD_createCDict_advanced_internal(
                 ms
             },
             customMem,
-        },
+        }),
         customMem,
     )
 }
@@ -6760,7 +6795,7 @@ pub fn ZSTD_estimateCDictSize_advanced(
     } else {
         dictSize
     };
-    core::mem::size_of::<ZSTD_CDict>() + HUF_WORKSPACE_SIZE + matchStateSize + owned_dict
+    core::mem::size_of::<ZSTD_CDict_s>() + HUF_WORKSPACE_SIZE + matchStateSize + owned_dict
 }
 
 /// Port of `ZSTD_estimateCDictSize`. Wrapper: picks cParams for
@@ -6857,7 +6892,7 @@ fn ZSTD_sizeof_CDict_allocated(cdict: &ZSTD_CDict) -> usize {
 /// object plus its owned dictionary bytes and seeded match-state
 /// tables.
 pub fn ZSTD_sizeof_CDict(cdict: &ZSTD_CDict) -> usize {
-    core::mem::size_of::<ZSTD_CDict>() + ZSTD_sizeof_CDict_allocated(cdict)
+    core::mem::size_of::<ZSTD_CDict_s>() + ZSTD_sizeof_CDict_allocated(cdict)
 }
 
 /// Port of `ZSTD_sizeof_mtctx`. Returns the currently attached MT
@@ -12366,7 +12401,7 @@ pub fn ZSTD_initStaticCDict<'a>(
     let cdict = unsafe {
         ptr::write(
             cdict_ptr,
-            ZSTD_CDict {
+            ZSTD_CDict::from(ZSTD_CDict_s {
                 dictContent: Vec::new(),
                 compressionLevel: params.compressionLevel,
                 dictID: 0,
@@ -12382,7 +12417,7 @@ pub fn ZSTD_initStaticCDict<'a>(
                     ms
                 },
                 customMem: params.customMem,
-            },
+            }),
         );
         &mut *cdict_ptr
     };

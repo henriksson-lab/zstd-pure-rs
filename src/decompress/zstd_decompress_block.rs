@@ -1401,153 +1401,153 @@ pub const MIN_LITERALS_FOR_4_STREAMS: usize = 6;
 #[non_exhaustive]
 pub struct ZSTD_DCtx {
     /// Huffman decoding table, sized for `HUF_TABLELOG_MAX`.
-    pub hufTable: Vec<HUF_DTable>,
+    pub(crate) hufTable: Vec<HUF_DTable>,
     /// Scratch space for `HUF_read*DTable*_wksp`.
-    pub workspace: Vec<u32>,
+    pub(crate) workspace: Vec<u32>,
     /// Literal-buffer scratch; owned when `litBufferLocation ==
     /// ZSTD_not_in_dst`.
-    pub litExtraBuffer: Vec<u8>,
+    pub(crate) litExtraBuffer: Vec<u8>,
 
     /// Pointer-equivalent into `litExtraBuffer` or `dst` (as a byte
     /// index plus a tag). A real port will use an `enum` over
     /// `&mut [u8]` slices once DCtx lifetimes are settled.
-    pub litBuffer_offset: usize,
-    pub litBufferEnd_offset: usize,
-    pub litBufferLocation: ZSTD_litLocation_e,
+    pub(crate) litBuffer_offset: usize,
+    pub(crate) litBufferEnd_offset: usize,
+    pub(crate) litBufferLocation: ZSTD_litLocation_e,
 
-    pub litPtr_offset: usize,
-    pub litPtr_from_dst: bool, // if true, offset is into dst; else into litExtraBuffer
-    pub litSize: usize,
-    pub litEntropy: u32,
+    pub(crate) litPtr_offset: usize,
+    pub(crate) litPtr_from_dst: bool, // if true, offset is into dst; else into litExtraBuffer
+    pub(crate) litSize: usize,
+    pub(crate) litEntropy: u32,
 
     /// Upstream `dctx->dictID`. Parsed from a zstd-format dict's
     /// 4-byte ID field when one is loaded; 0 for raw-content dicts.
-    pub dictID: u32,
+    pub(crate) dictID: u32,
     /// Upstream `dctx->ddict_rep[ZSTD_REP_NUM]`. Rep values parsed
     /// from a zstd-format dict's trailing 12-byte rep section.
-    pub ddict_rep: [u32; 3],
+    pub(crate) ddict_rep: [u32; 3],
     /// End pointer-equivalent of the prior decode/insert destination.
-    pub previousDstEnd: Option<usize>,
+    pub(crate) previousDstEnd: Option<usize>,
     /// Start pointer-equivalent of the current history segment.
-    pub prefixStart: Option<usize>,
+    pub(crate) prefixStart: Option<usize>,
     /// Virtual start pointer-equivalent spanning the current segment
     /// plus the immediately-previous contiguous one.
-    pub virtualStart: Option<usize>,
+    pub(crate) virtualStart: Option<usize>,
     /// End pointer-equivalent of the previous segment once continuity
     /// is broken and it becomes an external dictionary.
-    pub dictEnd: Option<usize>,
+    pub(crate) dictEnd: Option<usize>,
 
     /// Upstream `dctx->isFrameDecompression`. Fresh DCtx defaults to
     /// frame mode; standalone block wrappers temporarily force this to
     /// 0 so `ZSTD_blockSizeMax()` ignores the frame header cap.
-    pub isFrameDecompression: i32,
+    pub(crate) isFrameDecompression: i32,
     /// Most fParams fields are unused in the literal-block decode;
     /// keep just the block-size cap we read in frame mode.
-    pub blockSizeMax: usize,
-    pub disableHufAsm: i32,
-    pub bmi2: i32,
-    pub ddictIsCold: i32,
+    pub(crate) blockSizeMax: usize,
+    pub(crate) disableHufAsm: i32,
+    pub(crate) bmi2: i32,
+    pub(crate) ddictIsCold: i32,
 
     // ---- sequences state ----
-    pub LLTable: Vec<ZSTD_seqSymbol>,
-    pub OFTable: Vec<ZSTD_seqSymbol>,
-    pub MLTable: Vec<ZSTD_seqSymbol>,
-    pub ll_default_active: bool,
-    pub of_default_active: bool,
-    pub ml_default_active: bool,
-    pub fseEntropy: u32,
+    pub(crate) LLTable: Vec<ZSTD_seqSymbol>,
+    pub(crate) OFTable: Vec<ZSTD_seqSymbol>,
+    pub(crate) MLTable: Vec<ZSTD_seqSymbol>,
+    pub(crate) ll_default_active: bool,
+    pub(crate) of_default_active: bool,
+    pub(crate) ml_default_active: bool,
+    pub(crate) fseEntropy: u32,
     /// Per-table repeat breadcrumbs retained for compatibility with
     /// older tests. `set_repeat` validity is gated by `fseEntropy`,
     /// matching upstream's single `flagRepeatTable` argument.
-    pub fse_ll_fresh: bool,
-    pub fse_of_fresh: bool,
-    pub fse_ml_fresh: bool,
+    pub(crate) fse_ll_fresh: bool,
+    pub(crate) fse_of_fresh: bool,
+    pub(crate) fse_ml_fresh: bool,
 
     // ---- Streaming-mode state (initDStream / decompressStream) ----
     /// Pending compressed bytes staged by `ZSTD_decompressStream`.
-    pub stream_in_buffer: Vec<u8>,
+    pub(crate) stream_in_buffer: Vec<u8>,
     /// Decoded output awaiting drain into the caller's output buffer.
-    pub stream_out_buffer: Vec<u8>,
+    pub(crate) stream_out_buffer: Vec<u8>,
     /// Bytes already drained from `stream_out_buffer` into the caller.
-    pub stream_out_drained: usize,
+    pub(crate) stream_out_drained: usize,
     /// Whether `ZSTD_decompressStream` has begun a frame since the last
     /// session reset. Parameter and dictionary setters are gated on this
     /// state even after the frame's buffered output has been drained.
-    pub stream_active: bool,
+    pub(crate) stream_active: bool,
     /// Whether the current stream session has parsed a regular frame header.
     /// Skippable frames must not consume a one-shot prefix dictionary.
-    pub stream_regular_frame_started: bool,
+    pub(crate) stream_regular_frame_started: bool,
     /// Upstream `oversizedDuration`: number of consecutive streaming
     /// calls whose retained buffers are much larger than the needed
     /// input/output workspace.
-    pub oversizedDuration: usize,
+    pub(crate) oversizedDuration: usize,
     /// Raw-content dict set by `ZSTD_initDStream_usingDict` — applied
     /// to every frame decoded until reset / re-init.
-    pub stream_dict: Vec<u8>,
+    pub(crate) stream_dict: Vec<u8>,
     /// Original bytes used to install `stream_dict`. Full-format dictionaries
     /// need these bytes to restore entropy tables and repeat offsets at the
     /// next streaming frame boundary.
-    pub stream_dict_source: Vec<u8>,
+    pub(crate) stream_dict_source: Vec<u8>,
     /// Sliding history of prior-block output, retained across
     /// `ZSTD_decompressContinue` calls so back-references in later
     /// blocks can resolve into earlier-block bytes that no longer live
     /// in the caller's `dst`. Capped at `fParams.windowSize` (or
     /// `ZSTD_BLOCKSIZE_MAX` before a frame header has been parsed).
     /// Reset on frame boundaries and on `ZSTD_decompressBegin`.
-    pub historyBuffer: Vec<u8>,
+    pub(crate) historyBuffer: Vec<u8>,
     /// `ZSTD_d_windowLogMax`: public log-form upper bound on the
     /// window size the decoder will accept. Set via
     /// `ZSTD_DCtx_setParameter`.
-    pub d_windowLogMax: u32,
+    pub(crate) d_windowLogMax: u32,
     /// Byte-form max window size used for streaming enforcement.
     /// `ZSTD_DCtx_setMaxWindowSize()` accepts byte sizes that are not
     /// powers of two, so the effective cap must not be reconstructed
     /// from `d_windowLogMax`.
-    pub d_maxWindowSize: u64,
+    pub(crate) d_maxWindowSize: u64,
     /// Tracks whether the max-window cap came from an explicit public
     /// setter rather than the fresh-DCtx default.
-    pub d_maxWindowSizeSet: bool,
+    pub(crate) d_maxWindowSizeSet: bool,
 
     /// Upstream `dctx->format`. Selected decoder format — zstd1 (with
     /// magic) or zstd1_magicless (for embedded / streaming contexts
     /// where the 4-byte magic is known redundantly).
-    pub format: crate::decompress::zstd_decompress::ZSTD_format_e,
+    pub(crate) format: crate::decompress::zstd_decompress::ZSTD_format_e,
     /// Upstream `dctx->forceIgnoreChecksum`. User-specified override
     /// for skipping frame checksum validation even when the frame
     /// header advertises a checksum. Default is validate (0).
-    pub forceIgnoreChecksum: crate::compress::zstd_compress::ZSTD_forceIgnoreChecksum_e,
+    pub(crate) forceIgnoreChecksum: crate::compress::zstd_compress::ZSTD_forceIgnoreChecksum_e,
     /// Legacy `decompressContinue()` expected compressed-byte count
     /// for the next state-machine transition.
-    pub expected: usize,
+    pub(crate) expected: usize,
     /// Legacy block/frame decode stage.
-    pub stage: crate::decompress::zstd_decompress::ZSTD_dStage,
+    pub(crate) stage: crate::decompress::zstd_decompress::ZSTD_dStage,
     /// Running compressed bytes consumed by the legacy continue API.
-    pub processedCSize: u64,
+    pub(crate) processedCSize: u64,
     /// Running decompressed bytes produced for the current frame.
-    pub decodedSize: u64,
+    pub(crate) decodedSize: u64,
     /// Frame header decoded for the current frame.
-    pub fParams: crate::decompress::zstd_decompress::ZSTD_FrameHeader,
+    pub(crate) fParams: crate::decompress::zstd_decompress::ZSTD_FrameHeader,
     /// Block type latched from the most recent block header.
-    pub bType: blockType_e,
+    pub(crate) bType: blockType_e,
     /// Whether to validate the checksum trailer for the current frame.
-    pub validateChecksum: u32,
+    pub(crate) validateChecksum: u32,
     /// XXH64 state for checksum validation in the legacy continue API.
-    pub xxhState: crate::common::xxhash::XXH64_state_t,
+    pub(crate) xxhState: crate::common::xxhash::XXH64_state_t,
     /// Full frame/skippable header bytes staged across split calls.
-    pub headerBuffer: [u8; crate::compress::zstd_compress::ZSTD_FRAMEHEADERSIZE_MAX],
+    pub(crate) headerBuffer: [u8; crate::compress::zstd_compress::ZSTD_FRAMEHEADERSIZE_MAX],
     /// Full header size expected for `headerBuffer`.
-    pub headerSize: usize,
+    pub(crate) headerSize: usize,
     /// Current RLE block's regenerated size.
-    pub rleSize: usize,
+    pub(crate) rleSize: usize,
 
     /// Upstream `dctx->dictUses` (`zstd_decompress_internal.h:97`).
     /// Tracks the dict lifecycle: `ZSTD_dont_use` = no dict attached;
     /// `ZSTD_use_once` = `refPrefix`-bound dict that auto-clears
     /// after one frame; `ZSTD_use_indefinitely` = persistent dict
     /// from `loadDictionary` / `refDDict`.
-    pub dictUses: crate::decompress::zstd_decompress::ZSTD_dictUses_e,
+    pub(crate) dictUses: crate::decompress::zstd_decompress::ZSTD_dictUses_e,
     /// Upstream custom allocator bundle requested for this DCtx.
-    pub customMem: crate::compress::zstd_compress::ZSTD_customMem,
+    pub(crate) customMem: crate::compress::zstd_compress::ZSTD_customMem,
 }
 
 /// Rust-only helper: build the canonical default LL FSE decode table
@@ -4576,6 +4576,9 @@ pub fn ZSTD_buildFSETable(
         }
     }
     seq_header_write(dt, fastMode, tableLog);
+    // Re-derive after the `&mut dt` reborrow above, which invalidates the
+    // earlier raw pointer under Rust's aliasing model (flagged by Miri).
+    let dt_ptr = dt.as_mut_ptr();
 
     // Spread symbols across positions.
     let tableMask = tableSize - 1;

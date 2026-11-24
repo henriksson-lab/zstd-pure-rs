@@ -2,8 +2,8 @@ use std::env;
 use std::fs;
 use std::time::Instant;
 use zstd_pure_rs::common::error::{ERR_getErrorName, ERR_isError};
-use zstd_pure_rs::compress::zstd_compress::{ZSTD_compress, ZSTD_compressBound};
-use zstd_pure_rs::decompress::zstd_decompress::ZSTD_decompress;
+use zstd_pure_rs::prelude::ZSTD_decompress;
+use zstd_pure_rs::prelude::{ZSTD_compress, ZSTD_compressBound};
 
 fn main() {
     let path = env::args().nth(1).expect("path");

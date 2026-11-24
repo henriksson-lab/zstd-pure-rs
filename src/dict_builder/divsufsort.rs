@@ -2388,6 +2388,9 @@ unsafe fn trsort(ISA: *mut i32, SA: *mut i32, n: i32, depth: i32) {
 
     trbudget_init(&mut budget, tr_ilg(n) * 2 / 3, n);
     ISAd = ISA.offset(depth as isize);
+    // `*SA` is rewritten through raw pointers inside the loop; clippy
+    // cannot see that.
+    #[allow(clippy::while_immutable_condition)]
     while -n < *SA {
         first = SA;
         skip = 0;

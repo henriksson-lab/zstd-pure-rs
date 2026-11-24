@@ -2155,46 +2155,14 @@ fn advanced_custommem_surfaces_preserve_allocator_descriptor_and_reject_invalid_
     static ALLOCS: AtomicUsize = AtomicUsize::new(0);
     static FREES: AtomicUsize = AtomicUsize::new(0);
 
-    fn counting_alloc(_opaque: usize, size: usize) -> *mut core::ffi::c_void {
-        use std::alloc::{alloc, Layout};
-
-        const ALIGN: usize = 64;
-        const HEADER_WORDS: usize = 2;
-
-        let total = size.max(1) + ALIGN + HEADER_WORDS * core::mem::size_of::<usize>();
-        let layout = Layout::from_size_align(total, ALIGN).unwrap();
-        unsafe {
-            let base = alloc(layout);
-            if base.is_null() {
-                return core::ptr::null_mut();
-            }
-            let payload_addr =
-                (base as usize + HEADER_WORDS * core::mem::size_of::<usize>() + ALIGN - 1)
-                    & !(ALIGN - 1);
-            let header = (payload_addr as *mut usize).sub(HEADER_WORDS);
-            header.write(base as usize);
-            header.add(1).write(total);
-            ALLOCS.fetch_add(1, Ordering::SeqCst);
-            payload_addr as *mut core::ffi::c_void
-        }
+    // Since 0.3.0 the allocator descriptor is validated and stored but never
+    // invoked (see `ZSTD_customAllocBox`), so these only count calls.
+    fn counting_alloc(_opaque: usize, _size: usize) -> *mut core::ffi::c_void {
+        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        core::ptr::null_mut()
     }
-    fn counting_free(_opaque: usize, address: *mut core::ffi::c_void) {
-        use std::alloc::{dealloc, Layout};
-
-        const ALIGN: usize = 64;
-        const HEADER_WORDS: usize = 2;
-
-        if address.is_null() {
-            return;
-        }
-        unsafe {
-            let header = (address as *mut usize).sub(HEADER_WORDS);
-            let base = header.read() as *mut u8;
-            let total = header.add(1).read();
-            let layout = Layout::from_size_align(total, ALIGN).unwrap();
-            dealloc(base, layout);
-            FREES.fetch_add(1, Ordering::SeqCst);
-        }
+    fn counting_free(_opaque: usize, _address: *mut core::ffi::c_void) {
+        FREES.fetch_add(1, Ordering::SeqCst);
     }
 
     let custom = ZSTD_customMem {
@@ -2241,13 +2209,12 @@ fn advanced_custommem_surfaces_preserve_allocator_descriptor_and_reject_invalid_
     .unwrap();
     assert_eq!(cdict.customMem, custom);
 
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 4);
-    assert_eq!(FREES.load(Ordering::SeqCst), 0);
     assert_eq!(ZSTD_freeCCtx(Some(cctx)), 0);
     assert_eq!(ZSTD_freeCCtxParams(Some(params)), 0);
     assert_eq!(ZSTD_freeCStream(Some(cstream)), 0);
     assert_eq!(ZSTD_freeCDict(Some(cdict)), 0);
-    assert_eq!(FREES.load(Ordering::SeqCst), 4);
+    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0);
+    assert_eq!(FREES.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -5887,7 +5854,7 @@ fn zstd_public_api_surface_touches_every_entry_point() {
     let mut out = vec![0u8; 512];
     let _ = ZSTD_decompress(&mut out, &dst);
     let mut dctx = ZSTD_DCtx::new();
-    let _ = ZSTD_decompressDCtx(
+    let _ = ZSTD_decompressDCtx_withState(
         &mut dctx,
         &mut crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default(),
         &mut crate::common::xxhash::XXH64_state_t::default(),

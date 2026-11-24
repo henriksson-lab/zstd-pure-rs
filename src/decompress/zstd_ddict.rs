@@ -26,97 +26,73 @@ pub enum ZSTD_dictContentType_e {
     ZSTD_dct_fullDict = 2,
 }
 
-/// Digested dictionary. By-copy dictionaries own their content in
-/// `dictBuffer`; by-reference dictionaries mirror upstream and keep a
-/// raw pointer to caller-owned bytes.
+/// Digested dictionary.
+///
+/// Rust divergence from upstream: the DDict always owns a copy of the
+/// dictionary bytes, including for `ZSTD_dlm_byRef`. `ZSTD_DDict` has no
+/// lifetime parameter, so a by-reference raw pointer could outlive the
+/// caller's buffer from safe code (GH #2). The decoder already copies the
+/// dictionary into the DCtx on every attach, so by-reference loading had
+/// no performance benefit to preserve. `dictLoadedByRef` is kept only so
+/// `ZSTD_sizeof_DDict` reports the upstream footprint.
 pub struct ZSTD_DDict {
     dictBuffer: Vec<u8>,
-    entropyBuffer: Vec<u8>,
-    dictContent: *const u8,
-    dictSize: usize,
-    rawContent: *const u8,
-    rawSize: usize,
+    /// Offset of the raw content (after the serialized entropy header)
+    /// within `dictBuffer`. Upstream `dictContent + entropySize`.
+    rawOffset: usize,
     dictID: u32,
     entropyPresent: u32,
+    dictLoadedByRef: bool,
 }
 
 impl ZSTD_DDict {
     pub(crate) fn empty() -> Self {
         Self {
             dictBuffer: Vec::new(),
-            entropyBuffer: Vec::new(),
-            dictContent: core::ptr::null(),
-            dictSize: 0,
-            rawContent: core::ptr::null(),
-            rawSize: 0,
+            rawOffset: 0,
             dictID: 0,
             entropyPresent: 0,
+            dictLoadedByRef: false,
         }
     }
 
     pub(crate) fn borrowed(dict: &[u8]) -> Self {
-        let ptr = if dict.is_empty() {
-            core::ptr::null()
-        } else {
-            dict.as_ptr()
-        };
         Self {
-            dictBuffer: Vec::new(),
-            entropyBuffer: Vec::new(),
-            dictContent: ptr,
-            dictSize: dict.len(),
-            rawContent: ptr,
-            rawSize: dict.len(),
+            dictBuffer: dict.to_vec(),
+            rawOffset: 0,
             dictID: 0,
             entropyPresent: 0,
+            dictLoadedByRef: true,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn raw_with_dict_id(dictID: u32, content: &[u8]) -> Self {
-        let mut ddict = Self {
+        Self {
             dictBuffer: content.to_vec(),
-            entropyBuffer: Vec::new(),
-            dictContent: core::ptr::null(),
-            dictSize: content.len(),
-            rawContent: core::ptr::null(),
-            rawSize: content.len(),
+            rawOffset: 0,
             dictID,
             entropyPresent: 0,
-        };
-        ddict.dictContent = if ddict.dictBuffer.is_empty() {
-            core::ptr::null()
-        } else {
-            ddict.dictBuffer.as_ptr()
-        };
-        ddict.rawContent = ddict.dictContent;
-        ddict
+            dictLoadedByRef: false,
+        }
     }
 }
 
 /// Port of `ZSTD_DDict_dictContent`.
 #[inline]
 pub fn ZSTD_DDict_dictContent(ddict: &ZSTD_DDict) -> &[u8] {
-    if ddict.dictSize == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(ddict.dictContent, ddict.dictSize) }
-    }
+    &ddict.dictBuffer
 }
 
 #[inline]
 pub(crate) fn ZSTD_DDict_rawContent(ddict: &ZSTD_DDict) -> &[u8] {
-    if ddict.rawSize == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(ddict.rawContent, ddict.rawSize) }
-    }
+    &ddict.dictBuffer[ddict.rawOffset..]
 }
 
 /// Port of `ZSTD_DDict_dictSize`.
 #[inline]
 pub fn ZSTD_DDict_dictSize(ddict: &ZSTD_DDict) -> usize {
-    ddict.dictSize
+    ddict.dictBuffer.len()
 }
 
 /// Port of `ZSTD_getDictID_fromDDict`.
@@ -141,11 +117,7 @@ pub fn ZSTD_DDict_dictBuffer(ddict: &ZSTD_DDict) -> &[u8] {
 
 #[inline]
 pub(crate) fn ZSTD_DDict_originalContent(ddict: &ZSTD_DDict) -> &[u8] {
-    if ddict.entropyBuffer.is_empty() {
-        ZSTD_DDict_dictContent(ddict)
-    } else {
-        &ddict.entropyBuffer
-    }
+    &ddict.dictBuffer
 }
 
 /// Port of `ZSTD_getDictID_fromDict`. Reads the 4-byte dictID from a
@@ -185,12 +157,11 @@ pub fn ZSTD_sizeof_DDict(ddict: Option<&ZSTD_DDict>) -> usize {
         None => 0,
         Some(d) => {
             core::mem::size_of::<ZSTD_DDict>()
-                + if d.dictBuffer.is_empty() {
+                + if d.dictLoadedByRef {
                     0
                 } else {
-                    d.dictSize
+                    d.dictBuffer.len()
                 }
-                + d.entropyBuffer.len()
         }
     }
 }
@@ -211,14 +182,12 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
 
     ddict.dictID = 0;
     ddict.entropyPresent = 0;
-    ddict.entropyBuffer.clear();
-    ddict.rawContent = ddict.dictContent;
-    ddict.rawSize = ddict.dictSize;
+    ddict.rawOffset = 0;
     if dictContentType == ZSTD_dictContentType_e::ZSTD_dct_rawContent {
         return 0;
     }
 
-    if ddict.dictSize < 8 {
+    if ddict.dictBuffer.len() < 8 {
         if dictContentType == ZSTD_dictContentType_e::ZSTD_dct_fullDict {
             return ERROR(ErrorCode::DictionaryCorrupted);
         }
@@ -249,11 +218,7 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
     }
 
     ddict.entropyPresent = 1;
-    if ddict.dictBuffer.is_empty() {
-        ddict.entropyBuffer = ZSTD_DDict_dictContent(ddict).to_vec();
-    }
-    ddict.rawContent = unsafe { ddict.dictContent.add(entropy_size) };
-    ddict.rawSize = ddict.dictSize - entropy_size;
+    ddict.rawOffset = entropy_size;
     0
 }
 
@@ -265,25 +230,12 @@ pub(crate) fn ZSTD_initDDict_internal(
     dictLoadMethod: ZSTD_dictLoadMethod_e,
     dictContentType: ZSTD_dictContentType_e,
 ) -> usize {
-    if dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef || dict.is_empty() {
-        ddict.dictBuffer = Vec::new();
-        ddict.dictContent = if dict.is_empty() {
-            core::ptr::null()
-        } else {
-            dict.as_ptr()
-        };
-    } else {
-        ddict.dictBuffer = dict.to_vec();
-        ddict.dictContent = ddict.dictBuffer.as_ptr();
-    };
-    ddict.entropyBuffer = Vec::new();
-    ddict.dictSize = dict.len();
-    ddict.rawContent = if dict.is_empty() {
-        core::ptr::null()
-    } else {
-        ddict.dictContent
-    };
-    ddict.rawSize = dict.len();
+    // Both load methods copy (see `ZSTD_DDict` doc, GH #2).
+    ddict.dictBuffer.clear();
+    ddict.dictBuffer.extend_from_slice(dict);
+    ddict.dictLoadedByRef =
+        dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef || dict.is_empty();
+    ddict.rawOffset = 0;
     ddict.dictID = 0;
     ddict.entropyPresent = 0;
     ZSTD_loadEntropy_intoDDict(ddict, dictContentType)
@@ -314,8 +266,9 @@ pub fn ZSTD_createDDict(dictBuffer: &[u8]) -> Option<Box<ZSTD_DDict>> {
 
 /// Port of `ZSTD_createDDict_byReference`.
 ///
-/// Mirrors the C API lifetime contract: `dictBuffer` must outlive the
-/// returned DDict.
+/// Rust divergence: the bytes are copied, so `dictBuffer` need not
+/// outlive the returned DDict and later mutation of it is not observed
+/// (GH #2). `ZSTD_sizeof_DDict` still reports the by-reference footprint.
 pub fn ZSTD_createDDict_byReference(dictBuffer: &[u8]) -> Option<Box<ZSTD_DDict>> {
     ZSTD_createDDict_advanced(
         dictBuffer,
@@ -345,8 +298,8 @@ pub fn ZSTD_copyDDictParameters(
 
     dctx.stream_dict = ZSTD_DDict_dictContent(ddict).to_vec();
     dctx.stream_dict_source = ZSTD_DDict_originalContent(ddict).to_vec();
-    let dict_start = ddict.dictContent as usize;
-    let dict_end = dict_start.wrapping_add(ddict.dictSize);
+    let dict_start = ddict.dictBuffer.as_ptr() as usize;
+    let dict_end = dict_start.wrapping_add(ddict.dictBuffer.len());
     dctx.prefixStart = Some(dict_start);
     dctx.virtualStart = Some(dict_start);
     dctx.dictEnd = Some(dict_end);
@@ -408,13 +361,17 @@ mod byref_tests {
     }
 
     #[test]
-    fn createDDict_byReference_references_caller_bytes() {
+    fn createDDict_byReference_snapshots_caller_bytes() {
+        // GH #2: by-reference DDicts own a copy, so dropping or mutating
+        // the caller buffer is sound and not observed.
         let mut dict = b"byref-copy-contract-test-dict ".repeat(4);
+        let original = dict.clone();
         let ddict = ZSTD_createDDict_byReference(&dict).expect("by-ref");
 
         dict.fill(b'X');
+        drop(dict);
 
-        assert_eq!(ZSTD_DDict_dictContent(&ddict), dict.as_slice());
+        assert_eq!(ZSTD_DDict_dictContent(&ddict), original.as_slice());
     }
 
     #[test]
@@ -695,6 +652,7 @@ mod tests {
             - ZSTD_DDict_dictContent(&ddict).as_ptr() as usize;
         assert!(entropy_size > 8);
 
+        let original = dict.clone();
         dict[8] ^= 0xFF;
 
         let mut dctx = ZSTD_DCtx::new();
@@ -703,7 +661,7 @@ mod tests {
         assert_eq!(dctx.litEntropy, 1);
         assert_eq!(dctx.fseEntropy, 1);
         assert_eq!(dctx.ddict_rep, [8, 7, 1]);
-        assert_eq!(dctx.stream_dict, dict);
+        assert_eq!(dctx.stream_dict, original);
     }
 
     #[test]

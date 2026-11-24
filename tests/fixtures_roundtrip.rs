@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use zstd_pure_rs::common::error::{ERR_getErrorName, ERR_isError};
-use zstd_pure_rs::decompress::zstd_decompress::{
+use zstd_pure_rs::prelude::{
     ZSTD_decompress, ZSTD_findDecompressedSize, ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN,
 };
 
@@ -87,88 +87,6 @@ fn decompress_upstream_lorem80_level1() {
     );
     assert_eq!(out, expected.len());
     assert_eq!(&dst[..out], &expected[..]);
-}
-
-/// Targeted test: pull the HUF-compressed literals section out of the
-/// failing `lorem80_l1.zst` fixture and hand it directly to
-/// `HUF_decompress1X1_DCtx_wksp`. Localizes whether the bug is in the
-/// HUF layer or in the zstd glue above it.
-#[test]
-fn huf_literals_blob_from_lorem80_single_stream() {
-    use zstd_pure_rs::decompress::huf_decompress::{
-        HUF_decompress1X1_DCtx_wksp, HUF_DECOMPRESS_WORKSPACE_SIZE_U32, HUF_DTABLE_SIZE_U32,
-        HUF_TABLELOG_MAX,
-    };
-
-    let zst = read_fixture("lorem80_l1.zst");
-    // Frame header 6 bytes, then block header 3 bytes, then literals
-    // header 3 bytes (lhlCode=0 path). HUF blob runs from offset 12
-    // for 63 bytes. litSize = 73 → output buffer sized accordingly.
-    let huf_start = 12;
-    let huf_size = 63;
-    let exp_lit = 73;
-    let expected_literals =
-        b"fox the pack dog dog jumps fox brown dozen quick thelazy dog the\nlazy doz";
-    let blob = &zst[huf_start..huf_start + huf_size];
-
-    let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
-    // DTableDesc header's maxTableLog must be set for readDTableX1 to
-    // accept the tableLog returned by the upstream encoder.
-    use zstd_pure_rs::decompress::huf_decompress::{DTableDesc, HUF_setDTableDesc};
-    HUF_setDTableDesc(
-        &mut dtable,
-        DTableDesc {
-            maxTableLog: (HUF_TABLELOG_MAX - 1) as u8,
-            ..Default::default()
-        },
-    );
-    let mut wksp = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
-    let mut out = vec![0u8; exp_lit];
-    let rc = HUF_decompress1X1_DCtx_wksp(&mut dtable, &mut out, blob, &mut wksp, 0);
-    assert!(
-        !ERR_isError(rc),
-        "HUF_decompress1X1_DCtx_wksp failed: {}",
-        ERR_getErrorName(rc)
-    );
-    assert_eq!(rc, exp_lit, "decoded literal count");
-    assert_eq!(&out[..rc], expected_literals);
-}
-
-/// Targeted test: run `ZSTD_decodeLiteralsBlock` on the full
-/// 72-byte block of `lorem80_l1.zst` and verify it consumes 66 bytes
-/// (3-byte literals header + 63-byte HUF blob) and yields 73 literals.
-#[test]
-fn decode_literals_block_lorem80() {
-    use zstd_pure_rs::decompress::zstd_decompress_block::{
-        streaming_operation, ZSTD_DCtx, ZSTD_buildDefaultSeqTables, ZSTD_decodeLiteralsBlock,
-    };
-
-    let zst = read_fixture("lorem80_l1.zst");
-    // Block starts at offset 9 (after 6-byte frame header + 3-byte
-    // block header). Block is 72 bytes.
-    let block = &zst[9..9 + 72];
-
-    let mut dctx = ZSTD_DCtx::new();
-    ZSTD_buildDefaultSeqTables(&mut dctx);
-    let mut dst = vec![0u8; 256];
-    let consumed = ZSTD_decodeLiteralsBlock(
-        &mut dctx,
-        block,
-        &mut dst,
-        streaming_operation::not_streaming,
-    );
-    assert!(
-        !ERR_isError(consumed),
-        "decodeLiteralsBlock error: {}",
-        ERR_getErrorName(consumed)
-    );
-    assert_eq!(consumed, 66, "should consume 3 header + 63 HUF bytes");
-    assert_eq!(dctx.litSize, 73);
-    assert!(!dctx.litPtr_from_dst, "literals should be stored in DCtx");
-    assert_eq!(
-        &dctx.litExtraBuffer[..dctx.litSize],
-        b"fox the pack dog dog jumps fox brown dozen quick thelazy dog the\nlazy doz"
-    );
 }
 
 #[test]

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use zstd_pure_rs::common::error::{ERR_getErrorName, ERR_isError};
-use zstd_pure_rs::compress::zstd_compress::{ZSTD_compress, ZSTD_compressBound};
-use zstd_pure_rs::decompress::zstd_decompress::{
+use zstd_pure_rs::prelude::{ZSTD_compress, ZSTD_compressBound};
+use zstd_pure_rs::prelude::{
     ZSTD_decompress, ZSTD_findDecompressedSize, ZSTD_getFrameContentSize, ZSTD_CONTENTSIZE_ERROR,
     ZSTD_CONTENTSIZE_UNKNOWN,
 };

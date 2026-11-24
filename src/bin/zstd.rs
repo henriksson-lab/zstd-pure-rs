@@ -13,14 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use zstd_pure_rs::common::error::{ERR_getErrorName, ERR_isError};
-use zstd_pure_rs::common::xxhash::XXH64_state_t;
-use zstd_pure_rs::compress::zstd_compress::{
+use zstd_pure_rs::prelude::{
     ZSTD_CCtx_loadDictionary, ZSTD_CCtx_setParameter, ZSTD_CCtx_setPledgedSrcSize,
     ZSTD_CStreamInSize, ZSTD_CStreamOutSize, ZSTD_EndDirective, ZSTD_cParameter, ZSTD_compress2,
     ZSTD_compressBound, ZSTD_compressStream, ZSTD_compressStream2, ZSTD_createCCtx, ZSTD_endStream,
     ZSTD_forceIgnoreChecksum_e, ZSTD_maxCLevel, ZSTD_minCLevel,
 };
-use zstd_pure_rs::decompress::zstd_decompress::{
+use zstd_pure_rs::prelude::{ZSTD_DCtx, ZSTD_DCtx_setParameter, ZSTD_createDCtx, ZSTD_dParameter};
+use zstd_pure_rs::prelude::{
     ZSTD_DCtx_setFormat, ZSTD_FrameHeader, ZSTD_decompress, ZSTD_decompressContinue_into_history,
     ZSTD_decompressDCtx, ZSTD_decompress_usingDict, ZSTD_findFrameSizeInfo, ZSTD_format_e,
     ZSTD_getFrameHeader, ZSTD_initDStream, ZSTD_nextSrcSizeToDecompress, ZSTD_resetDStream,
@@ -28,12 +28,7 @@ use zstd_pure_rs::decompress::zstd_decompress::{
     ZSTD_MAGIC_SKIPPABLE_START,
 };
 #[cfg(test)]
-use zstd_pure_rs::decompress::zstd_decompress::{
-    ZSTD_getFrameContentSize, ZSTD_CONTENTSIZE_UNKNOWN,
-};
-use zstd_pure_rs::decompress::zstd_decompress_block::{
-    ZSTD_DCtx, ZSTD_buildDefaultSeqTables, ZSTD_decoder_entropy_rep,
-};
+use zstd_pure_rs::prelude::{ZSTD_getFrameContentSize, ZSTD_CONTENTSIZE_UNKNOWN};
 
 const UPSTREAM_ZSTD_VERSION: &str = "1.6.0";
 const UPSTREAM_ZSTD_VERSION_BANNER: &str = "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***";
@@ -1205,7 +1200,7 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool
 }
 
 fn configure_zstd_compressor(
-    cctx: &mut zstd_pure_rs::compress::zstd_compress::ZSTD_CCtx,
+    cctx: &mut zstd_pure_rs::prelude::ZSTD_CCtx,
     level: i32,
     checksum: bool,
     content_size: bool,
@@ -1557,7 +1552,11 @@ fn stream_decompress_zstd_file_to_writer<W: Write>(
     let mut dctx = ZSTD_DCtx::new();
     ZSTD_initDStream(&mut dctx);
     if ignore_checksum {
-        dctx.forceIgnoreChecksum = ZSTD_forceIgnoreChecksum_e::ZSTD_d_ignoreChecksum;
+        ZSTD_DCtx_setParameter(
+            &mut dctx,
+            ZSTD_dParameter::ZSTD_d_forceIgnoreChecksum,
+            ZSTD_forceIgnoreChecksum_e::ZSTD_d_ignoreChecksum as i32,
+        );
     }
     let mut total_in = 0usize;
     let mut total_out = 0usize;
@@ -1842,15 +1841,12 @@ fn decompress_bytes(
     let mut dst = vec![0u8; dst_size.max(1)];
     let out = if magicless {
         // Magicless decode must route through a format-aware dctx.
-        let mut dctx = ZSTD_DCtx::new();
+        let mut dctx = ZSTD_createDCtx();
         let _ = ZSTD_DCtx_setFormat(&mut dctx, format);
         if let Some(d) = dict {
             ZSTD_decompress_usingDict(&mut dctx, &mut dst, src, d)
         } else {
-            ZSTD_buildDefaultSeqTables(&mut dctx);
-            let mut rep = ZSTD_decoder_entropy_rep::default();
-            let mut xxh = XXH64_state_t::default();
-            ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut dst, src)
+            ZSTD_decompressDCtx(&mut dctx, &mut dst, src)
         }
     } else if let Some(d) = dict {
         let mut dctx = ZSTD_DCtx::new();

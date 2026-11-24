@@ -6,8 +6,8 @@
 
 mod cover;
 mod divsufsort;
-pub mod fastcover;
-pub mod zdict;
+pub(crate) mod fastcover;
+pub(crate) mod zdict;
 
 pub use cover::{ZDICT_optimizeTrainFromBuffer_cover, ZDICT_trainFromBuffer_cover};
 pub use fastcover::{ZDICT_optimizeTrainFromBuffer_fastCover, ZDICT_trainFromBuffer_fastCover};

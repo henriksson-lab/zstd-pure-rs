@@ -10,7 +10,7 @@
 //! `FSE_flushCState`).
 
 use crate::common::bits::ZSTD_highbit32;
-pub use crate::common::fse_decompress::{FSE_MAX_MEMORY_USAGE, FSE_MAX_TABLELOG, FSE_MIN_TABLELOG};
+pub use crate::common::fse_decompress::{FSE_MAX_TABLELOG, FSE_MIN_TABLELOG};
 
 /// Upstream `FSE_DEFAULT_MEMORY_USAGE`.
 pub const FSE_DEFAULT_MEMORY_USAGE: u32 = 13;
@@ -1159,6 +1159,7 @@ mod tests {
 
     #[test]
     fn fse_memory_and_tablelog_constants_match_upstream() {
+        use crate::common::fse_decompress::FSE_MAX_MEMORY_USAGE;
         // Pin the format-level FSE constants. Upstream defaults:
         //   FSE_MAX_MEMORY_USAGE = 14 → MAX_TABLELOG = 12
         //   FSE_DEFAULT_MEMORY_USAGE = 13 → DEFAULT_TABLELOG = 11

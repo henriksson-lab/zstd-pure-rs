@@ -4,6 +4,7 @@ A pure-Rust port of the [Zstandard (`zstd`)](https://github.com/facebook/zstd) c
 
 **Beware that translation is immature technology. Check that this crate works on your data to avoid data loss**
 
+* 2026-11-24: 0.3.0. Breaking: the public API is now the `prelude` (plus `common::{error, xxhash, zstd_common}` and `dict_builder`); internal modules and context-struct fields are crate-private. Soundness fixes for GH #2 and #3, details under "Library Use"
 * 2026-10-07: Fixes for streaming. New 0.2.0 version due to API change
 * 2026-08-01: CI added
 * 2026-06-20: reached single thread parity again
@@ -147,7 +148,7 @@ A larger 466,432,000-byte repeat corpus gives a less noisy decompression compari
 ## Goals
 
 - **Bitwise-identical output** to the upstream C library for the same inputs and parameters. This is the hard constraint — reproduction takes priority over speed.
-- **Pure Rust**, no `unsafe` FFI to the upstream C code. The crate still contains a small amount of in-tree `unsafe` (~50 occurrences across 9 files: pointer arithmetic in `compress/zstd_cwksp.rs`, allocator-Box plumbing in `compress/zstd_compress.rs`, raw-pointer slice reinterprets in `decompress/zstd_ddict.rs` and `common/entropy_common.rs`, `Box::from_raw`/`Arc::from_raw` round-trips in `common/pool.rs` + `common/threading.rs`, and a few `offset_from`/`add` calls in `compress/zstd_compress_superblock.rs` + `decompress/zstd_decompress.rs`). Driving this number toward zero is a goal but not a hard requirement.
+- **Pure Rust**, no `unsafe` FFI to the upstream C code. The crate still contains a small amount of in-tree `unsafe` (~480 blocks across 28 files, mostly unchecked indexing and pointer arithmetic in the matchers, entropy coders and block decoder, all behind crate-private APIs). Driving this number toward zero is a goal but not a hard requirement.
 - Optional CLI (`zstd` binary) behind the `cli` feature.
 - Keep one-to-one C-function → Rust-function mapping where possible, so that code-complexity-comparator stays useful throughout.
 
@@ -207,6 +208,26 @@ let d_size = ZSTD_decompress_usingDict(&mut dctx, &mut decoded, &compressed, &di
 assert!(!ERR_isError(d_size));
 assert_eq!(&decoded[..d_size], &src[..]);
 ```
+
+### Public API and divergences from upstream (0.3.0)
+
+Everything users need is in `zstd_pure_rs::prelude`: the `zstd.h` stable and
+experimental API, `zdict.h`, error helpers and a few Rust-only extensions
+(`ZSTD_decompressContinue_into_history`, `ZSTD_findFrameSizeInfo`,
+`ZSTD_DDict_dictContent`). `zstd_pure_rs::common::{error, xxhash, zstd_common}`
+and `zstd_pure_rs::dict_builder` stay public too. All other modules, and the
+fields of `ZSTD_CCtx` / `ZSTD_DCtx` / `ZSTD_CDict` / `ZSTD_CCtx_params`, are
+crate-private. Upstream treats those as internal (`huf.h`, `fse.h`,
+`zstd_internal.h`), and their fast paths rely on invariants that only
+the public entry points establish.
+
+Deliberate divergences, made for soundness:
+
+- `ZSTD_createDDict_byReference` / `ZSTD_dlm_byRef` copy the dictionary,
+  because `ZSTD_DDict` has no lifetime parameter.
+- `ZSTD_customMem` is validated and stored but the allocator callbacks are not
+  invoked. Contexts are ordinary `Box`es that callers may drop directly.
+- `ZSTD_decompressDCtx` takes upstream's `(dctx, dst, src)`.
 
 For performance measurements:
 

@@ -45,190 +45,190 @@ use crate::decompress::zstd_decompress_block::{
 pub struct ZSTD_CCtx {
     /// Match state carried across blocks inside a single frame. Lazy
     /// initialized on first `ZSTD_compressCCtx` call.
-    pub ms: Option<crate::compress::match_state::ZSTD_MatchState_t>,
+    pub(crate) ms: Option<crate::compress::match_state::ZSTD_MatchState_t>,
     /// Seq store reused across frames.
-    pub seqStore: Option<SeqStore_t>,
+    pub(crate) seqStore: Option<SeqStore_t>,
     /// Per-frame entropy tables (literals huf + sequence fse). `prev`
     /// and `next` slots rotate each block.
-    pub prevEntropy: ZSTD_entropyCTables_t,
-    pub nextEntropy: ZSTD_entropyCTables_t,
+    pub(crate) prevEntropy: ZSTD_entropyCTables_t,
+    pub(crate) nextEntropy: ZSTD_entropyCTables_t,
     /// Upstream `blockState.prevCBlock.rep` / `nextCBlock.rep`. The
     /// three-slot repcode history that tracks which offsets the
     /// compressor last emitted — rotated each block alongside
     /// `prev/nextEntropy`.
-    pub prev_rep: [u32; 3],
-    pub next_rep: [u32; 3],
+    pub(crate) prev_rep: [u32; 3],
+    pub(crate) next_rep: [u32; 3],
     /// Scratch context for the post-block splitter.
-    pub blockSplitCtx: Option<ZSTD_blockSplitCtx>,
+    pub(crate) blockSplitCtx: Option<ZSTD_blockSplitCtx>,
     /// Reusable entropy scratch matching upstream's CCtx workspace
     /// carving for per-block HUF/FSE statistics.
-    pub entropyScratch: ZSTD_entropyScratch,
+    pub(crate) entropyScratch: ZSTD_entropyScratch,
     /// Upstream `externSeqStore`. Internal raw-sequence stream used by
     /// MT/LDM orchestration paths to feed pre-generated matches into
     /// the regular block compressor.
-    pub externalMatchStore: Option<crate::compress::zstd_ldm::RawSeqStore_t>,
+    pub(crate) externalMatchStore: Option<crate::compress::zstd_ldm::RawSeqStore_t>,
     /// Upstream `ldmState`. Persistent long-distance matcher state
     /// carried across blocks within a frame.
-    pub ldmState: Option<crate::compress::zstd_ldm::ldmState_t>,
+    pub(crate) ldmState: Option<crate::compress::zstd_ldm::ldmState_t>,
     /// Upstream `ldmSequences` / `maxNbLdmSequences`. Scratch raw
     /// sequence buffer reused by LDM generation.
-    pub ldmSequences: crate::compress::zstd_ldm::RawSeqStore_t,
+    pub(crate) ldmSequences: crate::compress::zstd_ldm::RawSeqStore_t,
     /// Attached external thread pool reference for MT-capable builds.
     /// Stored as a raw pointer-sized token because the public API
     /// borrows the pool rather than transferring ownership.
-    pub threadPoolRef: usize,
+    pub(crate) threadPoolRef: usize,
     /// Attached external rayon thread pool reference for MT-capable builds.
     /// Stored separately from `threadPoolRef` because the existing pool API
     /// uses zstd's `POOL_ctx` type.
-    pub rayonThreadPoolRef: usize,
+    pub(crate) rayonThreadPoolRef: usize,
     /// Cached size hint for the attached thread pool / MT surface.
-    pub mtctxSizeHint: usize,
+    pub(crate) mtctxSizeHint: usize,
     /// Owned multithreaded stream context for `ZSTD_c_nbWorkers > 0`.
     #[cfg(feature = "mt")]
-    pub mtctx: Option<Box<crate::compress::zstdmt_compress::ZSTDMT_CCtx>>,
+    pub(crate) mtctx: Option<Box<crate::compress::zstdmt_compress::ZSTDMT_CCtx>>,
 
     // ---- Streaming-mode state (initCStream / compressStream / endStream) ----
     /// Compression level set by `ZSTD_initCStream`. `None` until init.
-    pub stream_level: Option<i32>,
+    pub(crate) stream_level: Option<i32>,
     /// Optional pledged source size (via `ZSTD_CCtx_setPledgedSrcSize`).
     /// When set, `endStream` emits a frame header with an exact
     /// content-size field and can pick tighter cParams.
-    pub pledged_src_size: Option<u64>,
+    pub(crate) pledged_src_size: Option<u64>,
     /// Optional dictionary bytes set by `ZSTD_initCStream_usingDict` /
     /// `loadDictionary`. `endStream` uses them as history when
     /// non-empty; magic-prefixed zstd-format dictionaries also retain
     /// their parsed `dictID`.
-    pub stream_dict: Vec<u8>,
+    pub(crate) stream_dict: Vec<u8>,
     /// Original dictionary bytes provided by the caller. For full
     /// dictionaries, `stream_dict` stores only parsed content while
     /// this keeps the magic-prefixed bytes for later session init.
-    pub stream_dict_original: Vec<u8>,
+    pub(crate) stream_dict_original: Vec<u8>,
     /// Caller-selected interpretation for `stream_dict_original`.
-    pub stream_dict_content_type: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
+    pub(crate) stream_dict_content_type: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
     /// Referenced CDict installed via `ZSTD_CCtx_refCDict`. When set,
     /// stream/session init routes through the CDict-backed begin path
     /// instead of degrading to a raw dictionary.
-    pub stream_cdict: Option<ZSTD_CDict>,
+    pub(crate) stream_cdict: Option<ZSTD_CDict>,
     /// `ZSTD_c_checksumFlag`: emit an XXH64 trailer when true.
-    pub param_checksum: bool,
+    pub(crate) param_checksum: bool,
     /// `ZSTD_c_contentSizeFlag`: emit the frame content-size field
     /// when true (default true, matching upstream).
-    pub param_contentSize: bool,
+    pub(crate) param_contentSize: bool,
     /// `ZSTD_c_dictIDFlag`: emit dictID in header when a dict is in
     /// use (default true, matching upstream).
-    pub param_dictID: bool,
+    pub(crate) param_dictID: bool,
     /// Pending input bytes staged by `ZSTD_compressStream`, awaiting
     /// `ZSTD_endStream` to be compressed in a single frame.
-    pub stream_in_buffer: Vec<u8>,
+    pub(crate) stream_in_buffer: Vec<u8>,
     /// Effective parameter snapshot captured when this buffered
     /// stream first accepts input. Since this port doesn't yet emit
     /// blocks before `endStream`, the final one-shot compression must
     /// not observe later CCtx parameter edits for already accepted
     /// bytes.
-    pub stream_params_snapshot: Option<ZSTD_streamParamsSnapshot>,
+    pub(crate) stream_params_snapshot: Option<ZSTD_streamParamsSnapshot>,
     /// Compressed payload produced by `ZSTD_endStream`, awaiting drain
     /// through successive `endStream` calls.
-    pub stream_out_buffer: Vec<u8>,
+    pub(crate) stream_out_buffer: Vec<u8>,
     /// Bytes already copied out of `stream_out_buffer` into caller's
     /// output buffer.
-    pub stream_out_drained: usize,
+    pub(crate) stream_out_drained: usize,
     /// Upstream `streamStage`: load caller input into the bounded
     /// input window, then flush any pending compressed output.
-    pub stream_stage: ZSTD_cStreamStage,
+    pub(crate) stream_stage: ZSTD_cStreamStage,
     /// Upstream `inToCompress`: start offset of the next block inside
     /// `stream_in_buffer`.
-    pub stream_in_to_compress: usize,
+    pub(crate) stream_in_to_compress: usize,
     /// Upstream `inBuffTarget`: target end offset before emitting the
     /// next non-final block.
-    pub stream_in_target: usize,
+    pub(crate) stream_in_target: usize,
     /// Upstream `frameEnded`: set after the final block/epilogue has
     /// been produced and only pending output remains to drain.
-    pub stream_frame_ended: bool,
+    pub(crate) stream_frame_ended: bool,
     /// Absolute match-state index represented by `stream_in_buffer[0]`.
-    pub stream_window_base: u32,
+    pub(crate) stream_window_base: u32,
     /// Start offset of the current emulated upstream input-ring segment.
-    pub stream_in_segment_start: usize,
+    pub(crate) stream_in_segment_start: usize,
     /// Current write/read position in the emulated upstream input ring.
-    pub stream_in_ring_pos: usize,
+    pub(crate) stream_in_ring_pos: usize,
     /// True when the next block starts after an emulated input-ring wrap.
-    pub stream_force_next_segment: bool,
+    pub(crate) stream_force_next_segment: bool,
     /// True when `ms.dictContent` already holds the previous ring
     /// segment for the pending forced non-contiguous block.
-    pub stream_ring_dict_ready: bool,
+    pub(crate) stream_ring_dict_ready: bool,
     /// Absolute index assigned to `ms.dictContent[0]` when
     /// `stream_ring_dict_ready` is true.
-    pub stream_ring_dict_base: u32,
+    pub(crate) stream_ring_dict_base: u32,
     /// Internal escape hatch for CLI routes that must preserve the
     /// buffered output shape while still using the streaming API.
-    pub stream_disable_windowed: bool,
+    pub(crate) stream_disable_windowed: bool,
     /// Stable-buffer expectation state for the streaming API.
-    pub expected_in_src: usize,
-    pub expected_in_size: usize,
-    pub expected_in_pos: usize,
-    pub expected_out_buffer_size: usize,
-    pub buffer_expectations_set: bool,
+    pub(crate) expected_in_src: usize,
+    pub(crate) expected_in_size: usize,
+    pub(crate) expected_in_pos: usize,
+    pub(crate) expected_out_buffer_size: usize,
+    pub(crate) buffer_expectations_set: bool,
     /// Flag: `endStream` has produced output (frame is final).
-    pub stream_closed: bool,
+    pub(crate) stream_closed: bool,
     /// The previous streaming frame fully drained and no new input has
     /// started yet. Used to make repeated `endStream()` calls no-op while
     /// still allowing init-stage setters.
-    pub stream_frame_completed: bool,
+    pub(crate) stream_frame_completed: bool,
     /// cParams requested via `ZSTD_CCtx_setCParams`. Stored so API
     /// getters can round-trip and so `ZSTD_getBlockSize` can fall
     /// back to the requested `windowLog` before the CCtx has been
     /// initialized. The compressor path resolves the final cParams
     /// via `resolveCParams` → `ZSTD_overrideCParams`, which layers
     /// `requestedParams.cParams` on top of level-derived defaults.
-    pub requested_cParams: Option<crate::compress::match_state::ZSTD_compressionParameters>,
+    pub(crate) requested_cParams: Option<crate::compress::match_state::ZSTD_compressionParameters>,
     /// Upstream `cctx.requestedParams`. Full CCtx_params struct the
     /// user has configured; `appliedParams` is derived from this at
     /// `ZSTD_compressBegin_internal` time.
-    pub requestedParams: ZSTD_CCtx_params,
+    pub(crate) requestedParams: ZSTD_CCtx_params,
     /// Upstream `cctx.appliedParams`. The active parameter set for
     /// the current compression session — set by `ZSTD_resetCCtx_internal`
     /// after resolving knobs against the concrete cParams.
-    pub appliedParams: ZSTD_CCtx_params,
+    pub(crate) appliedParams: ZSTD_CCtx_params,
     /// Upstream `cctx.stage`. Lifecycle marker for the block-level
     /// compression API.
-    pub stage: ZSTD_compressionStage_e,
+    pub(crate) stage: ZSTD_compressionStage_e,
     /// Upstream `cctx.dictID`. The dictID of the active dictionary;
     /// zero when no dict is in use.
-    pub dictID: u32,
+    pub(crate) dictID: u32,
     /// Upstream `cctx.dictContentSize`. Size in bytes of the active
     /// dict's content.
-    pub dictContentSize: usize,
+    pub(crate) dictContentSize: usize,
     /// Upstream `cctx.consumedSrcSize`. Running total of source
     /// bytes consumed this frame.
-    pub consumedSrcSize: u64,
+    pub(crate) consumedSrcSize: u64,
     /// Upstream `cctx.producedCSize`. Running total of compressed
     /// bytes emitted this frame.
-    pub producedCSize: u64,
+    pub(crate) producedCSize: u64,
     /// Upstream `cctx.pledgedSrcSizePlusOne`. One plus the pledged
     /// content size, or 0 if unknown. The `+1` encoding lets zero
     /// disambiguate "unknown" from "pledged 0".
-    pub pledgedSrcSizePlusOne: u64,
+    pub(crate) pledgedSrcSizePlusOne: u64,
     /// Upstream `cctx.isFirstBlock`. True until the first block has
     /// been emitted; used to gate the RLE-downgrade path.
-    pub isFirstBlock: i32,
+    pub(crate) isFirstBlock: i32,
     /// Upstream `cctx.bmi2`. Cached runtime CPU feature probe used
     /// by entropy/literal encoders to select BMI2-specialized paths.
-    pub bmi2: i32,
+    pub(crate) bmi2: i32,
     /// Upstream `cctx.initialized`. Tracks whether the CCtx has gone
     /// through a successful `ZSTD_resetCCtx_internal()` at least once.
-    pub initialized: bool,
+    pub(crate) initialized: bool,
     /// Upstream `cctx.blockSizeMax`. Max block size for the current
     /// session; derived from `params.cParams.windowLog` capped at
     /// `ZSTD_BLOCKSIZE_MAX`.
-    pub blockSizeMax: usize,
+    pub(crate) blockSizeMax: usize,
     /// Upstream `cctx.xxhState`. XXH64 accumulator for the optional
     /// frame-end checksum.
-    pub xxhState: crate::common::xxhash::XXH64_state_t,
+    pub(crate) xxhState: crate::common::xxhash::XXH64_state_t,
     /// Upstream `cctx.appliedParams.format`. Active frame format —
     /// `ZSTD_f_zstd1` (default, magic-prefixed) or
     /// `ZSTD_f_zstd1_magicless`. Set via `ZSTD_CCtx_setFormat`;
     /// `ZSTD_compressFrame_fast` / `_with_prefix` thread it through
     /// `ZSTD_writeFrameHeader_advanced`.
-    pub format: crate::decompress::zstd_decompress::ZSTD_format_e,
+    pub(crate) format: crate::decompress::zstd_decompress::ZSTD_format_e,
 
     /// Upstream-equivalent of `cctx.prefixDict` being non-empty
     /// (`zstd_compress.c:6378`). When set, `stream_dict` was
@@ -237,14 +237,14 @@ pub struct ZSTD_CCtx {
     /// `loadDictionary` / `refCDict` leave this `false` so the
     /// dict persists (matches upstream's `localDict` / `cdict`
     /// fields which aren't zeroed at compress start).
-    pub prefix_is_single_use: bool,
+    pub(crate) prefix_is_single_use: bool,
     /// Upstream custom allocator bundle requested for this context.
-    pub customMem: ZSTD_customMem,
+    pub(crate) customMem: ZSTD_customMem,
     /// Upstream `cctx.staticSize`. Non-zero when initialized from a
     /// caller-provided static workspace.
-    pub staticSize: usize,
+    pub(crate) staticSize: usize,
     /// Rust-only trace counter used when `ZSTD_TRACE_BLOCKS` is set.
-    pub traceBlockIndex: usize,
+    pub(crate) traceBlockIndex: usize,
 }
 
 impl core::fmt::Debug for ZSTD_CCtx {
@@ -547,9 +547,7 @@ pub fn ZSTD_createCCtx() -> Option<Box<ZSTD_CCtx>> {
 pub fn ZSTD_freeCCtx(cctx: Option<Box<ZSTD_CCtx>>) -> usize {
     if let Some(cctx) = cctx {
         let customMem = cctx.customMem;
-        unsafe {
-            ZSTD_customFreeBox(cctx, customMem);
-        }
+        ZSTD_customFreeBox(cctx, customMem);
     }
     0
 }
@@ -4357,31 +4355,31 @@ pub fn ZSTD_compressCCtx(
 /// bytes from scratch.
 #[derive(Debug, Clone)]
 pub struct ZSTD_CDict {
-    pub dictContent: Vec<u8>,
-    pub compressionLevel: i32,
+    pub(crate) dictContent: Vec<u8>,
+    pub(crate) compressionLevel: i32,
     /// Parsed dictID (0 for raw-content dicts / any dict without the
     /// `ZSTD_MAGIC_DICTIONARY` prefix).
-    pub dictID: u32,
+    pub(crate) dictID: u32,
     /// cParams derived from level + dictSize at creation time.
     /// Mirrors upstream's `cdict->matchState.cParams` — exposed via
     /// `ZSTD_getCParamsFromCDict` so callers can inspect the CDict's
     /// strategy without re-deriving from the level.
-    pub cParams: crate::compress::match_state::ZSTD_compressionParameters,
+    pub(crate) cParams: crate::compress::match_state::ZSTD_compressionParameters,
     /// Resolved row-matchfinder mode captured at CDict creation.
-    pub useRowMatchFinder: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+    pub(crate) useRowMatchFinder: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
     /// Cached entropy tables parsed from a zstd-format dictionary.
-    pub entropy: ZSTD_entropyCTables_t,
+    pub(crate) entropy: ZSTD_entropyCTables_t,
     /// Cached repcode history parsed from a zstd-format dictionary.
-    pub rep: [u32; 3],
+    pub(crate) rep: [u32; 3],
     /// Upstream `matchState.dedicatedDictSearch`.
-    pub dedicatedDictSearch: i32,
+    pub(crate) dedicatedDictSearch: i32,
     /// Cached match-state tables seeded from the dictionary content.
     /// These back both the attach-CDict path (`dictMatchState`) and
     /// the copy-CDict path that clones pre-filled tables into the
     /// working CCtx.
-    pub matchState: crate::compress::match_state::ZSTD_MatchState_t,
+    pub(crate) matchState: crate::compress::match_state::ZSTD_MatchState_t,
     /// Upstream custom allocator bundle requested for this CDict.
-    pub customMem: ZSTD_customMem,
+    pub(crate) customMem: ZSTD_customMem,
 }
 
 /// Port of `ZSTD_createCDict`. By-copy dict load — stores a clone.
@@ -6638,27 +6636,25 @@ pub fn ZSTD_createCDict_advanced_internal(
     if !ZSTD_customMem_validate(customMem) {
         return None;
     }
-    unsafe {
-        ZSTD_customAllocBox(
-            ZSTD_CDict {
-                dictContent: Vec::new(),
-                compressionLevel: ZSTD_NO_CLEVEL,
-                dictID: 0,
-                cParams,
-                useRowMatchFinder,
-                entropy: ZSTD_entropyCTables_t::default(),
-                rep: ZSTD_REP_START_VALUE,
-                dedicatedDictSearch: _enableDedicatedDictSearch,
-                matchState: {
-                    let mut ms = crate::compress::match_state::ZSTD_MatchState_t::new(cParams);
-                    ms.dedicatedDictSearch = _enableDedicatedDictSearch as u32;
-                    ms
-                },
-                customMem,
+    ZSTD_customAllocBox(
+        ZSTD_CDict {
+            dictContent: Vec::new(),
+            compressionLevel: ZSTD_NO_CLEVEL,
+            dictID: 0,
+            cParams,
+            useRowMatchFinder,
+            entropy: ZSTD_entropyCTables_t::default(),
+            rep: ZSTD_REP_START_VALUE,
+            dedicatedDictSearch: _enableDedicatedDictSearch,
+            matchState: {
+                let mut ms = crate::compress::match_state::ZSTD_MatchState_t::new(cParams);
+                ms.dedicatedDictSearch = _enableDedicatedDictSearch as u32;
+                ms
             },
             customMem,
-        )
-    }
+        },
+        customMem,
+    )
 }
 
 /// Port of `ZSTD_getCParamsFromCDict` (`zstd_compress.c:5828`). Returns
@@ -6676,9 +6672,7 @@ pub fn ZSTD_getCParamsFromCDict(
 pub fn ZSTD_freeCDict(_cdict: Option<Box<ZSTD_CDict>>) -> usize {
     if let Some(cdict) = _cdict {
         let customMem = cdict.customMem;
-        unsafe {
-            ZSTD_customFreeBox(cdict, customMem);
-        }
+        ZSTD_customFreeBox(cdict, customMem);
     }
     0
 }
@@ -10573,98 +10567,97 @@ pub fn ZSTD_toFlushNow(_cctx: &ZSTD_CCtx) -> usize {
 /// the init helpers consult.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZSTD_CCtx_params {
-    pub compressionLevel: i32,
-    pub cParams: crate::compress::match_state::ZSTD_compressionParameters,
-    pub fParams: ZSTD_FrameParameters,
+    pub(crate) compressionLevel: i32,
+    pub(crate) cParams: crate::compress::match_state::ZSTD_compressionParameters,
+    pub(crate) fParams: ZSTD_FrameParameters,
     /// Upstream `params.format`. Matches `ZSTD_CCtx.format`. Only
     /// `CCtxParams_setParameter` / `_getParameter` consult this slot;
     /// the compressor path reads from `cctx.format`.
-    pub format: crate::decompress::zstd_decompress::ZSTD_format_e,
+    pub(crate) format: crate::decompress::zstd_decompress::ZSTD_format_e,
     /// `ZSTD_c_useRowMatchFinder` — picks the row-hash matcher family.
-    pub useRowMatchFinder: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+    pub(crate) useRowMatchFinder: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
     /// `ZSTD_c_useBlockSplitter` — controls the post-compress
     /// block-splitter pass.
-    pub postBlockSplitter: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+    pub(crate) postBlockSplitter: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
     /// Upstream `preBlockSplitter_level`. Controls the cheaper
     /// content-shift splitter that runs before sequence production.
     /// 0 = auto, 1 = disable, 2..=6 = increasing CPU budget.
-    pub preBlockSplitter_level: i32,
+    pub(crate) preBlockSplitter_level: i32,
     /// `ZSTD_c_enableLongDistanceMatching` — turns on the LDM
     /// long-distance matcher.
-    pub ldmEnable: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+    pub(crate) ldmEnable: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
     /// `ZSTD_c_validateSequences` — 1 to validate caller-supplied
     /// sequences; 0 to trust them.
-    pub validateSequences: i32,
+    pub(crate) validateSequences: i32,
     /// `ZSTD_c_maxBlockSize` — upper bound on block size in bytes;
     /// 0 means "default to `ZSTD_BLOCKSIZE_MAX`".
-    pub maxBlockSize: usize,
+    pub(crate) maxBlockSize: usize,
     /// `ZSTD_c_searchForExternalRepcodes` — auto / enable / disable.
-    pub searchForExternalRepcodes: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+    pub(crate) searchForExternalRepcodes: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
     /// `ZSTD_c_targetCBlockSize` — when nonzero, aim for this compressed
     /// block size (in bytes). Enables the superblock compressor path.
-    pub targetCBlockSize: usize,
+    pub(crate) targetCBlockSize: usize,
     /// `ZSTD_c_attachDictPref` — controls attach-vs-copy behavior for
     /// CDicts. Default is `ZSTD_dictDefaultAttach` (auto).
-    pub attachDictPref: ZSTD_dictAttachPref_e,
+    pub(crate) attachDictPref: ZSTD_dictAttachPref_e,
     /// `ZSTD_c_forceMaxWindow` — when set, the compressor forces its
     /// window size to the frame's windowLog rather than shrinking to
     /// the actual content size.
-    pub forceWindow: i32,
+    pub(crate) forceWindow: i32,
     /// `ZSTD_c_srcSizeHint` — advisory source size passed to
     /// `ZSTD_getCParams_internal` when the exact pledged size is
     /// unknown.
-    pub srcSizeHint: i32,
+    pub(crate) srcSizeHint: i32,
     /// `ZSTD_c_stableInBuffer` — whether the caller guarantees the
     /// input buffer pointer/consumed prefix remains stable across
     /// streaming calls.
-    pub inBufferMode: ZSTD_bufferMode_e,
+    pub(crate) inBufferMode: ZSTD_bufferMode_e,
     /// `ZSTD_c_stableOutBuffer` — whether the caller guarantees the
     /// remaining output capacity never grows across streaming calls.
-    pub outBufferMode: ZSTD_bufferMode_e,
+    pub(crate) outBufferMode: ZSTD_bufferMode_e,
     /// `ZSTD_c_blockDelimiters` — picks between implicit and explicit
     /// block delimiters in caller-supplied sequence mode.
-    pub blockDelimiters: ZSTD_SequenceFormat_e,
+    pub(crate) blockDelimiters: ZSTD_SequenceFormat_e,
     /// `ZSTD_c_literalCompressionMode` — auto / force-on / force-off
     /// for HUF literal compression. Upstream deprecated; kept for
     /// API parity.
-    pub literalCompressionMode: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+    pub(crate) literalCompressionMode: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
     /// `ZSTD_c_nbWorkers` — multithreading worker count. v0.1 is
     /// single-threaded so this is an API-only knob.
-    pub nbWorkers: i32,
+    pub(crate) nbWorkers: i32,
     /// `ZSTD_c_enableDedicatedDictSearch` — opt-in to DDSS hash
     /// inflation when building a CDict.
-    pub enableDedicatedDictSearch: i32,
+    pub(crate) enableDedicatedDictSearch: i32,
     /// `ZSTD_c_deterministicRefPrefix` — forces the `refPrefix` path
     /// to use the same window-setup rules regardless of frame state.
-    pub deterministicRefPrefix: i32,
+    pub(crate) deterministicRefPrefix: i32,
     /// `ZSTD_c_prefetchCDictTables` — auto / enable / disable prefetch
     /// policy for attached CDict tables.
-    pub prefetchCDictTables: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+    pub(crate) prefetchCDictTables: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
     /// Upstream `overlapLog` for MT job overlap sizing.
-    pub overlapLog: i32,
+    pub(crate) overlapLog: i32,
     /// Upstream `jobSize` for MT section sizing.
-    pub jobSize: usize,
+    pub(crate) jobSize: usize,
     /// Upstream `rsyncable` toggle for synchronization-point splitting.
-    pub rsyncable: i32,
+    pub(crate) rsyncable: i32,
     /// Upstream embedded LDM parameter bundle used by MT.
-    pub ldmParams: crate::compress::zstd_ldm::ldmParams_t,
+    pub(crate) ldmParams: crate::compress::zstd_ldm::ldmParams_t,
     /// Upstream external sequence producer opaque state pointer.
-    pub extSeqProdState: usize,
+    pub(crate) extSeqProdState: usize,
     /// Upstream external sequence producer callback.
-    pub extSeqProdFunc: Option<ZSTD_sequenceProducer_F>,
+    pub(crate) extSeqProdFunc: Option<ZSTD_sequenceProducer_F>,
     /// Upstream `enableMatchFinderFallback` / `ZSTD_c_enableSeqProducerFallback`.
     /// When nonzero, an external sequence producer error falls back to the
     /// internal matchfinder on a block-by-block basis.
-    pub enableMatchFinderFallback: i32,
+    pub(crate) enableMatchFinderFallback: i32,
     /// Upstream custom allocator bundle.
-    pub customMem: ZSTD_customMem,
+    pub(crate) customMem: ZSTD_customMem,
 }
 
 /// Port of `ZSTD_createCCtxParams`. Allocates + initializes with the
 /// default level. Returns `None` only on allocation failure.
 pub fn ZSTD_createCCtxParams() -> Option<Box<ZSTD_CCtx_params>> {
-    let mut p =
-        unsafe { ZSTD_customAllocBox(ZSTD_CCtx_params::default(), ZSTD_customMem::default())? };
+    let mut p = ZSTD_customAllocBox(ZSTD_CCtx_params::default(), ZSTD_customMem::default())?;
     ZSTD_CCtxParams_init(&mut p, ZSTD_CLEVEL_DEFAULT);
     Some(p)
 }
@@ -10674,7 +10667,7 @@ pub fn ZSTD_createCCtxParams_advanced(customMem: ZSTD_customMem) -> Option<Box<Z
     if !ZSTD_customMem_validate(customMem) {
         return None;
     }
-    let mut p = unsafe { ZSTD_customAllocBox(ZSTD_CCtx_params::default(), customMem)? };
+    let mut p = ZSTD_customAllocBox(ZSTD_CCtx_params::default(), customMem)?;
     ZSTD_CCtxParams_init(&mut p, ZSTD_CLEVEL_DEFAULT);
     p.customMem = customMem;
     Some(p)
@@ -10685,9 +10678,7 @@ pub fn ZSTD_createCCtxParams_advanced(customMem: ZSTD_customMem) -> Option<Box<Z
 pub fn ZSTD_freeCCtxParams(_params: Option<Box<ZSTD_CCtx_params>>) -> usize {
     if let Some(params) = _params {
         let customMem = params.customMem;
-        unsafe {
-            ZSTD_customFreeBox(params, customMem);
-        }
+        ZSTD_customFreeBox(params, customMem);
     }
     0
 }
@@ -12276,39 +12267,20 @@ pub(crate) fn ZSTD_customMem_validate(customMem: ZSTD_customMem) -> bool {
     )
 }
 
-pub(crate) unsafe fn ZSTD_customAllocBox<T>(value: T, customMem: ZSTD_customMem) -> Option<Box<T>> {
-    use core::ptr;
-
-    if ZSTD_customMem_isNull(customMem) {
-        return Some(Box::new(value));
-    }
-
-    let raw =
-        (customMem.customAlloc?)(customMem.opaque, core::mem::size_of::<T>().max(1)) as *mut T;
-    if raw.is_null() {
-        return None;
-    }
-    unsafe {
-        ptr::write(raw, value);
-        Some(Box::from_raw(raw))
-    }
+/// Rust divergence (soundness): upstream allocates the context with
+/// `customAlloc`. Here the context is returned as an ordinary `Box`, which
+/// callers may drop directly, and the allocator callbacks are safe `fn`s whose
+/// result could not be trusted. Handing custom memory to `Box::from_raw` was
+/// therefore unsound, so `customMem` is validated and stored but the
+/// allocation always uses the global allocator. Internal buffers already did.
+pub(crate) fn ZSTD_customAllocBox<T>(value: T, _customMem: ZSTD_customMem) -> Option<Box<T>> {
+    Some(Box::new(value))
 }
 
-pub(crate) unsafe fn ZSTD_customFreeBox<T>(value: Box<T>, customMem: ZSTD_customMem) {
-    use core::ptr;
-
-    if ZSTD_customMem_isNull(customMem) {
-        drop(value);
-        return;
-    }
-
-    let raw = Box::into_raw(value);
-    unsafe {
-        ptr::drop_in_place(raw);
-        if let Some(customFree) = customMem.customFree {
-            customFree(customMem.opaque, raw.cast());
-        }
-    }
+/// Counterpart of [`ZSTD_customAllocBox`]: the box came from the global
+/// allocator, so dropping it is the matching free.
+pub(crate) fn ZSTD_customFreeBox<T>(value: Box<T>, _customMem: ZSTD_customMem) {
+    drop(value);
 }
 
 /// Port of `ZSTD_createCCtx_advanced`.
@@ -12316,7 +12288,7 @@ pub fn ZSTD_createCCtx_advanced(customMem: ZSTD_customMem) -> Option<Box<ZSTD_CC
     if !ZSTD_customMem_validate(customMem) {
         return None;
     }
-    let mut cctx = unsafe { ZSTD_customAllocBox(ZSTD_CCtx::default(), customMem)? };
+    let mut cctx = ZSTD_customAllocBox(ZSTD_CCtx::default(), customMem)?;
     cctx.customMem = customMem;
     cctx.requestedParams.customMem = customMem;
     cctx.appliedParams.customMem = customMem;
@@ -12334,17 +12306,21 @@ pub fn ZSTD_initStaticCCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_CCtx> {
     use core::mem::align_of;
     use core::ptr;
 
-    if (workspace.as_mut_ptr() as usize) & (align_of::<u64>() - 1) != 0 {
+    if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_CCtx>().max(align_of::<u64>()) - 1) != 0
+    {
         return None;
     }
     if workspace.len() < ZSTD_minStaticCCtxSize() {
         return None;
     }
 
-    let cctx = unsafe { &mut *(workspace.as_mut_ptr() as *mut ZSTD_CCtx) };
-    unsafe {
-        ptr::write(cctx, ZSTD_CCtx::default());
-    }
+    let cctx_ptr = workspace.as_mut_ptr() as *mut ZSTD_CCtx;
+    // SAFETY: alignment and size of `workspace` were checked above;
+    // initialize through the raw pointer before creating a reference.
+    let cctx = unsafe {
+        ptr::write(cctx_ptr, ZSTD_CCtx::default());
+        &mut *cctx_ptr
+    };
     ZSTD_initCCtx(cctx, ZSTD_customMem::default());
     cctx.staticSize = workspace.len();
     Some(cctx)
@@ -12368,7 +12344,9 @@ pub fn ZSTD_initStaticCDict<'a>(
     use core::mem::{align_of, size_of};
     use core::ptr;
 
-    if (workspace.as_mut_ptr() as usize) & (align_of::<u64>() - 1) != 0 {
+    if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_CDict>().max(align_of::<u64>()) - 1)
+        != 0
+    {
         return None;
     }
     if workspace.len() < size_of::<ZSTD_CDict>() {
@@ -12382,10 +12360,12 @@ pub fn ZSTD_initStaticCDict<'a>(
     params.useRowMatchFinder =
         ZSTD_resolveRowMatchFinderMode(params.useRowMatchFinder, &params.cParams);
 
-    let cdict = unsafe { &mut *(workspace.as_mut_ptr() as *mut ZSTD_CDict) };
-    unsafe {
+    let cdict_ptr = workspace.as_mut_ptr() as *mut ZSTD_CDict;
+    // SAFETY: alignment and size of `workspace` were checked above;
+    // initialize through the raw pointer before creating a reference.
+    let cdict = unsafe {
         ptr::write(
-            cdict,
+            cdict_ptr,
             ZSTD_CDict {
                 dictContent: Vec::new(),
                 compressionLevel: params.compressionLevel,
@@ -12404,7 +12384,8 @@ pub fn ZSTD_initStaticCDict<'a>(
                 customMem: params.customMem,
             },
         );
-    }
+        &mut *cdict_ptr
+    };
     let rc = ZSTD_initCDict_internal(
         cdict,
         dict,

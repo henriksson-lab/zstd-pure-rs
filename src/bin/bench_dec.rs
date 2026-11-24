@@ -2,12 +2,10 @@ use std::env;
 use std::fs;
 use std::time::Instant;
 use zstd_pure_rs::common::error::{ERR_getErrorName, ERR_isError};
-use zstd_pure_rs::common::xxhash::{XXH64_state_t, XXH64};
-use zstd_pure_rs::compress::zstd_compress::{ZSTD_compress, ZSTD_compressBound};
-use zstd_pure_rs::decompress::zstd_decompress::ZSTD_decompressDCtx;
-use zstd_pure_rs::decompress::zstd_decompress_block::{
-    ZSTD_DCtx, ZSTD_buildDefaultSeqTables, ZSTD_decoder_entropy_rep,
-};
+use zstd_pure_rs::common::xxhash::XXH64;
+use zstd_pure_rs::prelude::ZSTD_createDCtx;
+use zstd_pure_rs::prelude::ZSTD_decompressDCtx;
+use zstd_pure_rs::prelude::{ZSTD_compress, ZSTD_compressBound};
 
 fn main() {
     let path = env::args().nth(1).expect("path");
@@ -24,10 +22,7 @@ fn main() {
     let payload = fs::read(&path).unwrap();
     let mut compressed = vec![0u8; ZSTD_compressBound(payload.len()).max(64)];
     let mut decoded = vec![0u8; payload.len()];
-    let mut dctx = ZSTD_DCtx::new();
-    ZSTD_buildDefaultSeqTables(&mut dctx);
-    let mut entropy_rep = ZSTD_decoder_entropy_rep::default();
-    let mut xxh = XXH64_state_t::default();
+    let mut dctx = ZSTD_createDCtx();
     let n = ZSTD_compress(&mut compressed, &payload, level);
     if ERR_isError(n) {
         eprintln!("err: {}", ERR_getErrorName(n));
@@ -35,13 +30,7 @@ fn main() {
     }
 
     // Warm up
-    let d = ZSTD_decompressDCtx(
-        &mut dctx,
-        &mut entropy_rep,
-        &mut xxh,
-        &mut decoded,
-        &compressed[..n],
-    );
+    let d = ZSTD_decompressDCtx(&mut dctx, &mut decoded, &compressed[..n]);
     if ERR_isError(d) {
         eprintln!("decompress err: {}", ERR_getErrorName(d));
         return;
@@ -59,13 +48,7 @@ fn main() {
     let mut total_decoded = 0usize;
     let mut last_decoded = d;
     for _ in 0..iterations {
-        let d = ZSTD_decompressDCtx(
-            &mut dctx,
-            &mut entropy_rep,
-            &mut xxh,
-            &mut decoded,
-            &compressed[..n],
-        );
+        let d = ZSTD_decompressDCtx(&mut dctx, &mut decoded, &compressed[..n]);
         if ERR_isError(d) {
             eprintln!("decompress err: {}", ERR_getErrorName(d));
             return;

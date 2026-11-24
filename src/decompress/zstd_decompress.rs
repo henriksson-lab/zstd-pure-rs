@@ -1356,54 +1356,21 @@ mod tests {
     }
 
     #[test]
-    fn advanced_dctx_surfaces_invoke_custom_allocator_callbacks() {
+    fn advanced_dctx_surfaces_store_but_never_invoke_custom_allocator() {
         use crate::compress::zstd_compress::ZSTD_customMem;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
         static ALLOCS: AtomicUsize = AtomicUsize::new(0);
         static FREES: AtomicUsize = AtomicUsize::new(0);
 
-        fn counting_alloc(_opaque: usize, size: usize) -> *mut core::ffi::c_void {
-            use std::alloc::{alloc, Layout};
-
-            const ALIGN: usize = 64;
-            const HEADER_WORDS: usize = 2;
-
-            let total = size.max(1) + ALIGN + HEADER_WORDS * core::mem::size_of::<usize>();
-            let layout = Layout::from_size_align(total, ALIGN).unwrap();
-            unsafe {
-                let base = alloc(layout);
-                if base.is_null() {
-                    return core::ptr::null_mut();
-                }
-                let payload_addr =
-                    (base as usize + HEADER_WORDS * core::mem::size_of::<usize>() + ALIGN - 1)
-                        & !(ALIGN - 1);
-                let header = (payload_addr as *mut usize).sub(HEADER_WORDS);
-                header.write(base as usize);
-                header.add(1).write(total);
-                ALLOCS.fetch_add(1, Ordering::SeqCst);
-                payload_addr as *mut core::ffi::c_void
-            }
+        // Since 0.3.0 the descriptor is stored but never invoked (see
+        // `ZSTD_customAllocBox`), so these only count calls.
+        fn counting_alloc(_opaque: usize, _size: usize) -> *mut core::ffi::c_void {
+            ALLOCS.fetch_add(1, Ordering::SeqCst);
+            core::ptr::null_mut()
         }
-
-        fn counting_free(_opaque: usize, address: *mut core::ffi::c_void) {
-            use std::alloc::{dealloc, Layout};
-
-            const ALIGN: usize = 64;
-            const HEADER_WORDS: usize = 2;
-
-            if address.is_null() {
-                return;
-            }
-            unsafe {
-                let header = (address as *mut usize).sub(HEADER_WORDS);
-                let base = header.read() as *mut u8;
-                let total = header.add(1).read();
-                let layout = Layout::from_size_align(total, ALIGN).unwrap();
-                dealloc(base, layout);
-                FREES.fetch_add(1, Ordering::SeqCst);
-            }
+        fn counting_free(_opaque: usize, _address: *mut core::ffi::c_void) {
+            FREES.fetch_add(1, Ordering::SeqCst);
         }
 
         let custom = ZSTD_customMem {
@@ -1417,11 +1384,10 @@ mod tests {
         let dstream = ZSTD_createDStream_advanced(custom).unwrap();
         assert_eq!(dstream.customMem, custom);
 
-        assert_eq!(ALLOCS.load(Ordering::SeqCst), 2);
-        assert_eq!(FREES.load(Ordering::SeqCst), 0);
         assert_eq!(ZSTD_freeDCtx(dctx), 0);
         assert_eq!(ZSTD_freeDStream(Some(dstream)), 0);
-        assert_eq!(FREES.load(Ordering::SeqCst), 2);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0);
+        assert_eq!(FREES.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1866,14 +1832,14 @@ mod tests {
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = XXH64_state_t::default();
         // First decode.
-        let d1 = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &framed);
+        let d1 = ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &framed);
         assert!(!ERR_isError(d1));
         // Dict must survive.
         assert_eq!(dctx.dictUses, ZSTD_dictUses_e::ZSTD_use_indefinitely);
         assert_eq!(dctx.stream_dict, dict);
 
         // Second decode — still attached.
-        let d2 = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &framed);
+        let d2 = ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &framed);
         assert!(!ERR_isError(d2));
         assert_eq!(dctx.dictUses, ZSTD_dictUses_e::ZSTD_use_indefinitely);
         assert_eq!(dctx.stream_dict, dict);
@@ -2074,7 +2040,7 @@ mod tests {
         let mut out = vec![0u8; src.len() + 64];
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = XXH64_state_t::default();
-        let d = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &framed);
+        let d = ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &framed);
         assert!(!ERR_isError(d));
 
         // After the decode, the prefix must be gone and the tracker
@@ -3373,7 +3339,7 @@ mod tests {
         let mut xxh = XXH64_state_t::default();
         let mut out = [0u8; 1];
 
-        let rc = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &frame);
+        let rc = ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &frame);
         assert!(ERR_isError(rc));
         assert_eq!(ERR_getErrorCode(rc), ErrorCode::DictionaryWrong);
     }
@@ -4469,7 +4435,8 @@ mod tests {
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = crate::common::xxhash::XXH64_state_t::default();
         let mut out = vec![0u8; src.len() + 64];
-        let decoded = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &frame[..n / 2]);
+        let decoded =
+            ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &frame[..n / 2]);
         assert!(
             crate::common::error::ERR_isError(decoded),
             "truncated frame should error, got decoded={}",
@@ -4509,7 +4476,8 @@ mod tests {
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = crate::common::xxhash::XXH64_state_t::default();
         let mut out = vec![0u8; first.len() + second.len() + 64];
-        let decoded = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &stream);
+        let decoded =
+            ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &stream);
         assert!(!crate::common::error::ERR_isError(decoded));
         assert_eq!(decoded, first.len() + second.len());
         assert_eq!(&out[..first.len()], first);
@@ -4542,7 +4510,8 @@ mod tests {
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = crate::common::xxhash::XXH64_state_t::default();
         let mut out = vec![0u8; src.len() + 64];
-        let decoded = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &frame[..n]);
+        let decoded =
+            ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &frame[..n]);
         assert!(!crate::common::error::ERR_isError(decoded));
         assert_eq!(&out[..decoded], &src[..]);
     }
@@ -4789,7 +4758,7 @@ mod tests {
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = XXH64_state_t::default();
         let mut out = vec![0u8; 64];
-        let rc = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &src);
+        let rc = ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &src);
         assert!(ERR_isError(rc));
         assert_eq!(ERR_getErrorCode(rc), ErrorCode::SrcSizeWrong);
     }
@@ -4947,7 +4916,8 @@ mod tests {
         let mut out = vec![0u8; src.len() + 32];
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = XXH64_state_t::default();
-        let decoded = ZSTD_decompressDCtx(&mut loaded, &mut rep, &mut xxh, &mut out, &frame[..n]);
+        let decoded =
+            ZSTD_decompressDCtx_withState(&mut loaded, &mut rep, &mut xxh, &mut out, &frame[..n]);
         assert!(!ERR_isError(decoded));
         assert_eq!(&out[..decoded], src.as_slice());
         assert_eq!(loaded.dictID, 0x5566_7788);
@@ -4964,7 +4934,8 @@ mod tests {
         .expect("full ddict");
         let mut refd = ZSTD_DCtx::new();
         assert_eq!(ZSTD_DCtx_refDDict(&mut refd, &ddict), 0);
-        let decoded = ZSTD_decompressDCtx(&mut refd, &mut rep, &mut xxh, &mut out, &frame[..n]);
+        let decoded =
+            ZSTD_decompressDCtx_withState(&mut refd, &mut rep, &mut xxh, &mut out, &frame[..n]);
         assert!(!ERR_isError(decoded));
         assert_eq!(&out[..decoded], src.as_slice());
         assert_eq!(refd.dictID, 0x5566_7788);
@@ -5004,7 +4975,8 @@ mod tests {
         let mut out = vec![0u8; src1.len() + src2.len() + 32];
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = XXH64_state_t::default();
-        let decoded = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &concatenated);
+        let decoded =
+            ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &concatenated);
         assert!(!ERR_isError(decoded));
         assert_eq!(decoded, src1.len() + src2.len());
         assert_eq!(&out[..src1.len()], src1.as_slice());
@@ -5043,7 +5015,8 @@ mod tests {
         let mut out = vec![0u8; src1.len() + src2.len() + 32];
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = XXH64_state_t::default();
-        let decoded = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut out, &concatenated);
+        let decoded =
+            ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut out, &concatenated);
 
         assert!(
             !ERR_isError(decoded),
@@ -5541,7 +5514,7 @@ mod tests {
         let mut rep = ZSTD_decoder_entropy_rep::default();
         let mut xxh = XXH64_state_t::default();
         assert_eq!(
-            ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut dst, &src),
+            ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut dst, &src),
             0
         );
     }
@@ -5563,7 +5536,8 @@ mod tests {
         let mut xxh = XXH64_state_t::default();
         let mut dst = [];
 
-        let decoded = ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, &mut dst, &concatenated);
+        let decoded =
+            ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, &mut dst, &concatenated);
         assert_eq!(decoded, 0);
         assert_eq!(rep.rep, [1, 4, 8]);
         assert_eq!(dctx.ddict_rep, [1, 4, 8]);
@@ -5623,9 +5597,7 @@ pub fn ZSTD_createDCtx() -> Box<ZSTD_DCtx> {
 /// Port of `ZSTD_freeDCtx`. In the Rust port, dropping the Box frees.
 pub fn ZSTD_freeDCtx(dctx: Box<ZSTD_DCtx>) -> usize {
     let customMem = dctx.customMem;
-    unsafe {
-        crate::compress::zstd_compress::ZSTD_customFreeBox(dctx, customMem);
-    }
+    crate::compress::zstd_compress::ZSTD_customFreeBox(dctx, customMem);
     0
 }
 
@@ -5927,12 +5899,26 @@ pub fn ZSTD_decompressFrame(
     op
 }
 
-/// Port of `ZSTD_decompressDCtx`. Loops over frames in `src` —
+/// Port of `ZSTD_decompressDCtx` (`zstd_decompress.c`), with the upstream
+/// `(dctx, dst, src)` signature.
+pub fn ZSTD_decompressDCtx(
+    dctx: &mut crate::decompress::zstd_decompress_block::ZSTD_DCtx,
+    dst: &mut [u8],
+    src: &[u8],
+) -> usize {
+    let mut rep = crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default();
+    let mut xxh = crate::common::xxhash::XXH64_state_t::default();
+    ZSTD_decompressDCtx_withState(dctx, &mut rep, &mut xxh, dst, src)
+}
+
+/// Rust-only body of `ZSTD_decompressDCtx` taking the per-call repcode and
+/// checksum state explicitly.
+/// Loops over frames in `src` —
 /// skipping over skippable frames, decoding each regular frame —
 /// until the source is exhausted. Matches upstream's multi-frame
 /// contract: callers with concatenated frames see all payloads
 /// appended into `dst`.
-pub fn ZSTD_decompressDCtx(
+pub(crate) fn ZSTD_decompressDCtx_withState(
     dctx: &mut crate::decompress::zstd_decompress_block::ZSTD_DCtx,
     entropy_rep: &mut crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep,
     xxh: &mut crate::common::xxhash::XXH64_state_t,
@@ -6024,7 +6010,7 @@ pub fn ZSTD_decompress(dst: &mut [u8], src: &[u8]) -> usize {
     ZSTD_buildDefaultSeqTables(&mut dctx);
     let mut rep = ZSTD_decoder_entropy_rep::default();
     let mut xxh = XXH64_state_t::default();
-    ZSTD_decompressDCtx(&mut dctx, &mut rep, &mut xxh, dst, src)
+    ZSTD_decompressDCtx_withState(&mut dctx, &mut rep, &mut xxh, dst, src)
 }
 
 /// Port of `ZSTD_decompress_usingDict`. Decompresses `src` using a
@@ -6539,9 +6525,8 @@ pub fn ZSTD_getDDict(dctx: &mut ZSTD_DCtx) -> Option<Vec<u8>> {
 pub fn ZSTD_createDCtx_internal(
     customMem: crate::compress::zstd_compress::ZSTD_customMem,
 ) -> Option<Box<ZSTD_DCtx>> {
-    let mut dctx = unsafe {
-        crate::compress::zstd_compress::ZSTD_customAllocBox(ZSTD_DCtx::new(), customMem)?
-    };
+    let mut dctx =
+        crate::compress::zstd_compress::ZSTD_customAllocBox(ZSTD_DCtx::new(), customMem)?;
     dctx.customMem = customMem;
     ZSTD_initDCtx_internal(&mut dctx);
     Some(dctx)
@@ -7849,17 +7834,21 @@ pub fn ZSTD_initStaticDCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_DCtx> {
     use core::mem::{align_of, size_of};
     use core::ptr;
 
-    if (workspace.as_mut_ptr() as usize) & (align_of::<u64>() - 1) != 0 {
+    if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DCtx>().max(align_of::<u64>()) - 1) != 0
+    {
         return None;
     }
     if workspace.len() < size_of::<ZSTD_DCtx>() {
         return None;
     }
 
-    let dctx = unsafe { &mut *(workspace.as_mut_ptr() as *mut ZSTD_DCtx) };
-    unsafe {
-        ptr::write(dctx, ZSTD_DCtx::default());
-    }
+    let dctx_ptr = workspace.as_mut_ptr() as *mut ZSTD_DCtx;
+    // SAFETY: alignment and size of `workspace` were checked above;
+    // initialize through the raw pointer before creating a reference.
+    let dctx = unsafe {
+        ptr::write(dctx_ptr, ZSTD_DCtx::default());
+        &mut *dctx_ptr
+    };
     ZSTD_initDCtx_internal(dctx);
     Some(dctx)
 }
@@ -7879,17 +7868,22 @@ pub fn ZSTD_initStaticDDict<'a>(
     use core::mem::{align_of, size_of};
     use core::ptr;
 
-    if (workspace.as_mut_ptr() as usize) & (align_of::<u64>() - 1) != 0 {
+    if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DDict>().max(align_of::<u64>()) - 1)
+        != 0
+    {
         return None;
     }
     if workspace.len() < size_of::<ZSTD_DDict>() {
         return None;
     }
 
-    let ddict = unsafe { &mut *(workspace.as_mut_ptr() as *mut ZSTD_DDict) };
-    unsafe {
-        ptr::write(ddict, ZSTD_DDict::borrowed(dict));
-    }
+    let ddict_ptr = workspace.as_mut_ptr() as *mut ZSTD_DDict;
+    // SAFETY: alignment and size of `workspace` were checked above;
+    // initialize through the raw pointer before creating a reference.
+    let ddict = unsafe {
+        ptr::write(ddict_ptr, ZSTD_DDict::borrowed(dict));
+        &mut *ddict_ptr
+    };
     let rc = crate::decompress::zstd_ddict::ZSTD_loadEntropy_intoDDict(
         ddict,
         ZSTD_dictContentType_e::ZSTD_dct_auto,

@@ -1716,7 +1716,7 @@ other = "ZSTD_decompressContinue"
 other_path = "zstd/lib/decompress/zstd_decompress.c"
 
 [[entries]]
-rust  = "ZSTD_decompressDCtx"
+rust  = "ZSTD_decompressDCtx_withState"
 other = "ZSTD_decompressDCtx"
 other_path = "zstd/lib/decompress/zstd_decompress.c"
 

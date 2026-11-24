@@ -7,18 +7,18 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zstd_pure_rs::common::error::{ERR_getErrorName, ERR_isError};
-use zstd_pure_rs::compress::zstd_compress::{
+use zstd_pure_rs::prelude::ZSTD_getDictID_fromDict;
+use zstd_pure_rs::prelude::{
     ZSTD_CCtx, ZSTD_CCtx_setParameter, ZSTD_CStreamOutSize, ZSTD_cParameter, ZSTD_compress,
     ZSTD_compress2, ZSTD_compressBound, ZSTD_compressStream, ZSTD_endStream, ZSTD_initCStream,
     ZSTD_writeSkippableFrame,
 };
-use zstd_pure_rs::decompress::zstd_ddict::ZSTD_getDictID_fromDict;
-use zstd_pure_rs::decompress::zstd_decompress::{
+use zstd_pure_rs::prelude::{ZSTD_DCtx, ZSTD_createDCtx};
+use zstd_pure_rs::prelude::{
     ZSTD_decompress, ZSTD_decompressStream, ZSTD_decompress_usingDict, ZSTD_findDecompressedSize,
     ZSTD_findFrameCompressedSize, ZSTD_getDictID_fromFrame, ZSTD_getFrameContentSize,
     ZSTD_initDStream, ZSTD_isSkippableFrame, ZSTD_readSkippableFrame, ZSTD_CONTENTSIZE_ERROR,
 };
-use zstd_pure_rs::decompress::zstd_decompress_block::{ZSTD_DCtx, ZSTD_buildDefaultSeqTables};
 
 static TEMP_DICT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -262,8 +262,7 @@ fn streaming_compress(src: &[u8], level: i32, chunk_size: usize) -> Vec<u8> {
 }
 
 fn streaming_decompress(frame: &[u8], expected_len: usize, chunk_size: usize) -> Vec<u8> {
-    let mut dctx = ZSTD_DCtx::new();
-    ZSTD_buildDefaultSeqTables(&mut dctx);
+    let mut dctx = ZSTD_createDCtx();
     let init = ZSTD_initDStream(&mut dctx);
     assert!(
         !ERR_isError(init),
@@ -503,7 +502,7 @@ fn dictionary_roundtrips_cover_http_fastq_and_header_payloads() {
         let expected_dict_id = ZSTD_getDictID_fromDict(&dict);
         let mut cctx = ZSTD_CCtx::default();
         let mut compressed = vec![0u8; ZSTD_compressBound(payload.len()).max(64)];
-        let n = zstd_pure_rs::compress::zstd_compress::ZSTD_compress_usingDict(
+        let n = zstd_pure_rs::prelude::ZSTD_compress_usingDict(
             &mut cctx,
             &mut compressed,
             &payload,

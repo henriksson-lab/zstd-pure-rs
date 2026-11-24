@@ -1,27 +1,28 @@
 //! `lib/common/` translation: shared primitives (bits, mem, errors, entropy).
 
-pub mod bits;
-pub mod bitstream;
-pub mod debug;
-pub mod entropy_common;
+pub(crate) mod bits;
+pub(crate) mod bitstream;
+pub(crate) mod debug;
+pub(crate) mod entropy_common;
 pub mod error;
-pub mod fse_decompress;
-pub mod mem;
+pub(crate) mod fse_decompress;
+pub(crate) mod mem;
 #[cfg(feature = "std")]
-pub mod pool;
+pub(crate) mod pool;
 #[cfg(feature = "std")]
-pub mod threading;
+pub(crate) mod threading;
 pub mod xxhash;
 pub mod zstd_common;
-pub mod zstd_internal;
+pub(crate) mod zstd_internal;
 
-/// Upstream `lib/common/fse.h` namespace.
+/// Upstream `lib/common/fse.h` namespace (crate-internal header mirror).
 ///
 /// The translated implementation is split across `entropy_common`,
 /// `fse_decompress`, and `compress::fse_compress`. This module mirrors
 /// the header-level API surface without changing the implementation
 /// module names.
-pub mod fse {
+#[allow(unused_imports)]
+pub(crate) mod fse {
     pub const FSE_VERSION_MAJOR: u32 = 0;
     pub const FSE_VERSION_MINOR: u32 = 9;
     pub const FSE_VERSION_RELEASE: u32 = 0;
@@ -75,12 +76,13 @@ pub mod fse {
     }
 }
 
-/// Upstream `lib/common/huf.h` namespace.
+/// Upstream `lib/common/huf.h` namespace (crate-internal header mirror).
 ///
 /// HUF support is translated into common entropy parsing plus separate
 /// compression/decompression implementation files. This module exposes
 /// that split implementation under the upstream common header name.
-pub mod huf {
+#[allow(unused_imports)]
+pub(crate) mod huf {
     pub const HUF_OPTIMAL_DEPTH_THRESHOLD: u32 =
         crate::compress::zstd_compress_sequences::ZSTD_btultra;
 

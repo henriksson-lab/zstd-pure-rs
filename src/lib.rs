@@ -139,6 +139,10 @@
 #![allow(clippy::type_complexity)]
 #![allow(clippy::unnecessary_cast)]
 #![allow(clippy::unnecessary_mut_passed)]
+// Faithful-port policy keeps upstream functions (one C function per Rust
+// function) even where the current call graph doesn't reach them; since
+// 0.3.0 the internals are crate-private, so rustc would flag them all.
+#![allow(dead_code)]
 
 // v0.1 is std-only — the port uses `Vec`, `format!`, and `std::thread`
 // throughout. A proper `no_std` variant is a future effort.
@@ -149,8 +153,8 @@ compile_error!(
 );
 
 pub mod common;
-pub mod compress;
-pub mod decompress;
+pub(crate) mod compress;
+pub(crate) mod decompress;
 pub mod dict_builder;
 
 pub use common::error::{ErrorCode, ZstdError};
@@ -239,11 +243,11 @@ pub mod prelude {
         ZSTD_CCtx, ZSTD_CCtx_loadDictionary, ZSTD_CCtx_loadDictionary_advanced,
         ZSTD_CCtx_loadDictionary_byReference, ZSTD_CCtx_refCDict, ZSTD_CCtx_refPrefix,
         ZSTD_CCtx_refPrefix_advanced, ZSTD_CDict, ZSTD_Sequence, ZSTD_SequenceFormat_e,
-        ZSTD_SequencePosition, ZSTD_compress, ZSTD_compress2, ZSTD_compressBegin,
-        ZSTD_compressBegin_usingCDict, ZSTD_compressBegin_usingDict, ZSTD_compressBound,
-        ZSTD_compressCCtx, ZSTD_compressSequences, ZSTD_compressSequencesAndLiterals,
-        ZSTD_compress_usingCDict, ZSTD_compress_usingCDict_advanced, ZSTD_compress_usingDict,
-        ZSTD_createCCtx, ZSTD_createCCtx_advanced, ZSTD_createCDict, ZSTD_createCDict_advanced,
+        ZSTD_compress, ZSTD_compress2, ZSTD_compressBegin, ZSTD_compressBegin_usingCDict,
+        ZSTD_compressBegin_usingDict, ZSTD_compressBound, ZSTD_compressCCtx,
+        ZSTD_compressSequences, ZSTD_compressSequencesAndLiterals, ZSTD_compress_usingCDict,
+        ZSTD_compress_usingCDict_advanced, ZSTD_compress_usingDict, ZSTD_createCCtx,
+        ZSTD_createCCtx_advanced, ZSTD_createCDict, ZSTD_createCDict_advanced,
         ZSTD_createCDict_advanced2, ZSTD_createCDict_byReference, ZSTD_customMem,
         ZSTD_frameProgression, ZSTD_freeCCtx, ZSTD_freeCDict, ZSTD_generateSequences,
         ZSTD_getDictID_fromCDict, ZSTD_getFrameProgression, ZSTD_mergeBlockDelimiters,
@@ -268,24 +272,21 @@ pub mod prelude {
     pub use crate::compress::zstd_compress::{
         ZSTD_CCtxParams_getParameter, ZSTD_CCtxParams_init, ZSTD_CCtxParams_init_advanced,
         ZSTD_CCtxParams_registerSequenceProducer, ZSTD_CCtxParams_reset,
-        ZSTD_CCtxParams_setParameter, ZSTD_CCtxParams_setZstdParams, ZSTD_CCtx_getParameter,
-        ZSTD_CCtx_params, ZSTD_CCtx_reset, ZSTD_CCtx_setCParams, ZSTD_CCtx_setFParams,
-        ZSTD_CCtx_setFormat, ZSTD_CCtx_setParameter, ZSTD_CCtx_setParametersUsingCCtxParams,
-        ZSTD_CCtx_setParams, ZSTD_FrameParameters, ZSTD_ResetDirective, ZSTD_adjustCParams,
-        ZSTD_allocFunction, ZSTD_bounds, ZSTD_cParam_clampBounds, ZSTD_cParam_getBounds,
-        ZSTD_cParam_withinBounds, ZSTD_cParameter, ZSTD_checkCParams,
-        ZSTD_compressFrame_fast_advanced, ZSTD_compressFrame_fast_with_prefix_advanced,
-        ZSTD_createCCtxParams, ZSTD_defaultCLevel, ZSTD_forceIgnoreChecksum_e, ZSTD_freeCCtxParams,
-        ZSTD_freeFunction, ZSTD_getCParams, ZSTD_getParams, ZSTD_literalCompressionMode_e,
-        ZSTD_maxCLevel, ZSTD_minCLevel, ZSTD_parameters, ZSTD_refMultipleDDicts_e,
-        ZSTD_registerSequenceProducer, ZSTD_sequenceProducer_F, ZSTD_writeFrameHeader_advanced,
-        ZSTD_BLOCKSIZE_MAX_MIN, ZSTD_CHAINLOG_MAX, ZSTD_CHAINLOG_MAX_32, ZSTD_CHAINLOG_MAX_64,
-        ZSTD_CHAINLOG_MIN, ZSTD_CLEVEL_DEFAULT, ZSTD_COMPRESSBOUND, ZSTD_FRAMEHEADERSIZE_MAX,
-        ZSTD_MAX_CLEVEL, ZSTD_MAX_INPUT_SIZE, ZSTD_MINMATCH_MAX, ZSTD_MINMATCH_MIN, ZSTD_NO_CLEVEL,
-        ZSTD_OVERLAPLOG_MAX, ZSTD_OVERLAPLOG_MIN, ZSTD_SEARCHLOG_MAX, ZSTD_SEARCHLOG_MIN,
-        ZSTD_SRCSIZEHINT_MAX, ZSTD_SRCSIZEHINT_MIN, ZSTD_STRATEGY_MAX, ZSTD_STRATEGY_MIN,
-        ZSTD_TARGETCBLOCKSIZE_MAX, ZSTD_TARGETCBLOCKSIZE_MIN, ZSTD_TARGETLENGTH_MAX,
-        ZSTD_TARGETLENGTH_MIN, ZSTD_WINDOWLOG_MAX, ZSTD_WINDOWLOG_MIN,
+        ZSTD_CCtxParams_setParameter, ZSTD_CCtx_getParameter, ZSTD_CCtx_params, ZSTD_CCtx_reset,
+        ZSTD_CCtx_setCParams, ZSTD_CCtx_setFParams, ZSTD_CCtx_setFormat, ZSTD_CCtx_setParameter,
+        ZSTD_CCtx_setParametersUsingCCtxParams, ZSTD_CCtx_setParams, ZSTD_FrameParameters,
+        ZSTD_ResetDirective, ZSTD_adjustCParams, ZSTD_allocFunction, ZSTD_bounds,
+        ZSTD_cParam_getBounds, ZSTD_cParameter, ZSTD_checkCParams, ZSTD_createCCtxParams,
+        ZSTD_defaultCLevel, ZSTD_forceIgnoreChecksum_e, ZSTD_freeCCtxParams, ZSTD_freeFunction,
+        ZSTD_getCParams, ZSTD_getParams, ZSTD_literalCompressionMode_e, ZSTD_maxCLevel,
+        ZSTD_minCLevel, ZSTD_parameters, ZSTD_refMultipleDDicts_e, ZSTD_registerSequenceProducer,
+        ZSTD_sequenceProducer_F, ZSTD_BLOCKSIZE_MAX_MIN, ZSTD_CHAINLOG_MAX, ZSTD_CHAINLOG_MAX_32,
+        ZSTD_CHAINLOG_MAX_64, ZSTD_CHAINLOG_MIN, ZSTD_CLEVEL_DEFAULT, ZSTD_COMPRESSBOUND,
+        ZSTD_FRAMEHEADERSIZE_MAX, ZSTD_MAX_CLEVEL, ZSTD_MAX_INPUT_SIZE, ZSTD_MINMATCH_MAX,
+        ZSTD_MINMATCH_MIN, ZSTD_NO_CLEVEL, ZSTD_OVERLAPLOG_MAX, ZSTD_OVERLAPLOG_MIN,
+        ZSTD_SEARCHLOG_MAX, ZSTD_SEARCHLOG_MIN, ZSTD_SRCSIZEHINT_MAX, ZSTD_SRCSIZEHINT_MIN,
+        ZSTD_STRATEGY_MAX, ZSTD_STRATEGY_MIN, ZSTD_TARGETCBLOCKSIZE_MAX, ZSTD_TARGETCBLOCKSIZE_MIN,
+        ZSTD_TARGETLENGTH_MAX, ZSTD_TARGETLENGTH_MIN, ZSTD_WINDOWLOG_MAX, ZSTD_WINDOWLOG_MIN,
     };
     pub use crate::compress::zstd_compress::{
         ZSTD_LDM_BUCKETSIZELOG_MIN, ZSTD_LDM_HASHLOG_MAX, ZSTD_LDM_HASHLOG_MIN,
@@ -306,20 +307,13 @@ pub mod prelude {
         ZSTD_estimateCCtxSize, ZSTD_estimateCDictSize, ZSTD_estimateCDictSize_advanced,
         ZSTD_estimateCStreamSize, ZSTD_initStaticCCtx, ZSTD_initStaticCDict,
         ZSTD_initStaticCStream, ZSTD_sizeof_CCtx, ZSTD_sizeof_CDict, ZSTD_sizeof_CStream,
-        ZSTD_sizeof_mtctx,
     };
     // Legacy block-level API stubs.
     pub use crate::compress::zstd_compress::{
-        ZSTD_compressBegin_usingCDict_deprecated, ZSTD_compressBegin_usingDict_deprecated,
-        ZSTD_compressBlock, ZSTD_compressBlock_deprecated, ZSTD_compressContinue,
-        ZSTD_compressContinue_public, ZSTD_compressEnd, ZSTD_compressEnd_public, ZSTD_getBlockSize,
+        ZSTD_compressBlock, ZSTD_compressContinue, ZSTD_compressEnd, ZSTD_getBlockSize,
     };
     // Advanced + ctx-copy helpers.
-    pub use crate::compress::zstd_compress::{
-        ZSTD_compress_advanced, ZSTD_copyCCtx, ZSTD_cycleLog, ZSTD_dedicatedDictSearch_getCParams,
-        ZSTD_dedicatedDictSearch_isSupported, ZSTD_dedicatedDictSearch_revertCParams,
-        ZSTD_dictAndWindowLog,
-    };
+    pub use crate::compress::zstd_compress::{ZSTD_compress_advanced, ZSTD_copyCCtx};
     // Dictionary trainer (ZDICT: cover / fastCover / legacy).
     pub use crate::dict_builder::{
         ZDICT_addEntropyTablesFromBuffer, ZDICT_cover_params_t, ZDICT_fastCover_params_t,
@@ -336,39 +330,37 @@ pub mod prelude {
         ZSTD_DCtx_setFormat, ZSTD_DCtx_setMaxWindowSize, ZSTD_DCtx_setParameter,
         ZSTD_DResetDirective, ZSTD_DStream, ZSTD_DStreamInSize, ZSTD_DStreamOutSize,
         ZSTD_FrameHeader, ZSTD_FrameType_e, ZSTD_copyDCtx, ZSTD_createDCtx, ZSTD_createDStream,
-        ZSTD_dParam_getBounds, ZSTD_dParam_withinBounds, ZSTD_dParameter,
-        ZSTD_decodingBufferSize_min, ZSTD_decompress, ZSTD_decompressBound, ZSTD_decompressDCtx,
-        ZSTD_decompressStream, ZSTD_decompressStream_simpleArgs, ZSTD_decompress_usingDDict,
-        ZSTD_decompress_usingDict, ZSTD_decompressionMargin, ZSTD_dictUses_e,
-        ZSTD_estimateDCtxSize, ZSTD_estimateDStreamSize, ZSTD_estimateDStreamSize_fromFrame,
-        ZSTD_findDecompressedSize, ZSTD_findFrameCompressedSize,
-        ZSTD_findFrameCompressedSize_advanced, ZSTD_findFrameSizeInfo, ZSTD_format_e,
-        ZSTD_frameHeaderSize, ZSTD_frameSizeInfo, ZSTD_freeDCtx, ZSTD_freeDStream,
-        ZSTD_getDecompressedSize, ZSTD_getDictID_fromFrame, ZSTD_getFrameContentSize,
-        ZSTD_getFrameHeader, ZSTD_getFrameHeader_advanced, ZSTD_initDStream,
-        ZSTD_initDStream_usingDDict, ZSTD_initDStream_usingDict, ZSTD_isFrame,
-        ZSTD_isSkippableFrame, ZSTD_nextSrcSizeToDecompress, ZSTD_readSkippableFrame,
-        ZSTD_resetDStream, ZSTD_sizeof_DCtx, ZSTD_sizeof_DStream, ZSTD_CONTENTSIZE_ERROR,
-        ZSTD_CONTENTSIZE_UNKNOWN, ZSTD_DECOMPRESSION_MARGIN, ZSTD_FRAMEHEADERSIZE_MIN,
-        ZSTD_FRAMEHEADERSIZE_PREFIX, ZSTD_FRAMEIDSIZE, ZSTD_MAGICNUMBER, ZSTD_MAGIC_DICTIONARY,
-        ZSTD_MAGIC_SKIPPABLE_MASK, ZSTD_MAGIC_SKIPPABLE_START, ZSTD_SKIPPABLEHEADERSIZE,
-        ZSTD_WINDOWLOG_ABSOLUTEMIN, ZSTD_WINDOWLOG_LIMIT_DEFAULT, ZSTD_WINDOWLOG_MAX_32,
-        ZSTD_WINDOWLOG_MAX_64,
+        ZSTD_dParam_getBounds, ZSTD_dParameter, ZSTD_decodingBufferSize_min, ZSTD_decompress,
+        ZSTD_decompressBound, ZSTD_decompressDCtx, ZSTD_decompressStream,
+        ZSTD_decompressStream_simpleArgs, ZSTD_decompress_usingDDict, ZSTD_decompress_usingDict,
+        ZSTD_decompressionMargin, ZSTD_estimateDCtxSize, ZSTD_estimateDStreamSize,
+        ZSTD_estimateDStreamSize_fromFrame, ZSTD_findDecompressedSize,
+        ZSTD_findFrameCompressedSize, ZSTD_findFrameSizeInfo, ZSTD_format_e, ZSTD_frameHeaderSize,
+        ZSTD_frameSizeInfo, ZSTD_freeDCtx, ZSTD_freeDStream, ZSTD_getDecompressedSize,
+        ZSTD_getDictID_fromFrame, ZSTD_getFrameContentSize, ZSTD_getFrameHeader,
+        ZSTD_getFrameHeader_advanced, ZSTD_initDStream, ZSTD_initDStream_usingDDict,
+        ZSTD_initDStream_usingDict, ZSTD_isFrame, ZSTD_isSkippableFrame,
+        ZSTD_nextSrcSizeToDecompress, ZSTD_readSkippableFrame, ZSTD_resetDStream, ZSTD_sizeof_DCtx,
+        ZSTD_sizeof_DStream, ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN,
+        ZSTD_DECOMPRESSION_MARGIN, ZSTD_FRAMEHEADERSIZE_MIN, ZSTD_FRAMEHEADERSIZE_PREFIX,
+        ZSTD_FRAMEIDSIZE, ZSTD_MAGICNUMBER, ZSTD_MAGIC_DICTIONARY, ZSTD_MAGIC_SKIPPABLE_MASK,
+        ZSTD_MAGIC_SKIPPABLE_START, ZSTD_SKIPPABLEHEADERSIZE, ZSTD_WINDOWLOG_ABSOLUTEMIN,
+        ZSTD_WINDOWLOG_LIMIT_DEFAULT, ZSTD_WINDOWLOG_MAX_32, ZSTD_WINDOWLOG_MAX_64,
     };
     pub use crate::decompress::zstd_decompress_block::{
         ZSTD_BLOCKHEADERSIZE, ZSTD_BLOCKSIZELOG_MAX, ZSTD_BLOCKSIZE_MAX,
     };
     // Decompress-side legacy block-level + static-init API stubs.
     pub use crate::decompress::zstd_ddict::{
-        ZSTD_DDict, ZSTD_DDict_dictContent, ZSTD_DDict_dictSize, ZSTD_copyDDictParameters,
-        ZSTD_createDDict, ZSTD_createDDict_advanced, ZSTD_createDDict_byReference,
-        ZSTD_dictContentType_e, ZSTD_dictLoadMethod_e, ZSTD_estimateDDictSize, ZSTD_freeDDict,
-        ZSTD_getDictID_fromDDict, ZSTD_getDictID_fromDict, ZSTD_sizeof_DDict,
+        ZSTD_DDict, ZSTD_DDict_dictContent, ZSTD_DDict_dictSize, ZSTD_createDDict,
+        ZSTD_createDDict_advanced, ZSTD_createDDict_byReference, ZSTD_dictContentType_e,
+        ZSTD_dictLoadMethod_e, ZSTD_estimateDDictSize, ZSTD_freeDDict, ZSTD_getDictID_fromDDict,
+        ZSTD_getDictID_fromDict, ZSTD_sizeof_DDict,
     };
     pub use crate::decompress::zstd_decompress::{
         ZSTD_createDCtx_advanced, ZSTD_createDStream_advanced, ZSTD_decompressBegin,
         ZSTD_decompressBegin_usingDDict, ZSTD_decompressBegin_usingDict, ZSTD_decompressBlock,
-        ZSTD_decompressBlock_deprecated, ZSTD_decompressContinue, ZSTD_initStaticDCtx,
+        ZSTD_decompressContinue, ZSTD_decompressContinue_into_history, ZSTD_initStaticDCtx,
         ZSTD_initStaticDDict, ZSTD_initStaticDStream, ZSTD_insertBlock, ZSTD_nextInputType,
         ZSTD_nextInputType_e,
     };
@@ -376,7 +368,7 @@ pub mod prelude {
     pub use crate::common::error::{ERR_getErrorName, ERR_isError, ErrorCode, ZstdError};
     // Thread pool API.
     #[cfg(feature = "std")]
-    pub use crate::common::pool::{POOL_ctx, ZSTD_createThreadPool, ZSTD_freeThreadPool};
+    pub use crate::common::pool::{ZSTD_createThreadPool, ZSTD_freeThreadPool};
     #[cfg(feature = "std")]
     pub use crate::ZSTD_threadPool;
     pub use crate::{
@@ -434,7 +426,6 @@ mod prelude_tests {
 
         // Type names reachable.
         let _: Option<ZSTD_nextInputType_e> = None;
-        let _: Option<ZSTD_dictUses_e> = None;
         let _: Option<ZSTD_dictContentType_e> = None;
         let _: Option<ZSTD_dictLoadMethod_e> = None;
         let _: Option<ZSTD_format_e> = None;
@@ -648,7 +639,7 @@ mod prelude_tests {
         assert_eq!(db.upperBound, ZSTD_format_e::ZSTD_f_zstd1_magicless as i32);
         // `_advanced` variants for measurement + header parsing.
         let mut frame = vec![0u8; 64];
-        let hdrSize = ZSTD_writeFrameHeader_advanced(
+        let hdrSize = crate::compress::zstd_compress::ZSTD_writeFrameHeader_advanced(
             &mut frame,
             &ZSTD_FrameParameters {
                 contentSizeFlag: 0,

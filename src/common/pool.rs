@@ -55,20 +55,18 @@ fn pool_thread(shared: Arc<Shared>) {
     loop {
         let task = {
             let mut state = shared.state.lock().expect("pool mutex");
-            loop {
-                while state.queue.is_empty() || state.active_jobs >= state.thread_limit {
-                    if state.shutdown {
-                        state.live_workers = state.live_workers.saturating_sub(1);
-                        shared.idle.notify_all();
-                        return;
-                    }
-                    state = shared.work_ready.wait(state).expect("pool condvar");
+            while state.queue.is_empty() || state.active_jobs >= state.thread_limit {
+                if state.shutdown {
+                    state.live_workers = state.live_workers.saturating_sub(1);
+                    shared.idle.notify_all();
+                    return;
                 }
-                let task = state.queue.pop_front().expect("non-empty pool queue");
-                state.active_jobs += 1;
-                shared.queue_space.notify_one();
-                break task;
+                state = shared.work_ready.wait(state).expect("pool condvar");
             }
+            let task = state.queue.pop_front().expect("non-empty pool queue");
+            state.active_jobs += 1;
+            shared.queue_space.notify_one();
+            task
         };
 
         (task.job)(task.opaque as *mut core::ffi::c_void);

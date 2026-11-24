@@ -1807,7 +1807,6 @@ pub fn ZSTD_compressBlock_lazy_generic(
         &[]
     };
     let dictLowest = if isDxS {
-        debug_assert!(dictLowestIndex >= dms_base_offset);
         dictLowestIndex.wrapping_sub(dms_base_offset) as usize
     } else {
         0

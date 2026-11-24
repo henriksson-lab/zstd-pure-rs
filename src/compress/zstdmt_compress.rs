@@ -1692,22 +1692,60 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
         job.dstBuff.data.resize(bound, 0);
     }
 
-    let src = range_as_slice(job.src);
-    let prefix = range_as_slice(job.prefix);
+    // Upstream passes `job->prefix.start` and `job->src.start`, which are
+    // adjacent in the round buffer, so the window sees one contiguous
+    // segment (prefix, then input). Rust: give both as one buffer
+    // (window memory `ZSTD_winMem::Input`); `range_as_slice` ranges point
+    // into buffers owned by the MT context.
+    let adjacent = job.prefix.size == 0 || job.prefix.start + job.prefix.size == job.src.start;
+    debug_assert!(adjacent);
+    // Not adjacent (not expected): compress the input alone, with the
+    // prefix as a separate (copied) dictionary.
+    let (mem, prefixSize) = if adjacent {
+        (
+            range_as_slice(Range {
+                start: if job.prefix.size != 0 {
+                    job.prefix.start
+                } else {
+                    job.src.start
+                },
+                size: job.prefix.size + job.src.size,
+            }),
+            job.prefix.size,
+        )
+    } else {
+        (range_as_slice(job.src), 0)
+    };
+    let srcSize = job.src.size;
 
     let pledgedSrcSize = if job.firstJob != 0 {
         job.fullFrameSize
     } else {
         job.src.size as u64
     };
-    let initError = ZSTD_compressBegin_advanced_internal(
-        cctx,
-        prefix,
-        ZSTD_dictContentType_e::ZSTD_dct_rawContent,
-        None,
-        &jobParams,
-        pledgedSrcSize,
-    );
+    let prefixSrc = crate::compress::zstd_compress::ZSTD_src::input(mem, 0, prefixSize);
+    let initError = if adjacent {
+        ZSTD_compressBegin_advanced_internal(
+            cctx,
+            if prefixSize != 0 { Some(&prefixSrc) } else { None },
+            ZSTD_dictContentType_e::ZSTD_dct_rawContent,
+            crate::compress::zstd_fast::ZSTD_dictTableLoadMethod_e::ZSTD_dtlm_fast,
+            None,
+            &jobParams,
+            pledgedSrcSize,
+        )
+    } else {
+        crate::compress::zstd_compress::ZSTD_compressBegin_ownDict(
+            cctx,
+            range_as_slice(job.prefix),
+            ZSTD_dictContentType_e::ZSTD_dct_rawContent,
+            crate::compress::zstd_fast::ZSTD_dictTableLoadMethod_e::ZSTD_dtlm_fast,
+            None,
+            &jobParams,
+            pledgedSrcSize,
+            crate::compress::zstd_compress::ZSTD_buffered_policy_e::ZSTDb_not_buffered,
+        )
+    };
     if crate::common::error::ERR_isError(initError) {
         job.cSize = initError;
         return;
@@ -1739,7 +1777,11 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
 
     let op = 0usize;
     if job.firstJob == 0 {
-        let hSize = ZSTD_compressContinue_public(cctx, &mut job.dstBuff.data[op..], &[]);
+        let hSize = ZSTD_compressContinue_public(
+            cctx,
+            &mut job.dstBuff.data[op..],
+            crate::compress::zstd_compress::ZSTD_src::input(mem, prefixSize, 0),
+        );
         if crate::common::error::ERR_isError(hSize) {
             job.cSize = hSize;
             return;
@@ -1748,9 +1790,17 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
     }
 
     let cSize = if job.lastJob != 0 {
-        ZSTD_compressEnd_public(cctx, &mut job.dstBuff.data[op..], src)
+        ZSTD_compressEnd_public(
+            cctx,
+            &mut job.dstBuff.data[op..],
+            crate::compress::zstd_compress::ZSTD_src::input(mem, prefixSize, srcSize),
+        )
     } else {
-        ZSTD_compressContinue_public(cctx, &mut job.dstBuff.data[op..], src)
+        ZSTD_compressContinue_public(
+            cctx,
+            &mut job.dstBuff.data[op..],
+            crate::compress::zstd_compress::ZSTD_src::input(mem, prefixSize, srcSize),
+        )
     };
     if crate::common::error::ERR_isError(cSize) {
         job.cSize = cSize;

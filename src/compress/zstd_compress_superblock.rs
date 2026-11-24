@@ -906,7 +906,10 @@ mod tests {
             ZSTD_CCtx_init_compressStream2(&mut cctx, ZSTD_EndDirective::ZSTD_e_end, src.len()),
             0
         );
-        let bss = crate::compress::zstd_compress::ZSTD_buildSeqStore(&mut cctx, src);
+        let ms = cctx.ms.as_mut().unwrap();
+        let s = crate::compress::zstd_compress::ZSTD_src::input(src, 0, src.len());
+        crate::compress::match_state::ZSTD_window_update(&mut ms.window, s.mem, 0, src.len(), false);
+        let bss = crate::compress::zstd_compress::ZSTD_buildSeqStore(&mut cctx, &s);
         assert!(!crate::common::error::ERR_isError(bss));
         let rc = ZSTD_compressSuperBlock(&mut cctx, &mut dst, src, 1);
         let expected = crate::compress::zstd_compress::ZSTD_noCompressBlock(&mut [0u8; 64], src, 1);

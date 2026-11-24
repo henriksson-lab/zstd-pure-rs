@@ -1284,7 +1284,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
             while nbCompares > 0 && dictMatchIndex > dmsLowLimit {
                 let nextBase = (2 * (dictMatchIndex & dmsBtMask)) as usize;
                 let mut matchLength = commonLengthSmaller.min(commonLengthLarger);
-                let match_pos = dictMatchIndex.saturating_sub(dmsBaseOff) as usize;
+                let match_pos = dictMatchIndex.wrapping_sub(dmsBaseOff) as usize;
                 matchLength += ZSTD_count_2segments(
                     buf,
                     ip_pos + matchLength,
@@ -1330,7 +1330,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
                     buf[prefixPos]
                 } else {
                     dms.dictContent
-                        [dictMatchIndex.saturating_sub(dmsBaseOff) as usize + matchLength]
+                        [dictMatchIndex.wrapping_sub(dmsBaseOff) as usize + matchLength]
                 };
                 if matchByte < buf[ip_pos + matchLength] {
                     commonLengthSmaller = matchLength;

@@ -858,6 +858,98 @@ fn bench() -> Vec<(String, f64)> {
     ratios
 }
 
+/// `seqdiff <level> <input> <dictmode: none|cdict|cdict-attach|load|prefix>`:
+/// runs ZSTD_generateSequences on both sides and prints the first
+/// difference (debugging aid for byte-parity gaps).
+fn seqdiff(args: &[String]) {
+    let level: c_int = args.first().map_or(3, |a| a.parse().unwrap());
+    let input_name = args.get(1).map_or("csrc", |s| s.as_str());
+    let mode = args.get(2).map_or("cdict-attach", |s| s.as_str());
+    let input = inputs().into_iter().find(|i| i.name == input_name).expect("input");
+    let mut src = input.data;
+    if let Some(n) = args.get(3) {
+        src.truncate(n.parse().unwrap());
+    }
+    let dict_src = cat_dir("zstd/lib/decompress", "c");
+    let raw_dict = dict_src[..32 * 1024].to_vec();
+    let cap = src.len() + 1024;
+    // C
+    let cseqs = unsafe {
+        let cctx = c::ZSTD_createCCtx();
+        c::ZSTD_CCtx_setParameter(cctx, LEVEL, level);
+        let mut cd = core::ptr::null_mut();
+        match mode {
+            "cdict" | "cdict-attach" => {
+                if mode == "cdict-attach" {
+                    c::ZSTD_CCtx_setParameter(cctx, FORCEATTACH, 1);
+                }
+                cd = c::ZSTD_createCDict(raw_dict.as_ptr() as *const c_void, raw_dict.len(), 3);
+                c::ZSTD_CCtx_refCDict(cctx, cd);
+            }
+            "load" => {
+                c::ZSTD_CCtx_loadDictionary(cctx, raw_dict.as_ptr() as *const c_void, raw_dict.len());
+            }
+            "prefix" => {
+                c::ZSTD_CCtx_refPrefix(cctx, raw_dict.as_ptr() as *const c_void, raw_dict.len());
+            }
+            _ => {}
+        }
+        let mut v = vec![c::ZSTD_Sequence::default(); cap];
+        let n = c::ZSTD_generateSequences(cctx, v.as_mut_ptr(), cap, src.as_ptr() as *const c_void, src.len());
+        assert!(!c::is_error(n), "C: {}", c::err_name(n));
+        v.truncate(n);
+        c::ZSTD_freeCCtx(cctx);
+        if !cd.is_null() {
+            c::ZSTD_freeCDict(cd);
+        }
+        v
+    };
+    // Rust
+    let rseqs = {
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, level);
+        let cd;
+        match mode {
+            "cdict" | "cdict-attach" => {
+                if mode == "cdict-attach" {
+                    ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_forceAttachDict, 1);
+                }
+                cd = ZSTD_createCDict(&raw_dict, 3).unwrap();
+                ZSTD_CCtx_refCDict(&mut cctx, &cd);
+            }
+            "load" => {
+                ZSTD_CCtx_loadDictionary(&mut cctx, &raw_dict);
+            }
+            "prefix" => {
+                ZSTD_CCtx_refPrefix(&mut cctx, &raw_dict);
+            }
+            _ => {}
+        }
+        let mut v = vec![ZSTD_Sequence::default(); cap];
+        let n = ZSTD_generateSequences(&mut cctx, &mut v, &src);
+        assert!(!ZSTD_isError(n), "Rust: {}", ZSTD_getErrorName(n));
+        v.truncate(n);
+        v
+    };
+    println!("C {} seqs, Rust {} seqs", cseqs.len(), rseqs.len());
+    let mut pos = 0usize;
+    for (i, (a, b)) in cseqs.iter().zip(rseqs.iter()).enumerate() {
+        if (a.offset, a.litLength, a.matchLength, a.rep) != (b.offset, b.litLength, b.matchLength, b.rep) {
+            println!("first diff at seq {i}, input pos {pos}");
+            for j in i.saturating_sub(3)..(i + 4).min(cseqs.len()).min(rseqs.len()) {
+                let (a, b) = (cseqs[j], rseqs[j]);
+                println!(
+                    "  {j}: C (off {}, ll {}, ml {}, rep {})  Rust (off {}, ll {}, ml {}, rep {})",
+                    a.offset, a.litLength, a.matchLength, a.rep, b.offset, b.litLength, b.matchLength, b.rep
+                );
+            }
+            return;
+        }
+        pos += (a.litLength + a.matchLength) as usize;
+    }
+    println!("no difference in the common prefix");
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -866,6 +958,10 @@ fn main() {
             std::process::exit(bench_cmd(&rest));
         }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
+        Some("seqdiff") => {
+            let rest: Vec<String> = args.collect();
+            seqdiff(&rest);
+        }
         Some("parity") | None => {
             let failures = parity(args.next());
             std::process::exit(if failures == 0 { 0 } else { 1 });

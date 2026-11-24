@@ -26,22 +26,45 @@ pub struct ZSTD_compressionParameters {
     pub strategy: u32,
 }
 
-/// Port of `ZSTD_window_t`. Upstream stores raw `BYTE*` base pointers
-/// alongside u32 indices. The Rust port keeps the indices (they're
-/// compared and used as offsets) and moves the byte buffer one level
-/// up — the match state borrows `&[u8]` at call time rather than
-/// stashing a pointer.
+/// Rust: names the memory one of upstream's window pointers (`base`,
+/// `dictBase`) points into. Upstream compares and offsets raw pointers into
+/// caller input, the stream buffer, a CDict or a prefix; Rust keeps the
+/// indices and records which buffer each pointer refers to. The
+/// orchestration resolves a tag to a slice for each block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZSTD_winMem {
+    /// Upstream's initial `" "` base: no memory behind it.
+    #[default]
+    None,
+    /// The caller's input buffer for the current call, identified by the
+    /// address of its first byte (stable input buffers are re-supplied on
+    /// every call; addresses are compared, never dereferenced).
+    Input(usize),
+    /// `cctx.inBuff`.
+    InBuff,
+    /// `cctx.winOwned[k]`: Rust-owned copies of memory upstream keeps
+    /// referencing after the call returns (prefix and dictionary bytes,
+    /// input of `ZSTD_compressContinue`).
+    Owned(u8),
+    /// The content of the CDict this window belongs to or was copied from
+    /// (`cdict.matchState.dictContent`; for a CCtx, `cctx.winCDict`).
+    CDict,
+}
+
+/// Port of `ZSTD_window_t`.
+///
+/// Upstream's `base`/`dictBase` pointers become the index of the first byte
+/// of the memory they point into (`base_offset`, `dictBase_offset`, with
+/// wrapping arithmetic: like upstream's `base`, it may lie before index 0)
+/// plus a tag naming that memory (`base_mem`, `dictBase_mem`). `nextSrc` is
+/// stored as the index `nextSrc - base`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZSTD_window_t {
-    /// Index one-past the last processed byte. Upstream computes this
-    /// as `nextSrc - base`; the Rust port stores that index directly.
+    /// Index one-past the last processed byte (upstream `nextSrc - base`).
     pub nextSrc: u32,
-    /// Index assigned to `src[0]` for the current contiguous prefix.
-    /// Match finders convert between a source-slice position and an
-    /// upstream index with `base_offset + pos`.
+    /// Index of the first byte of `base_mem` (upstream `base`).
     pub base_offset: u32,
-    /// Index assigned to `dictContent[0]` for the external-dictionary
-    /// segment. Indexes below `dictLimit` look in this region.
+    /// Index of the first byte of `dictBase_mem` (upstream `dictBase`).
     pub dictBase_offset: u32,
     /// Below this index, the caller must consult the ext-dict.
     pub dictLimit: u32,
@@ -49,35 +72,13 @@ pub struct ZSTD_window_t {
     pub lowLimit: u32,
     /// Diagnostic counter.
     pub nbOverflowCorrections: u32,
+    /// Memory `base` points into.
+    pub base_mem: ZSTD_winMem,
+    /// Memory `dictBase` points into.
+    pub dictBase_mem: ZSTD_winMem,
 }
 
 pub const ZSTD_WINDOW_START_INDEX: u32 = 2;
-
-/// Rust-only safety check, run once per block before match finding.
-///
-/// Upstream's window holds raw pointers, so prefix and ext-dict bytes are
-/// valid by construction. This port addresses history through
-/// `window_buf`/`dictContent` with unchecked reads in the matchers, so a
-/// window state that disagrees with those buffers would read out of
-/// bounds. Returns false in that case; the caller turns it into an error.
-/// O(1); `prefix_len` is the length of the buffer whose element 0 has
-/// index `base_offset`.
-pub(crate) fn ZSTD_window_validForBuffers(ms: &ZSTD_MatchState_t, prefix_len: usize) -> bool {
-    let w = &ms.window;
-    if w.lowLimit > w.dictLimit || w.dictLimit > w.nextSrc || w.dictLimit < w.base_offset {
-        return false;
-    }
-    if (w.nextSrc - w.base_offset) as usize > prefix_len {
-        return false;
-    }
-    if w.lowLimit < w.dictLimit
-        && (w.dictBase_offset > w.lowLimit
-            || (w.dictLimit - w.dictBase_offset) as usize > ms.dictContent.len())
-    {
-        return false;
-    }
-    true
-}
 
 /// Port of `ZSTD_dictMode_e`. Tells block compressors how to treat
 /// the match state's dictionary linkage:
@@ -476,18 +477,17 @@ pub fn ZSTD_window_clear(window: &mut ZSTD_window_t) {
 /// logical window, rotating the previous prefix into ext-dict mode
 /// when the segment is non-contiguous.
 ///
-/// In the pointer-based C code `src` is a raw pointer; in this index-
-/// based Rust port the caller supplies the new segment's index in the
-/// same coordinate space as `window.nextSrc`. On the non-contiguous
-/// branch, upstream rebases the new segment so its first byte keeps
-/// the old current index; `src_abs` is only used for the contiguous
-/// fast path and for detecting that the branch is needed.
+/// Upstream's `src` pointer is `(mem, pos)`: the memory the segment lives
+/// in and its byte position there. "Contiguous" means the same memory at the
+/// position of `nextSrc`, as upstream's `src == window->nextSrc`; the
+/// overlap check compares positions only within the same memory (distinct
+/// buffers never overlap).
 ///
-/// Returns `true` when the segment is contiguous, `false` when the
-/// window had to pivot into ext-dict mode.
+/// Returns `true` when the segment is contiguous.
 pub fn ZSTD_window_update(
     window: &mut ZSTD_window_t,
-    src_abs: u32,
+    mem: ZSTD_winMem,
+    pos: usize,
     srcSize: usize,
     forceNonContiguous: bool,
 ) -> bool {
@@ -495,31 +495,36 @@ pub fn ZSTD_window_update(
     if srcSize == 0 {
         return contiguous;
     }
-
-    let mut segmentStartIndex = src_abs;
-    if src_abs != window.nextSrc || forceNonContiguous {
+    let ip_idx = window.base_offset.wrapping_add(pos as u32);
+    // Check if blocks follow each other.
+    if mem != window.base_mem || ip_idx != window.nextSrc || forceNonContiguous {
+        // not contiguous
         let distanceFromBase = window.nextSrc;
         window.lowLimit = window.dictLimit;
         window.dictLimit = distanceFromBase;
         window.dictBase_offset = window.base_offset;
-        window.base_offset = distanceFromBase;
-        segmentStartIndex = distanceFromBase;
+        window.dictBase_mem = window.base_mem;
+        // base = ip - distanceFromBase
+        window.base_offset = distanceFromBase.wrapping_sub(pos as u32);
+        window.base_mem = mem;
         if window.dictLimit.wrapping_sub(window.lowLimit)
             < crate::compress::zstd_fast::HASH_READ_SIZE as u32
         {
-            window.lowLimit = window.dictLimit;
+            window.lowLimit = window.dictLimit; // too small extDict
         }
         contiguous = false;
     }
-
-    let src_end_for_overlap = src_abs.wrapping_add(srcSize as u32);
-    let src_end_abs = segmentStartIndex.wrapping_add(srcSize as u32);
-    window.nextSrc = src_end_abs;
-
-    if src_end_for_overlap > window.lowLimit && src_abs < window.dictLimit {
-        window.lowLimit = src_end_for_overlap.min(window.dictLimit);
+    window.nextSrc = window.base_offset.wrapping_add((pos + srcSize) as u32);
+    // If input and dictionary overlap: reduce dictionary (area presumed
+    // modified by input).
+    if mem == window.dictBase_mem && mem != ZSTD_winMem::None {
+        let ext_lo = window.lowLimit.wrapping_sub(window.dictBase_offset) as usize;
+        let ext_hi = window.dictLimit.wrapping_sub(window.dictBase_offset) as usize;
+        if pos + srcSize > ext_lo && pos < ext_hi {
+            let highInputIdx = window.dictBase_offset.wrapping_add((pos + srcSize) as u32);
+            window.lowLimit = highInputIdx.min(window.dictLimit);
+        }
     }
-
     contiguous
 }
 
@@ -650,8 +655,11 @@ pub fn ZSTD_window_correctOverflow(
 /// so index 0/1 aren't used (they collide with DUBT sentinels).
 pub fn ZSTD_window_init(window: &mut ZSTD_window_t) {
     *window = ZSTD_window_t::default();
-    window.base_offset = ZSTD_WINDOW_START_INDEX;
-    window.dictBase_offset = ZSTD_WINDOW_START_INDEX;
+    // Upstream: base = dictBase = " ", nextSrc = base + START.
+    window.base_mem = ZSTD_winMem::None;
+    window.dictBase_mem = ZSTD_winMem::None;
+    window.base_offset = 0;
+    window.dictBase_offset = 0;
     window.dictLimit = ZSTD_WINDOW_START_INDEX;
     window.lowLimit = ZSTD_WINDOW_START_INDEX;
     window.nextSrc = ZSTD_WINDOW_START_INDEX;
@@ -927,6 +935,8 @@ impl ZSTD_MatchState_t {
                 dictLimit: ZSTD_WINDOW_START_INDEX,
                 lowLimit: ZSTD_WINDOW_START_INDEX,
                 nbOverflowCorrections: 0,
+                base_mem: ZSTD_winMem::None,
+                dictBase_mem: ZSTD_winMem::None,
             },
             entropySeed: None,
             ldmSeqStore: None,
@@ -961,6 +971,8 @@ impl ZSTD_MatchState_t {
             dictLimit: ZSTD_WINDOW_START_INDEX,
             lowLimit: ZSTD_WINDOW_START_INDEX,
             nbOverflowCorrections: 0,
+            base_mem: ZSTD_winMem::None,
+            dictBase_mem: ZSTD_winMem::None,
         };
         self.entropySeed = None;
         self.ldmSeqStore = None;
@@ -1052,6 +1064,8 @@ mod tests {
             dictLimit: ZSTD_WINDOW_START_INDEX,
             lowLimit: ZSTD_WINDOW_START_INDEX,
             nbOverflowCorrections: 0,
+            base_mem: ZSTD_winMem::None,
+            dictBase_mem: ZSTD_winMem::None,
         };
         assert!(ZSTD_window_isEmpty(&w));
     }
@@ -1065,6 +1079,8 @@ mod tests {
             dictLimit: ZSTD_WINDOW_START_INDEX,
             lowLimit: ZSTD_WINDOW_START_INDEX,
             nbOverflowCorrections: 0,
+            base_mem: ZSTD_winMem::None,
+            dictBase_mem: ZSTD_winMem::None,
         };
         w.nextSrc += 1;
         assert!(!ZSTD_window_isEmpty(&w));
@@ -1091,79 +1107,6 @@ mod tests {
         ZSTD_window_clear(&mut w);
         assert_eq!(w.dictLimit, 1000);
         assert_eq!(w.lowLimit, 1000);
-    }
-
-    #[test]
-    fn window_update_contiguous_only_advances_nextsrc() {
-        let mut w = ZSTD_window_t {
-            base_offset: 100,
-            dictBase_offset: 80,
-            dictLimit: 120,
-            lowLimit: 90,
-            nextSrc: 150,
-            nbOverflowCorrections: 0,
-        };
-        let contiguous = ZSTD_window_update(&mut w, 150, 20, false);
-        assert!(contiguous);
-        assert_eq!(w.base_offset, 100);
-        assert_eq!(w.dictBase_offset, 80);
-        assert_eq!(w.dictLimit, 120);
-        assert_eq!(w.lowLimit, 90);
-        assert_eq!(w.nextSrc, 170);
-    }
-
-    #[test]
-    fn window_update_non_contiguous_rotates_prefix_into_extdict() {
-        let mut w = ZSTD_window_t {
-            base_offset: 100,
-            dictBase_offset: 50,
-            dictLimit: 110,
-            lowLimit: 70,
-            nextSrc: 180,
-            nbOverflowCorrections: 0,
-        };
-        let contiguous = ZSTD_window_update(&mut w, 300, 16, true);
-        assert!(!contiguous);
-        assert_eq!(w.dictBase_offset, 100);
-        assert_eq!(w.dictLimit, 180);
-        assert_eq!(w.base_offset, 180);
-        assert_eq!(w.lowLimit, 110);
-        assert_eq!(w.nextSrc, 196);
-    }
-
-    #[test]
-    fn window_update_non_contiguous_trims_overlapping_prefix() {
-        let mut w = ZSTD_window_t {
-            base_offset: 100,
-            dictBase_offset: 50,
-            dictLimit: 110,
-            lowLimit: 70,
-            nextSrc: 180,
-            nbOverflowCorrections: 0,
-        };
-
-        let contiguous = ZSTD_window_update(&mut w, 170, 16, true);
-
-        assert!(!contiguous);
-        assert_eq!(w.dictBase_offset, 100);
-        assert_eq!(w.dictLimit, 180);
-        assert_eq!(w.base_offset, 180);
-        assert_eq!(w.lowLimit, 180);
-        assert_eq!(w.nextSrc, 196);
-    }
-
-    #[test]
-    fn window_update_first_forced_segment_starts_at_window_start_index() {
-        let mut w = ZSTD_window_t::default();
-        ZSTD_window_init(&mut w);
-
-        let contiguous = ZSTD_window_update(&mut w, ZSTD_WINDOW_START_INDEX, 64, true);
-
-        assert!(!contiguous);
-        assert_eq!(w.base_offset, ZSTD_WINDOW_START_INDEX);
-        assert_eq!(w.dictLimit, ZSTD_WINDOW_START_INDEX);
-        assert_eq!(w.lowLimit, ZSTD_WINDOW_START_INDEX);
-        assert_eq!(w.nextSrc, ZSTD_WINDOW_START_INDEX + 64);
     }
 
     #[test]
@@ -1297,6 +1240,8 @@ mod tests {
             lowLimit: src_abs - (1 << 20),
             nextSrc: src_abs,
             nbOverflowCorrections: 0,
+            base_mem: ZSTD_winMem::None,
+            dictBase_mem: ZSTD_winMem::None,
         };
         let old_base = w.base_offset;
         let old_dict_base = w.dictBase_offset;
@@ -1317,15 +1262,55 @@ mod tests {
             dictLimit: 500,
             lowLimit: 400,
             nbOverflowCorrections: 5,
+            base_mem: ZSTD_winMem::InBuff,
+            dictBase_mem: ZSTD_winMem::Owned(1),
         };
         ZSTD_window_init(&mut w);
+        // Upstream: base = dictBase = " " (index 0), nextSrc = base + START.
         assert_eq!(w.nextSrc, ZSTD_WINDOW_START_INDEX);
-        assert_eq!(w.base_offset, ZSTD_WINDOW_START_INDEX);
-        assert_eq!(w.dictBase_offset, ZSTD_WINDOW_START_INDEX);
+        assert_eq!(w.base_offset, 0);
+        assert_eq!(w.dictBase_offset, 0);
+        assert_eq!(w.base_mem, ZSTD_winMem::None);
+        assert_eq!(w.dictBase_mem, ZSTD_winMem::None);
         assert_eq!(w.dictLimit, ZSTD_WINDOW_START_INDEX);
         assert_eq!(w.lowLimit, ZSTD_WINDOW_START_INDEX);
         assert_eq!(w.nbOverflowCorrections, 0);
         assert!(ZSTD_window_isEmpty(&w));
+    }
+
+    #[test]
+    fn window_update_contiguous_and_new_segment() {
+        let mut w = ZSTD_window_t::default();
+        ZSTD_window_init(&mut w);
+        // First input: a new segment whose first byte gets index START.
+        assert!(!ZSTD_window_update(&mut w, ZSTD_winMem::InBuff, 0, 100, false));
+        assert_eq!(w.base_mem, ZSTD_winMem::InBuff);
+        assert_eq!(w.base_offset.wrapping_add(0), ZSTD_WINDOW_START_INDEX);
+        assert_eq!(w.nextSrc, ZSTD_WINDOW_START_INDEX + 100);
+        // Next bytes of the same memory: contiguous.
+        assert!(ZSTD_window_update(&mut w, ZSTD_winMem::InBuff, 100, 50, false));
+        assert_eq!(w.nextSrc, ZSTD_WINDOW_START_INDEX + 150);
+        assert_eq!(w.dictLimit, ZSTD_WINDOW_START_INDEX);
+        // Other memory: the prefix becomes the extDict.
+        assert!(!ZSTD_window_update(&mut w, ZSTD_winMem::Owned(0), 0, 10, false));
+        assert_eq!(w.dictBase_mem, ZSTD_winMem::InBuff);
+        assert_eq!(w.lowLimit, ZSTD_WINDOW_START_INDEX);
+        assert_eq!(w.dictLimit, ZSTD_WINDOW_START_INDEX + 150);
+        assert_eq!(w.nextSrc, ZSTD_WINDOW_START_INDEX + 160);
+    }
+
+    #[test]
+    fn window_update_wrapped_stream_buffer_trims_overlapping_extdict() {
+        // Upstream: input written back at the start of inBuff overlaps the
+        // old segment (now extDict) and raises lowLimit past it.
+        let mut w = ZSTD_window_t::default();
+        ZSTD_window_init(&mut w);
+        ZSTD_window_update(&mut w, ZSTD_winMem::InBuff, 0, 1000, false);
+        assert!(!ZSTD_window_update(&mut w, ZSTD_winMem::InBuff, 0, 100, false));
+        assert_eq!(w.dictBase_mem, ZSTD_winMem::InBuff);
+        assert_eq!(w.dictLimit, ZSTD_WINDOW_START_INDEX + 1000);
+        // Bytes 0..100 of inBuff held indexes START..START+100.
+        assert_eq!(w.lowLimit, ZSTD_WINDOW_START_INDEX + 100);
     }
 
     #[test]

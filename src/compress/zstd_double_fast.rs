@@ -608,8 +608,6 @@ pub fn ZSTD_compressBlock_doubleFast_dictMatchState_generic(
     let dictStartIndex = dms.window.dictLimit;
     let dictEndIndex = dms.window.nextSrc;
     let dictBaseOff = dms.window.base_offset;
-    debug_assert!(dictStartIndex >= dictBaseOff);
-    debug_assert!(dictEndIndex >= dictBaseOff);
     let dictStart = dictStartIndex.wrapping_sub(dictBaseOff) as usize;
     let dictEnd = dictEndIndex.wrapping_sub(dictBaseOff) as usize;
     let dictIndexDelta = prefixLowestIndex.wrapping_sub(dictEndIndex);
@@ -779,9 +777,14 @@ pub fn ZSTD_compressBlock_doubleFast_dictMatchState_generic(
             continue;
         }
 
-        if matchIndexL >= prefixLowestIndex {
-            let matchLong = matchIndexL.wrapping_sub(base_off) as usize;
-            if matchLong + 8 <= src.len() && MEM_read64(&src[matchLong..]) == MEM_read64(&src[ip..])
+        // Upstream: `if (matchIndexL >= prefixLowestIndex && MEM_read64(matchLong)
+        // == MEM_read64(ip)) ... else if (dictTagsMatchL)`: a prefix
+        // candidate whose bytes differ still lets the dictionary be tried.
+        let matchLong = matchIndexL.wrapping_sub(base_off) as usize;
+        if matchIndexL >= prefixLowestIndex
+            && matchLong + 8 <= src.len()
+            && MEM_read64(&src[matchLong..]) == MEM_read64(&src[ip..])
+        {
             {
                 let mut mLength = ZSTD_count(src, ip + 8, matchLong + 8, iend) + 8;
                 let mut catch_ip = ip;
@@ -873,10 +876,11 @@ pub fn ZSTD_compressBlock_doubleFast_dictMatchState_generic(
                 ZSTD_comparePackedTags(dictMatchIndexAndTagL3 as usize, dictHashAndTagL3);
             ms.hashTable[hl3] = curr.wrapping_add(1);
 
-            if matchIndexL3 >= prefixLowestIndex {
-                let mut matchL3 = matchIndexL3.wrapping_sub(base_off) as usize;
-                if matchL3 + 8 <= src.len()
-                    && MEM_read64(&src[matchL3..]) == MEM_read64(&src[ip + 1..])
+            let mut matchL3 = matchIndexL3.wrapping_sub(base_off) as usize;
+            if matchIndexL3 >= prefixLowestIndex
+                && matchL3 + 8 <= src.len()
+                && MEM_read64(&src[matchL3..]) == MEM_read64(&src[ip + 1..])
+            {
                 {
                     let mut mLength = ZSTD_count(src, ip + 9, matchL3 + 8, iend) + 8;
                     ip += 1;

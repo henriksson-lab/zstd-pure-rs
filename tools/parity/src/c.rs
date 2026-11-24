@@ -17,6 +17,15 @@ pub struct ZSTD_outBuffer {
     pub pos: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ZSTD_Sequence {
+    pub offset: u32,
+    pub litLength: u32,
+    pub matchLength: u32,
+    pub rep: u32,
+}
+
 pub enum CCtx {}
 pub enum DCtx {}
 pub enum CDict {}
@@ -49,6 +58,13 @@ extern "C" {
         endOp: c_int,
     ) -> usize;
     pub fn ZSTD_createCDict(dict: *const c_void, size: usize, level: c_int) -> *mut CDict;
+    pub fn ZSTD_generateSequences(
+        cctx: *mut CCtx,
+        outSeqs: *mut ZSTD_Sequence,
+        outSeqsSize: usize,
+        src: *const c_void,
+        srcSize: usize,
+    ) -> usize;
     pub fn ZSTD_freeCDict(cdict: *mut CDict) -> usize;
 
     pub fn ZSTD_createDCtx() -> *mut DCtx;

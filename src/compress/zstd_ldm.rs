@@ -1089,6 +1089,7 @@ pub fn ZSTD_ldm_blockCompress(
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
     rep: &mut [u32; 3],
     src: &[u8],
+    dictBase: &[u8],
     src_start: usize,
     useRowMatchFinder: ZSTD_ParamSwitch_e,
 ) -> usize {
@@ -1111,7 +1112,15 @@ pub fn ZSTD_ldm_blockCompress(
     if cParams.strategy >= ZSTD_btopt {
         ms.ldmSeqStore = Some(rawSeqStore.clone());
         let lastLLSize =
-            ZSTD_blockCompressor_window(ms, seqStore, rep, src, istart, resolvedUseRowMatchFinder);
+            ZSTD_blockCompressor_window(
+                ms,
+                seqStore,
+                rep,
+                src,
+                dictBase,
+                istart,
+                resolvedUseRowMatchFinder,
+            );
         ms.ldmSeqStore = None;
         ZSTD_ldm_skipRawSeqStoreBytes(rawSeqStore, iend - istart);
         return lastLLSize;
@@ -1140,6 +1149,7 @@ pub fn ZSTD_ldm_blockCompress(
             seqStore,
             rep,
             &src[..literal_end],
+            dictBase,
             literal_start,
             resolvedUseRowMatchFinder,
         );
@@ -1162,7 +1172,7 @@ pub fn ZSTD_ldm_blockCompress(
 
     ZSTD_ldm_limitTableUpdate(ms, block_base.wrapping_add(ip as u32));
     ZSTD_ldm_fillFastTables(ms, &src[..ip]);
-    ZSTD_blockCompressor_window(ms, seqStore, rep, src, ip, resolvedUseRowMatchFinder)
+    ZSTD_blockCompressor_window(ms, seqStore, rep, src, dictBase, ip, resolvedUseRowMatchFinder)
 }
 
 #[cfg(test)]
@@ -2016,15 +2026,7 @@ mod tests {
         let mut rep = [3u32, 5, 7];
         let src = b"abcdEFGHIJKLMNOPQRST";
 
-        let trailing = ZSTD_ldm_blockCompress(
-            &mut store,
-            &mut ms,
-            &mut seq,
-            &mut rep,
-            src,
-            0,
-            ZSTD_ParamSwitch_e::ZSTD_ps_disable,
-        );
+        let trailing = ZSTD_ldm_blockCompress(&mut store, &mut ms, &mut seq, &mut rep, src, &[], 0, ZSTD_ParamSwitch_e::ZSTD_ps_disable);
 
         assert!(trailing <= src.len());
         assert_eq!(rep, [9, 3, 5]);
@@ -2186,15 +2188,7 @@ mod tests {
         });
         let mut seq = SeqStore_t::with_capacity(16, 256);
         let mut rep = [1u32, 4, 8];
-        let rc = ZSTD_ldm_blockCompress(
-            &mut store,
-            &mut ms,
-            &mut seq,
-            &mut rep,
-            b"x",
-            0,
-            ZSTD_ParamSwitch_e::ZSTD_ps_disable,
-        );
+        let rc = ZSTD_ldm_blockCompress(&mut store, &mut ms, &mut seq, &mut rep, b"x", &[], 0, ZSTD_ParamSwitch_e::ZSTD_ps_disable);
         assert_eq!(rc, 1);
     }
 
@@ -2223,15 +2217,7 @@ mod tests {
         let mut rep = [1u32, 4, 8];
         let src = b"abcdEFGHIJKLMNOPQRST";
 
-        let trailing = ZSTD_ldm_blockCompress(
-            &mut store,
-            &mut ms,
-            &mut seq,
-            &mut rep,
-            src,
-            0,
-            ZSTD_ParamSwitch_e::ZSTD_ps_disable,
-        );
+        let trailing = ZSTD_ldm_blockCompress(&mut store, &mut ms, &mut seq, &mut rep, src, &[], 0, ZSTD_ParamSwitch_e::ZSTD_ps_disable);
 
         assert!(
             store.pos >= store.size,
@@ -2277,15 +2263,7 @@ mod tests {
         let mut rep = [1u32, 4, 8];
         let src = b"abcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh";
 
-        let trailing = ZSTD_ldm_blockCompress(
-            &mut store,
-            &mut ms,
-            &mut seq,
-            &mut rep,
-            src,
-            0,
-            ZSTD_ParamSwitch_e::ZSTD_ps_disable,
-        );
+        let trailing = ZSTD_ldm_blockCompress(&mut store, &mut ms, &mut seq, &mut rep, src, &[], 0, ZSTD_ParamSwitch_e::ZSTD_ps_disable);
 
         assert_eq!(ms.window.base_offset, 10_000);
         assert!(trailing <= src.len());
@@ -2332,15 +2310,7 @@ mod tests {
         let mut rep = [1u32, 4, 8];
         let src = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-        let trailing = ZSTD_ldm_blockCompress(
-            &mut store,
-            &mut ms,
-            &mut seq,
-            &mut rep,
-            src,
-            0,
-            ZSTD_ParamSwitch_e::ZSTD_ps_disable,
-        );
+        let trailing = ZSTD_ldm_blockCompress(&mut store, &mut ms, &mut seq, &mut rep, src, &[], 0, ZSTD_ParamSwitch_e::ZSTD_ps_disable);
 
         assert!(trailing < src.len(), "btopt should use the LDM candidate");
         assert!(

@@ -12172,7 +12172,11 @@ pub fn ZSTD_compressStream_generic(
         ZSTD_setBufferExpectations(zcs, output, input);
         return result;
     }
+    // Upstream takes this shortcut only in `zcss_load`: with output still
+    // pending (`zcss_flush`) it must drain first, not start a new frame.
     if flushMode == ZSTD_e_end
+        && zcs.stream_stage != ZSTD_cStreamStage::zcss_flush
+        && zcs.stream_out_drained == zcs.stream_out_buffer.len()
         && zcs.stream_in_buffer.is_empty()
         && zcs.stream_dict.is_empty()
         && zcs.stream_cdict.is_none()

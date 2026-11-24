@@ -1,0 +1,22 @@
+[package]
+name = "zstd-parity"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Differential parity and speed checks: zstd-pure-rs vs the vendored upstream C library"
+
+# Standalone workspace; not part of the published crate.
+[workspace]
+
+[dependencies]
+zstd-pure-rs = { path = "../..", features = ["mt"] }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

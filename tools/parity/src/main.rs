@@ -1,0 +1,629 @@
+//! Differential parity checks: zstd-pure-rs against the vendored upstream C
+//! library, through the same public API calls on both sides.
+//!
+//! `cargo run --release -- parity [filter]` compares compressed bytes for
+//! inputs × parameter sets × API paths, and decoder call traces
+//! (return value, input pos, output pos) for every upstream frame.
+//! `cargo run --release -- bench` reports Rust/C speed ratios.
+
+mod c;
+
+use core::ffi::{c_int, c_void};
+use std::time::Instant;
+use zstd_pure_rs::prelude::*;
+
+// ---------------------------------------------------------------- inputs
+
+fn repo(path: &str) -> Vec<u8> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::read(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn cat_dir(dir: &str, ext: &str) -> Vec<u8> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == ext))
+        .collect();
+    files.sort();
+    files.iter().flat_map(|p| std::fs::read(p).unwrap()).collect()
+}
+
+fn xorshift(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+pub struct Input {
+    name: &'static str,
+    data: Vec<u8>,
+}
+
+fn inputs() -> Vec<Input> {
+    let src_c = cat_dir("zstd/lib/compress", "c");
+    let mut mixed = src_c.clone();
+    mixed.extend(repo("tests/fixtures/binary.bin"));
+    mixed.extend(xorshift(50_000, 7));
+    mixed.extend(repo("tests/fixtures/small.fastq").repeat(20));
+    vec![
+        Input { name: "empty", data: Vec::new() },
+        Input { name: "one", data: b"x".to_vec() },
+        Input { name: "lorem", data: repo("tests/fixtures/lorem.txt") },
+        Input { name: "fastq", data: repo("tests/fixtures/small.fastq").repeat(4) },
+        Input { name: "binary", data: repo("tests/fixtures/binary.bin") },
+        Input { name: "zeros", data: vec![0u8; 300_000] },
+        Input { name: "random", data: xorshift(100_000, 1) },
+        Input { name: "csrc", data: src_c },
+        Input { name: "mixed", data: mixed },
+    ]
+}
+
+fn big_input() -> Input {
+    let mut data = cat_dir("zstd/lib/compress", "c");
+    data.extend(cat_dir("zstd/lib/decompress", "c"));
+    data.extend(cat_dir("zstd/lib/common", "h"));
+    data.extend(cat_dir("src/compress", "rs"));
+    data.extend(cat_dir("src/decompress", "rs"));
+    Input { name: "big", data }
+}
+
+// ---------------------------------------------------------------- configs
+
+#[derive(Clone)]
+pub struct Config {
+    name: String,
+    params: Vec<(c_int, c_int)>,
+    big: bool,
+}
+
+const LEVEL: c_int = 100;
+const WINDOWLOG: c_int = 101;
+const STRATEGY: c_int = 107;
+const TARGETCBLOCK: c_int = 130;
+const LDM: c_int = 160;
+const CSIZEFLAG: c_int = 200;
+const CHECKSUM: c_int = 201;
+const DICTID: c_int = 202;
+const FORMAT: c_int = 10;
+const NBWORKERS: c_int = 400;
+const JOBSIZE: c_int = 401;
+const OVERLAP: c_int = 402;
+const RSYNCABLE: c_int = 500;
+const FORCEMAXWINDOW: c_int = 1000;
+const FORCEATTACH: c_int = 1001;
+const LITMODE: c_int = 1002;
+const SRCSIZEHINT: c_int = 1004;
+const ROWMF: c_int = 1011;
+const MAXBLOCK: c_int = 1015;
+const BLOCKSPLITTER: c_int = 1017;
+
+fn cfg(name: impl Into<String>, params: &[(c_int, c_int)]) -> Config {
+    Config { name: name.into(), params: params.to_vec(), big: false }
+}
+
+fn configs() -> Vec<Config> {
+    let mut v = Vec::new();
+    for l in [-5, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 22] {
+        v.push(cfg(format!("level{l}"), &[(LEVEL, l)]));
+    }
+    v.push(cfg("l3+flags", &[(LEVEL, 3), (CHECKSUM, 1), (CSIZEFLAG, 0), (DICTID, 0)]));
+    for s in 1..=9 {
+        v.push(cfg(format!("strategy{s}"), &[(LEVEL, 3), (STRATEGY, s)]));
+    }
+    for (l, w) in [(5, 10), (5, 17), (19, 12), (19, 18)] {
+        v.push(cfg(format!("l{l}+wlog{w}"), &[(LEVEL, l), (WINDOWLOG, w)]));
+    }
+    v.push(cfg("l3+targetCBlock", &[(LEVEL, 3), (TARGETCBLOCK, 1340)]));
+    v.push(cfg("l19+targetCBlock", &[(LEVEL, 19), (TARGETCBLOCK, 1340)]));
+    for b in 1..=6 {
+        v.push(cfg(format!("l3+split{b}"), &[(LEVEL, 3), (BLOCKSPLITTER, b)]));
+        v.push(cfg(format!("l17+split{b}"), &[(LEVEL, 17), (BLOCKSPLITTER, b)]));
+    }
+    for m in [1, 2] {
+        v.push(cfg(format!("l3+litmode{m}"), &[(LEVEL, 3), (LITMODE, m)]));
+        v.push(cfg(format!("l-3+litmode{m}"), &[(LEVEL, -3), (LITMODE, m)]));
+    }
+    for r in [1, 2] {
+        for l in [5, 7, 12] {
+            v.push(cfg(format!("l{l}+rowmf{r}"), &[(LEVEL, l), (ROWMF, r)]));
+        }
+    }
+    v.push(cfg("l3+magicless", &[(LEVEL, 3), (FORMAT, 1)]));
+    v.push(cfg("l3+forceMaxWindow", &[(LEVEL, 3), (FORCEMAXWINDOW, 1)]));
+    v.push(cfg("l3+srcSizeHint", &[(LEVEL, 3), (SRCSIZEHINT, 1000)]));
+    v.push(cfg("l3+maxBlock4K", &[(LEVEL, 3), (MAXBLOCK, 4096)]));
+    v.push(cfg("l19+maxBlock4K", &[(LEVEL, 19), (MAXBLOCK, 4096)]));
+    let mut big = vec![
+        cfg("big:l3", &[(LEVEL, 3)]),
+        cfg("big:l3+ldm", &[(LEVEL, 3), (LDM, 1)]),
+        cfg("big:l19+ldm", &[(LEVEL, 19), (LDM, 1)]),
+        cfg("big:l3+mt2", &[(LEVEL, 3), (NBWORKERS, 2)]),
+        cfg("big:l3+mt4+job", &[(LEVEL, 3), (NBWORKERS, 4), (JOBSIZE, 1 << 20)]),
+        cfg("big:l9+mt2+ovl", &[(LEVEL, 9), (NBWORKERS, 2), (OVERLAP, 5)]),
+        cfg("big:l3+mt2+rsync", &[(LEVEL, 3), (NBWORKERS, 2), (RSYNCABLE, 1)]),
+        cfg("big:l3+mt2+ldm", &[(LEVEL, 3), (NBWORKERS, 2), (LDM, 1)]),
+    ];
+    for c in &mut big {
+        c.big = true;
+    }
+    v.extend(big);
+    v
+}
+
+#[derive(Clone)]
+pub enum DictMode {
+    None,
+    Load(Vec<u8>),
+    CDict(Vec<u8>, c_int),
+    Prefix(Vec<u8>),
+}
+
+impl DictMode {
+    fn name(&self) -> &'static str {
+        match self {
+            DictMode::None => "nodict",
+            DictMode::Load(_) => "loaddict",
+            DictMode::CDict(..) => "cdict",
+            DictMode::Prefix(_) => "prefix",
+        }
+    }
+    fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            DictMode::None => None,
+            DictMode::Load(d) | DictMode::CDict(d, _) | DictMode::Prefix(d) => Some(d),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Api {
+    OneShot,
+    /// compressStream2: continue with these chunk sizes, then end.
+    Stream { inc: usize, outc: usize, flush: bool },
+}
+
+impl Api {
+    fn name(&self) -> String {
+        match self {
+            Api::OneShot => "compress2".into(),
+            Api::Stream { inc, outc, flush } => {
+                format!("stream{inc}/{outc}{}", if *flush { "+flush" } else { "" })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- C side
+
+fn c_compress(cfg: &Config, dict: &DictMode, api: Api, src: &[u8]) -> Result<Vec<u8>, String> {
+    unsafe {
+        let cctx = c::ZSTD_createCCtx();
+        let check = |rc: usize, what: &str| -> Result<(), String> {
+            if c::is_error(rc) {
+                Err(format!("C {what}: {}", c::err_name(rc)))
+            } else {
+                Ok(())
+            }
+        };
+        let mut cdict = core::ptr::null_mut();
+        let result = (|| {
+            for &(p, val) in &cfg.params {
+                check(c::ZSTD_CCtx_setParameter(cctx, p, val), "setParameter")?;
+            }
+            match dict {
+                DictMode::None => {}
+                DictMode::Load(d) => check(
+                    c::ZSTD_CCtx_loadDictionary(cctx, d.as_ptr().cast(), d.len()),
+                    "loadDictionary",
+                )?,
+                DictMode::Prefix(d) => {
+                    check(c::ZSTD_CCtx_refPrefix(cctx, d.as_ptr().cast(), d.len()), "refPrefix")?
+                }
+                DictMode::CDict(d, level) => {
+                    cdict = c::ZSTD_createCDict(d.as_ptr().cast(), d.len(), *level);
+                    check(c::ZSTD_CCtx_refCDict(cctx, cdict), "refCDict")?
+                }
+            }
+            let mut dst = vec![0u8; c::ZSTD_compressBound(src.len()) + 1024];
+            match api {
+                Api::OneShot => {
+                    let n = c::ZSTD_compress2(
+                        cctx,
+                        dst.as_mut_ptr().cast(),
+                        dst.len(),
+                        src.as_ptr().cast(),
+                        src.len(),
+                    );
+                    check(n, "compress2")?;
+                    dst.truncate(n);
+                    Ok(dst)
+                }
+                Api::Stream { inc, outc, flush } => {
+                    let mut out = c::ZSTD_outBuffer { dst: dst.as_mut_ptr().cast(), size: 0, pos: 0 };
+                    let mut inb = c::ZSTD_inBuffer { src: src.as_ptr().cast(), size: 0, pos: 0 };
+                    loop {
+                        inb.size = (inb.pos + inc).min(src.len()).max(inb.size);
+                        out.size = (out.pos + outc).min(dst.len());
+                        let last = inb.size == src.len();
+                        let op = if last { 2 } else if flush { 1 } else { 0 };
+                        let r = c::ZSTD_compressStream2(cctx, &mut out, &mut inb, op);
+                        check(r, "compressStream2")?;
+                        if std::env::var_os("PARITY_TRACE").is_some() {
+                            eprintln!("c  stream: r={r} ip={} op={} isize={} osize={} last={last}", inb.pos, out.pos, inb.size, out.size);
+                        }
+                        if last && r == 0 && inb.pos == src.len() {
+                            break;
+                        }
+                    }
+                    dst.truncate(out.pos);
+                    Ok(dst)
+                }
+            }
+        })();
+        c::ZSTD_freeCCtx(cctx);
+        if !cdict.is_null() {
+            c::ZSTD_freeCDict(cdict);
+        }
+        result
+    }
+}
+
+/// Decoder trace: one (ret, in_pos, out_pos) line per call, then the output.
+fn c_decode_trace(
+    frame: &[u8],
+    dict: &DictMode,
+    magicless: bool,
+    inc: usize,
+    outc: usize,
+) -> (Vec<(usize, usize, usize)>, Result<Vec<u8>, String>) {
+    let mut trace = Vec::new();
+    unsafe {
+        let dctx = c::ZSTD_createDCtx();
+        if magicless {
+            c::ZSTD_DCtx_setParameter(dctx, 1000, 1);
+        }
+        match dict {
+            DictMode::None => {}
+            DictMode::Load(d) | DictMode::CDict(d, _) => {
+                c::ZSTD_DCtx_loadDictionary(dctx, d.as_ptr().cast(), d.len());
+            }
+            DictMode::Prefix(d) => {
+                c::ZSTD_DCtx_refPrefix(dctx, d.as_ptr().cast(), d.len());
+            }
+        }
+        let mut output = Vec::new();
+        let mut buf = vec![0u8; outc];
+        let mut inb = c::ZSTD_inBuffer { src: frame.as_ptr().cast(), size: 0, pos: 0 };
+        let result = loop {
+            inb.size = (inb.pos + inc).min(frame.len()).max(inb.size);
+            let mut out = c::ZSTD_outBuffer { dst: buf.as_mut_ptr().cast::<c_void>(), size: outc, pos: 0 };
+            let r = c::ZSTD_decompressStream(dctx, &mut out, &mut inb);
+            if c::is_error(r) {
+                break Err(c::err_name(r));
+            }
+            trace.push((r, inb.pos, out.pos));
+            output.extend_from_slice(&buf[..out.pos]);
+            if r == 0 && inb.pos == frame.len() {
+                break Ok(output);
+            }
+            if trace.len() > 50_000_000 {
+                break Err("runaway".into());
+            }
+        };
+        c::ZSTD_freeDCtx(dctx);
+        (trace, result)
+    }
+}
+
+// ---------------------------------------------------------------- Rust side
+
+fn rs_cparam(p: c_int) -> ZSTD_cParameter {
+    use ZSTD_cParameter::*;
+    const ALL: &[ZSTD_cParameter] = &[
+        ZSTD_c_compressionLevel, ZSTD_c_windowLog, ZSTD_c_hashLog, ZSTD_c_chainLog,
+        ZSTD_c_searchLog, ZSTD_c_minMatch, ZSTD_c_targetLength, ZSTD_c_strategy,
+        ZSTD_c_targetCBlockSize, ZSTD_c_enableLongDistanceMatching, ZSTD_c_ldmHashLog,
+        ZSTD_c_ldmMinMatch, ZSTD_c_ldmBucketSizeLog, ZSTD_c_ldmHashRateLog,
+        ZSTD_c_contentSizeFlag, ZSTD_c_checksumFlag, ZSTD_c_dictIDFlag, ZSTD_c_format,
+        ZSTD_c_nbWorkers, ZSTD_c_jobSize, ZSTD_c_overlapLog, ZSTD_c_rsyncable,
+        ZSTD_c_forceMaxWindow, ZSTD_c_forceAttachDict, ZSTD_c_literalCompressionMode,
+        ZSTD_c_srcSizeHint, ZSTD_c_enableDedicatedDictSearch, ZSTD_c_stableInBuffer,
+        ZSTD_c_stableOutBuffer, ZSTD_c_blockDelimiters, ZSTD_c_validateSequences,
+        ZSTD_c_splitAfterSequences, ZSTD_c_useRowMatchFinder, ZSTD_c_deterministicRefPrefix,
+        ZSTD_c_prefetchCDictTables, ZSTD_c_enableSeqProducerFallback, ZSTD_c_maxBlockSize,
+        ZSTD_c_repcodeResolution, ZSTD_c_blockSplitterLevel,
+    ];
+    *ALL.iter().find(|x| **x as c_int == p).unwrap_or_else(|| panic!("param {p}"))
+}
+
+fn rs_compress(cfg: &Config, dict: &DictMode, api: Api, src: &[u8]) -> Result<Vec<u8>, String> {
+    let check = |rc: usize, what: &str| -> Result<(), String> {
+        if ERR_isError(rc) {
+            Err(format!("Rust {what}: {}", ERR_getErrorName(rc)))
+        } else {
+            Ok(())
+        }
+    };
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    for &(p, val) in &cfg.params {
+        check(ZSTD_CCtx_setParameter(&mut cctx, rs_cparam(p), val), "setParameter")?;
+    }
+    let cdict;
+    match dict {
+        DictMode::None => {}
+        DictMode::Load(d) => check(ZSTD_CCtx_loadDictionary(&mut cctx, d), "loadDictionary")?,
+        DictMode::Prefix(d) => check(ZSTD_CCtx_refPrefix(&mut cctx, d), "refPrefix")?,
+        DictMode::CDict(d, level) => {
+            cdict = ZSTD_createCDict(d, *level).ok_or("Rust createCDict")?;
+            check(ZSTD_CCtx_refCDict(&mut cctx, &cdict), "refCDict")?
+        }
+    }
+    let mut dst = vec![0u8; ZSTD_compressBound(src.len()) + 1024];
+    match api {
+        Api::OneShot => {
+            let n = ZSTD_compress2(&mut cctx, &mut dst, src);
+            check(n, "compress2")?;
+            dst.truncate(n);
+            Ok(dst)
+        }
+        Api::Stream { inc, outc, flush } => {
+            let (mut ip, mut isize, mut op) = (0usize, 0usize, 0usize);
+            loop {
+                isize = (ip + inc).min(src.len()).max(isize);
+                let osize = (op + outc).min(dst.len());
+                let last = isize == src.len();
+                let mode = if last {
+                    ZSTD_EndDirective::ZSTD_e_end
+                } else if flush {
+                    ZSTD_EndDirective::ZSTD_e_flush
+                } else {
+                    ZSTD_EndDirective::ZSTD_e_continue
+                };
+                let r = ZSTD_compressStream2(
+                    &mut cctx,
+                    &mut dst[..osize],
+                    &mut op,
+                    &src[..isize],
+                    &mut ip,
+                    mode,
+                );
+                check(r, "compressStream2")?;
+                if std::env::var_os("PARITY_TRACE").is_some() {
+                    eprintln!("rs stream: r={r} ip={ip} op={op} isize={isize} osize={osize} last={last}");
+                }
+                if last && r == 0 && ip == src.len() {
+                    break;
+                }
+            }
+            dst.truncate(op);
+            Ok(dst)
+        }
+    }
+}
+
+fn rs_decode_trace(
+    frame: &[u8],
+    dict: &DictMode,
+    magicless: bool,
+    inc: usize,
+    outc: usize,
+) -> (Vec<(usize, usize, usize)>, Result<Vec<u8>, String>) {
+    let mut trace = Vec::new();
+    let mut dctx = ZSTD_createDCtx();
+    if magicless {
+        ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_format, 1);
+    }
+    match dict {
+        DictMode::None => {}
+        DictMode::Load(d) | DictMode::CDict(d, _) => {
+            ZSTD_DCtx_loadDictionary(&mut dctx, d);
+        }
+        DictMode::Prefix(d) => {
+            ZSTD_DCtx_refPrefix(&mut dctx, d);
+        }
+    }
+    let mut output = Vec::new();
+    let mut buf = vec![0u8; outc];
+    let (mut ip, mut isize) = (0usize, 0usize);
+    let result = loop {
+        isize = (ip + inc).min(frame.len()).max(isize);
+        let mut op = 0usize;
+        let r = ZSTD_decompressStream(&mut dctx, &mut buf, &mut op, &frame[..isize], &mut ip);
+        if ERR_isError(r) {
+            break Err(ERR_getErrorName(r).to_string());
+        }
+        trace.push((r, ip, op));
+        output.extend_from_slice(&buf[..op]);
+        if r == 0 && ip == frame.len() {
+            break Ok(output);
+        }
+        if trace.len() > 50_000_000 {
+            break Err("runaway".into());
+        }
+    };
+    (trace, result)
+}
+
+// ---------------------------------------------------------------- driver
+
+fn first_diff(a: &[u8], b: &[u8]) -> String {
+    let i = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+    format!("len C {} vs Rust {}, first diff at {i}", a.len(), b.len())
+}
+
+fn parity(filter: Option<String>) -> usize {
+    let mut failures = 0usize;
+    let mut checks = 0usize;
+    let small = inputs();
+    let big = big_input();
+    let dict_src = cat_dir("zstd/lib/decompress", "c");
+    let raw_dict = dict_src[..32 * 1024].to_vec();
+    let apis = [
+        Api::OneShot,
+        Api::Stream { inc: 997, outc: 1 << 17, flush: false },
+        Api::Stream { inc: 1 << 17, outc: 333, flush: false },
+        Api::Stream { inc: 4096, outc: 1 << 17, flush: true },
+    ];
+    let dicts = [
+        DictMode::None,
+        DictMode::Load(raw_dict.clone()),
+        DictMode::CDict(raw_dict.clone(), 3),
+        DictMode::Prefix(raw_dict.clone()),
+    ];
+    for cfg in configs() {
+        let ins: Vec<&Input> = if cfg.big { vec![&big] } else { small.iter().collect() };
+        let magicless = cfg.params.contains(&(FORMAT, 1));
+        for dict in &dicts {
+            // Dictionaries only with a handful of configs to bound runtime.
+            if !matches!(dict, DictMode::None)
+                && !["level1", "level3", "level9", "level19", "l3+flags", "big:l3"]
+                    .contains(&cfg.name.as_str())
+            {
+                continue;
+            }
+            for api in apis {
+                if cfg.big && matches!(api, Api::Stream { outc: 333, .. }) {
+                    continue;
+                }
+                for input in &ins {
+                    let label = format!("{} {} {} {}", cfg.name, dict.name(), api.name(), input.name);
+                    if let Some(f) = &filter {
+                        if !label.contains(f.as_str()) {
+                            continue;
+                        }
+                    }
+                    checks += 1;
+                    let cres = c_compress(&cfg, dict, api, &input.data);
+                    let rres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        rs_compress(&cfg, dict, api, &input.data)
+                    }))
+                    .unwrap_or_else(|_| Err("Rust PANIC".into()));
+                    let frame = match (&cres, &rres) {
+                        (Ok(a), Ok(b)) if a == b => a.clone(),
+                        (Ok(a), Ok(b)) => {
+                            failures += 1;
+                            if let Some(dir) = std::env::var_os("PARITY_DUMP") {
+                                let dir = std::path::PathBuf::from(dir);
+                                std::fs::write(dir.join("c.zst"), a).unwrap();
+                                std::fs::write(dir.join("rs.zst"), b).unwrap();
+                                if let Some(d) = dict.bytes() {
+                                    std::fs::write(dir.join("dict.bin"), d).unwrap();
+                                }
+                            }
+                            println!("COMPRESS MISMATCH {label}: {}", first_diff(a, b));
+                            continue;
+                        }
+                        (Err(a), Err(b)) => {
+                            println!("both error {label}: {a} / {b}");
+                            continue;
+                        }
+                        _ => {
+                            failures += 1;
+                            let short = |r: &Result<Vec<u8>, String>| match r {
+                                Ok(v) => format!("Ok({} bytes)", v.len()),
+                                Err(e) => format!("Err({e})"),
+                            };
+                            println!(
+                                "COMPRESS RESULT MISMATCH {label}: C {} Rust {}",
+                                short(&cres),
+                                short(&rres)
+                            );
+                            continue;
+                        }
+                    };
+                    // Decoder traces on the (identical) frame.
+                    for (inc, outc) in [(usize::MAX / 2, 1 << 24), (1 << 17, 1 << 17), (777, 555)] {
+                        if cfg.big && inc == 777 {
+                            continue;
+                        }
+                        let (ct, cr) = c_decode_trace(&frame, dict, magicless, inc, outc);
+                        let (rt, rr) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            rs_decode_trace(&frame, dict, magicless, inc, outc)
+                        }))
+                        .unwrap_or_else(|_| (Vec::new(), Err("Rust PANIC".into())));
+                        if ct != rt || cr != rr {
+                            failures += 1;
+                            let i = ct.iter().zip(&rt).position(|(a, b)| a != b);
+                            println!(
+                                "DECODE MISMATCH {label} dec{inc}/{outc}: calls C {} Rust {}, first diff {:?}: C {:?} Rust {:?}; result C {:?} Rust {:?}",
+                                ct.len(), rt.len(), i,
+                                i.and_then(|i| ct.get(i)), i.and_then(|i| rt.get(i)),
+                                cr.as_ref().map(|v| v.len()), rr.as_ref().map(|v| v.len()),
+                            );
+                        } else if cr.as_deref() != Ok(input.data.as_slice()) {
+                            failures += 1;
+                            println!("ROUNDTRIP FAILED {label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{checks} compression checks, {failures} failures");
+    failures
+}
+
+// ---------------------------------------------------------------- bench
+
+fn time<F: FnMut()>(mut f: F) -> f64 {
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t = Instant::now();
+        f();
+        best = best.min(t.elapsed().as_secs_f64());
+    }
+    best
+}
+
+fn bench() {
+    let input = big_input();
+    let src = &input.data;
+    println!("input {} bytes; ratio = Rust time / C time (lower is better)", src.len());
+    for level in [-1, 1, 3, 6, 9, 19] {
+        let cfg = cfg(format!("level{level}"), &[(LEVEL, level)]);
+        let frame = c_compress(&cfg, &DictMode::None, Api::OneShot, src).unwrap();
+        let tc = time(|| {
+            c_compress(&cfg, &DictMode::None, Api::OneShot, src).unwrap();
+        });
+        let tr = time(|| {
+            rs_compress(&cfg, &DictMode::None, Api::OneShot, src).unwrap();
+        });
+        let mut out = vec![0u8; src.len()];
+        let dc = time(|| unsafe {
+            let d = c::ZSTD_createDCtx();
+            let n = c::ZSTD_decompressDCtx(d, out.as_mut_ptr().cast(), out.len(), frame.as_ptr().cast(), frame.len());
+            assert_eq!(n, src.len());
+            c::ZSTD_freeDCtx(d);
+        });
+        let dr = time(|| {
+            let mut d = ZSTD_createDCtx();
+            let n = ZSTD_decompressDCtx(&mut d, &mut out, &frame);
+            assert_eq!(n, src.len());
+        });
+        println!(
+            "level {level:3}: compress C {:7.1} MB/s Rust {:7.1} MB/s ratio {:.2} | decompress C {:7.1} MB/s Rust {:7.1} MB/s ratio {:.2}",
+            src.len() as f64 / tc / 1e6, src.len() as f64 / tr / 1e6, tr / tc,
+            src.len() as f64 / dc / 1e6, src.len() as f64 / dr / 1e6, dr / dc,
+        );
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("bench") => bench(),
+        Some("parity") | None => {
+            let failures = parity(args.next());
+            std::process::exit(if failures == 0 { 0 } else { 1 });
+        }
+        Some(other) => panic!("unknown command {other}"),
+    }
+}

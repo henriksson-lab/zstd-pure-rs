@@ -1,0 +1,84 @@
+//! Minimal FFI surface of the vendored upstream library (compiled by build.rs).
+#![allow(non_camel_case_types, dead_code)]
+
+use core::ffi::{c_char, c_int, c_uint, c_void};
+
+#[repr(C)]
+pub struct ZSTD_inBuffer {
+    pub src: *const c_void,
+    pub size: usize,
+    pub pos: usize,
+}
+
+#[repr(C)]
+pub struct ZSTD_outBuffer {
+    pub dst: *mut c_void,
+    pub size: usize,
+    pub pos: usize,
+}
+
+pub enum CCtx {}
+pub enum DCtx {}
+pub enum CDict {}
+pub enum DDict {}
+
+extern "C" {
+    pub fn ZSTD_isError(code: usize) -> c_uint;
+    pub fn ZSTD_getErrorName(code: usize) -> *const c_char;
+    pub fn ZSTD_compressBound(srcSize: usize) -> usize;
+
+    pub fn ZSTD_createCCtx() -> *mut CCtx;
+    pub fn ZSTD_freeCCtx(cctx: *mut CCtx) -> usize;
+    pub fn ZSTD_CCtx_setParameter(cctx: *mut CCtx, param: c_int, value: c_int) -> usize;
+    pub fn ZSTD_CCtx_setPledgedSrcSize(cctx: *mut CCtx, size: u64) -> usize;
+    pub fn ZSTD_CCtx_reset(cctx: *mut CCtx, reset: c_int) -> usize;
+    pub fn ZSTD_CCtx_loadDictionary(cctx: *mut CCtx, dict: *const c_void, size: usize) -> usize;
+    pub fn ZSTD_CCtx_refPrefix(cctx: *mut CCtx, prefix: *const c_void, size: usize) -> usize;
+    pub fn ZSTD_CCtx_refCDict(cctx: *mut CCtx, cdict: *const CDict) -> usize;
+    pub fn ZSTD_compress2(
+        cctx: *mut CCtx,
+        dst: *mut c_void,
+        cap: usize,
+        src: *const c_void,
+        size: usize,
+    ) -> usize;
+    pub fn ZSTD_compressStream2(
+        cctx: *mut CCtx,
+        output: *mut ZSTD_outBuffer,
+        input: *mut ZSTD_inBuffer,
+        endOp: c_int,
+    ) -> usize;
+    pub fn ZSTD_createCDict(dict: *const c_void, size: usize, level: c_int) -> *mut CDict;
+    pub fn ZSTD_freeCDict(cdict: *mut CDict) -> usize;
+
+    pub fn ZSTD_createDCtx() -> *mut DCtx;
+    pub fn ZSTD_freeDCtx(dctx: *mut DCtx) -> usize;
+    pub fn ZSTD_DCtx_setParameter(dctx: *mut DCtx, param: c_int, value: c_int) -> usize;
+    pub fn ZSTD_DCtx_loadDictionary(dctx: *mut DCtx, dict: *const c_void, size: usize) -> usize;
+    pub fn ZSTD_DCtx_refPrefix(dctx: *mut DCtx, prefix: *const c_void, size: usize) -> usize;
+    pub fn ZSTD_DCtx_refDDict(dctx: *mut DCtx, ddict: *const DDict) -> usize;
+    pub fn ZSTD_createDDict(dict: *const c_void, size: usize) -> *mut DDict;
+    pub fn ZSTD_freeDDict(ddict: *mut DDict) -> usize;
+    pub fn ZSTD_decompressStream(
+        dctx: *mut DCtx,
+        output: *mut ZSTD_outBuffer,
+        input: *mut ZSTD_inBuffer,
+    ) -> usize;
+    pub fn ZSTD_decompressDCtx(
+        dctx: *mut DCtx,
+        dst: *mut c_void,
+        cap: usize,
+        src: *const c_void,
+        size: usize,
+    ) -> usize;
+}
+
+pub fn err_name(code: usize) -> String {
+    unsafe { std::ffi::CStr::from_ptr(ZSTD_getErrorName(code)) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn is_error(code: usize) -> bool {
+    unsafe { ZSTD_isError(code) != 0 }
+}

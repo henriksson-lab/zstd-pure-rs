@@ -1789,22 +1789,51 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
         ZSTD_invalidateRepCodes(cctx);
     }
 
-    let cSize = if job.lastJob != 0 {
-        ZSTD_compressEnd_public(
+    // Compress the entire job by smaller chunks, as upstream (chunk
+    // boundaries steer block splitting).
+    let chunkSize = 4 * crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX;
+    let nbChunks = srcSize.div_ceil(chunkSize);
+    let mut ip = prefixSize;
+    let mut op = op;
+    for _chunkNb in 1..nbChunks {
+        let cSize = ZSTD_compressContinue_public(
             cctx,
             &mut job.dstBuff.data[op..],
-            crate::compress::zstd_compress::ZSTD_src::input(mem, prefixSize, srcSize),
-        )
-    } else {
-        ZSTD_compressContinue_public(
-            cctx,
-            &mut job.dstBuff.data[op..],
-            crate::compress::zstd_compress::ZSTD_src::input(mem, prefixSize, srcSize),
-        )
-    };
-    if crate::common::error::ERR_isError(cSize) {
-        job.cSize = cSize;
-        return;
+            crate::compress::zstd_compress::ZSTD_src::input(mem, ip, chunkSize),
+        );
+        if crate::common::error::ERR_isError(cSize) {
+            job.cSize = cSize;
+            return;
+        }
+        ip += chunkSize;
+        op += cSize;
+        job.cSize += cSize;
+    }
+    let mut cSize = 0;
+    if nbChunks > 0 || job.lastJob != 0 {
+        let lastBlockSize1 = srcSize & (chunkSize - 1);
+        let lastBlockSize = if lastBlockSize1 == 0 && srcSize >= chunkSize {
+            chunkSize
+        } else {
+            lastBlockSize1
+        };
+        cSize = if job.lastJob != 0 {
+            ZSTD_compressEnd_public(
+                cctx,
+                &mut job.dstBuff.data[op..],
+                crate::compress::zstd_compress::ZSTD_src::input(mem, ip, lastBlockSize),
+            )
+        } else {
+            ZSTD_compressContinue_public(
+                cctx,
+                &mut job.dstBuff.data[op..],
+                crate::compress::zstd_compress::ZSTD_src::input(mem, ip, lastBlockSize),
+            )
+        };
+        if crate::common::error::ERR_isError(cSize) {
+            job.cSize = cSize;
+            return;
+        }
     }
 
     ZSTD_CCtx_trace(cctx, 0);

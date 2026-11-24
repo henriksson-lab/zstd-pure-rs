@@ -3674,7 +3674,12 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         if dctx.stream_dict.is_empty() {
             history
         } else {
-            let history_len = history.len().min(cap);
+            // The block-level API has no window: all history counts.
+            let history_len = if dctx.isFrameDecompression == 0 {
+                history.len()
+            } else {
+                history.len().min(cap)
+            };
             let dict_len = dctx.stream_dict.len();
             let mut v = Vec::with_capacity(dict_len + history_len);
             v.extend_from_slice(&dctx.stream_dict[dctx.stream_dict.len() - dict_len..]);

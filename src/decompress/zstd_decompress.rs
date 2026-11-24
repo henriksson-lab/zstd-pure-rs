@@ -4012,7 +4012,48 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known gap: the block decoder can't read history in another buffer (ZSTD_insertBlock records only its address); see docs/PARITY_STATUS.md"]
+    fn decompressBlock_contiguous_blocks_use_earlier_blocks_as_history() {
+        use crate::compress::zstd_compress::{ZSTD_compressBegin, ZSTD_compressBlock, ZSTD_createCCtx};
+        use crate::decompress::zstd_decompress_block::ZSTD_DCtx;
+
+        // Blocks compressed with one context reference earlier blocks;
+        // each is decoded right after the previous one in the output
+        // buffer (upstream reads earlier blocks by pointer; Rust from its
+        // copy of the history). Upstream keeps only one earlier segment
+        // when blocks are not contiguous, so contiguous output is the
+        // documented use.
+        let mut x = 1u32;
+        let text: Vec<u8> = (0..40_000)
+            .flat_map(|_| {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                format!("w{} ", (x >> 16) % 700).into_bytes()
+            })
+            .collect();
+        let mut cctx = ZSTD_createCCtx().expect("cctx");
+        assert_eq!(ZSTD_compressBegin(&mut cctx, 3), 0);
+        let mut dctx = ZSTD_DCtx::new();
+        assert_eq!(ZSTD_decompressBegin(&mut dctx), 0);
+        let mut out = vec![0u8; text.len()];
+        let mut pos = 0;
+        for chunk in text.chunks(50_000) {
+            let mut body = vec![0u8; chunk.len() + 1024];
+            let c = ZSTD_compressBlock(&mut cctx, &mut body, chunk);
+            assert!(!crate::common::error::ERR_isError(c));
+            let dst = &mut out[pos..pos + chunk.len()];
+            if c == 0 {
+                // not compressible: stored by the caller, then inserted
+                dst.copy_from_slice(chunk);
+                assert_eq!(ZSTD_insertBlock(&mut dctx, dst), chunk.len());
+            } else {
+                let d = ZSTD_decompressBlock(&mut dctx, dst, &body[..c]);
+                assert_eq!(d, chunk.len(), "{}", crate::common::error::ERR_getErrorName(d));
+            }
+            pos += chunk.len();
+        }
+        assert!(out == text);
+    }
+
+    #[test]
     fn insertBlock_history_feeds_standalone_decompressBlock() {
         use crate::compress::zstd_compress::{ZSTD_compressBlock, ZSTD_createCCtx};
         use crate::decompress::zstd_decompress_block::ZSTD_DCtx;
@@ -7154,9 +7195,32 @@ pub fn ZSTD_estimateDStreamSize_fromFrame(src: &[u8]) -> usize {
 /// `block` as raw history into the DCtx — useful when a frameless
 /// protocol tracks uncompressed blocks alongside compressed ones.
 pub fn ZSTD_insertBlock(dctx: &mut ZSTD_DCtx, block: &[u8]) -> usize {
-    crate::decompress::zstd_decompress_block::ZSTD_checkContinuity(dctx, block, block.len());
+    ZSTD_blockHistory_checkContinuity(dctx, block, block.len());
+    // Upstream keeps a pointer to `block`; keep a copy.
+    dctx.historyBuffer.extend_from_slice(block);
     dctx.previousDstEnd = Some(block.as_ptr() as usize + block.len());
     block.len()
+}
+
+/// Rust-only: `ZSTD_checkContinuity` for the block-level API, which also
+/// maintains `dctx.historyBuffer`. Upstream decodes the next block with
+/// the caller's earlier buffers as history (the current segment, and the
+/// previous segment as extDict), read by pointer. Rust keeps a copy of
+/// those bytes: `historyBuffer` holds the history that precedes the next
+/// block, and when a block isn't contiguous with the previous one it is
+/// cut to the previous segment, as upstream's window moves.
+fn ZSTD_blockHistory_checkContinuity(dctx: &mut ZSTD_DCtx, dst: &[u8], dstSize: usize) {
+    let contiguous = dstSize == 0 || dctx.previousDstEnd == Some(dst.as_ptr() as usize);
+    if !contiguous {
+        if let (Some(end), Some(start)) = (dctx.previousDstEnd, dctx.prefixStart) {
+            let segment = end.wrapping_sub(start);
+            let len = dctx.historyBuffer.len();
+            if segment < len {
+                dctx.historyBuffer.drain(..len - segment);
+            }
+        }
+    }
+    crate::decompress::zstd_decompress_block::ZSTD_checkContinuity(dctx, dst, dstSize);
 }
 
 /// Port of the public `ZSTD_decompressBlock`. Decompresses a single
@@ -7168,27 +7232,33 @@ pub fn ZSTD_insertBlock(dctx: &mut ZSTD_DCtx, block: &[u8]) -> usize {
 /// of decoded bytes written into `dst`, or an error code.
 pub fn ZSTD_decompressBlock(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8]) -> usize {
     use crate::decompress::zstd_decompress_block::{
-        streaming_operation, ZSTD_checkContinuity, ZSTD_decoder_entropy_rep,
-        ZSTD_decompressBlock_internal,
+        streaming_operation, ZSTD_decoder_entropy_rep,
+        ZSTD_decompressBlock_internal_with_ext_history,
     };
     dctx.isFrameDecompression = 0;
     if dctx.ddict_rep == [0; 3] {
         dctx.ddict_rep = [1, 4, 8];
     }
-    ZSTD_checkContinuity(dctx, dst, dst.len());
+    ZSTD_blockHistory_checkContinuity(dctx, dst, dst.len());
     let mut entropy_rep = ZSTD_decoder_entropy_rep {
         rep: dctx.ddict_rep,
     };
-    let decoded = ZSTD_decompressBlock_internal(
+    // Earlier blocks (and inserted blocks) are history, held in
+    // `historyBuffer` (see `ZSTD_blockHistory_checkContinuity`).
+    let history = core::mem::take(&mut dctx.historyBuffer);
+    let decoded = ZSTD_decompressBlock_internal_with_ext_history(
         dctx,
         &mut entropy_rep,
         dst,
         0,
         src,
         streaming_operation::not_streaming,
+        Some(&history),
     );
+    dctx.historyBuffer = history;
     if !crate::common::error::ERR_isError(decoded) {
         dctx.ddict_rep = entropy_rep.rep;
+        dctx.historyBuffer.extend_from_slice(&dst[..decoded]);
         dctx.previousDstEnd = Some(dst.as_ptr() as usize + decoded);
     }
     decoded

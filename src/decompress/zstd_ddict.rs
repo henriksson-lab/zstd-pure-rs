@@ -35,7 +35,32 @@ pub enum ZSTD_dictContentType_e {
 /// dictionary into the DCtx on every attach, so by-reference loading had
 /// no performance benefit to preserve. `dictLoadedByRef` is kept only so
 /// `ZSTD_sizeof_DDict` reports the upstream footprint.
-pub struct ZSTD_DDict {
+///
+/// The handle is shared (`Arc`), so a DCtx can keep registered DDicts
+/// (`ZSTD_d_refMultipleDDicts`) the way upstream keeps `ZSTD_DDict*`
+/// pointers, without copying the dictionary. Writes, which only happen
+/// during creation, use copy-on-write.
+#[derive(Clone)]
+pub struct ZSTD_DDict(std::sync::Arc<ZSTD_DDict_s>);
+
+impl core::ops::Deref for ZSTD_DDict {
+    type Target = ZSTD_DDict_s;
+    #[inline]
+    fn deref(&self) -> &ZSTD_DDict_s {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for ZSTD_DDict {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ZSTD_DDict_s {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+/// Upstream `struct ZSTD_DDict_s`: the data behind a [`ZSTD_DDict`] handle.
+#[derive(Clone)]
+pub struct ZSTD_DDict_s {
     dictBuffer: Vec<u8>,
     /// Offset of the raw content (after the serialized entropy header)
     /// within `dictBuffer`. Upstream `dictContent + entropySize`.
@@ -46,35 +71,39 @@ pub struct ZSTD_DDict {
 }
 
 impl ZSTD_DDict {
+    fn from_s(inner: ZSTD_DDict_s) -> Self {
+        Self(std::sync::Arc::new(inner))
+    }
+
     pub(crate) fn empty() -> Self {
-        Self {
+        Self::from_s(ZSTD_DDict_s {
             dictBuffer: Vec::new(),
             rawOffset: 0,
             dictID: 0,
             entropyPresent: 0,
             dictLoadedByRef: false,
-        }
+        })
     }
 
     pub(crate) fn borrowed(dict: &[u8]) -> Self {
-        Self {
+        Self::from_s(ZSTD_DDict_s {
             dictBuffer: dict.to_vec(),
             rawOffset: 0,
             dictID: 0,
             entropyPresent: 0,
             dictLoadedByRef: true,
-        }
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn raw_with_dict_id(dictID: u32, content: &[u8]) -> Self {
-        Self {
+        Self::from_s(ZSTD_DDict_s {
             dictBuffer: content.to_vec(),
             rawOffset: 0,
             dictID,
             entropyPresent: 0,
             dictLoadedByRef: false,
-        }
+        })
     }
 }
 

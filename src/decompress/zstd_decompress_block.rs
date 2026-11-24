@@ -1526,6 +1526,20 @@ pub struct ZSTD_DCtx {
     /// for skipping frame checksum validation even when the frame
     /// header advertises a checksum. Default is validate (0).
     pub(crate) forceIgnoreChecksum: crate::compress::zstd_compress::ZSTD_forceIgnoreChecksum_e,
+    /// Upstream `outBufferMode` (`ZSTD_d_stableOutBuffer`).
+    pub(crate) outBufferMode: crate::compress::zstd_compress::ZSTD_bufferMode_e,
+    /// Upstream `expectedOutBuffer` for stable-output mode, kept as the
+    /// buffer's address, size and position (compared, never dereferenced).
+    pub(crate) expectedOutBuffer: (usize, usize, usize),
+    /// Upstream `refMultipleDDicts` (`ZSTD_d_refMultipleDDicts`).
+    pub(crate) refMultipleDDicts: crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e,
+    /// Upstream `ddictSet`: DDicts registered by `ZSTD_DCtx_refDDict` when
+    /// `refMultipleDDicts` is enabled, selected per frame by dictID.
+    pub(crate) ddictSet: Option<crate::decompress::zstd_decompress::ZSTD_DDictHashSet>,
+    /// Upstream `maxBlockSizeParam` (`ZSTD_d_maxBlockSize`); 0 = no limit.
+    pub(crate) maxBlockSizeParam: i32,
+    /// Upstream `staticSize`: workspace size for `ZSTD_initStaticDCtx`, else 0.
+    pub(crate) staticSize: usize,
     /// Legacy `decompressContinue()` expected compressed-byte count
     /// for the next state-machine transition.
     pub(crate) expected: usize,
@@ -1696,6 +1710,13 @@ impl Default for ZSTD_DCtx {
             format: crate::decompress::zstd_decompress::ZSTD_format_e::ZSTD_f_zstd1,
             forceIgnoreChecksum:
                 crate::compress::zstd_compress::ZSTD_forceIgnoreChecksum_e::ZSTD_d_validateChecksum,
+            outBufferMode: crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_buffered,
+            expectedOutBuffer: (0, 0, 0),
+            refMultipleDDicts:
+                crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refSingleDDict,
+            ddictSet: None,
+            maxBlockSizeParam: 0,
+            staticSize: 0,
             expected: crate::decompress::zstd_decompress::ZSTD_startingInputLength(
                 crate::decompress::zstd_decompress::ZSTD_format_e::ZSTD_f_zstd1,
             ),

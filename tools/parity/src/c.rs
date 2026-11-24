@@ -73,6 +73,26 @@ extern "C" {
     ) -> usize;
 }
 
+#[repr(C)]
+pub struct ZDICT_params_t {
+    pub compressionLevel: c_int,
+    pub notificationLevel: c_uint,
+    pub dictID: c_uint,
+}
+
+extern "C" {
+    pub fn ZDICT_finalizeDictionary(
+        dst: *mut c_void,
+        cap: usize,
+        content: *const c_void,
+        contentSize: usize,
+        samples: *const c_void,
+        sampleSizes: *const usize,
+        nbSamples: c_uint,
+        params: ZDICT_params_t,
+    ) -> usize;
+}
+
 pub fn err_name(code: usize) -> String {
     unsafe { std::ffi::CStr::from_ptr(ZSTD_getErrorName(code)) }
         .to_string_lossy()

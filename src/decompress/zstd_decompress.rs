@@ -3147,20 +3147,24 @@ mod tests {
             0
         );
         assert_eq!(set.ddictPtrCount, 1);
-        assert!(core::ptr::eq(
-            ZSTD_DDictHashSet_getDDict(&set, 7).expect("first"),
-            &first
-        ));
+        assert_eq!(
+            crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(
+                ZSTD_DDictHashSet_getDDict(&set, 7).expect("first")
+            ),
+            crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(&first)
+        );
 
         assert_eq!(
             ZSTD_DDictHashSet_addDDict(&mut set, &replacement, ZSTD_customMem::default()),
             0
         );
         assert_eq!(set.ddictPtrCount, 1);
-        assert!(core::ptr::eq(
-            ZSTD_DDictHashSet_getDDict(&set, 7).expect("replacement"),
-            &replacement
-        ));
+        assert_eq!(
+            crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(
+                ZSTD_DDictHashSet_getDDict(&set, 7).expect("replacement")
+            ),
+            crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(&replacement)
+        );
 
         let many: Vec<Box<ZSTD_DDict>> = (100..121)
             .map(|id| Box::new(make_ddict(id, &[id as u8; 3])))
@@ -3178,28 +3182,32 @@ mod tests {
                 crate::decompress::zstd_ddict::ZSTD_getDictID_fromDDict(ddict),
             )
             .expect("present");
-            assert!(core::ptr::eq(found, ddict.as_ref()));
+            assert_eq!(
+                crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(found),
+                crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(ddict)
+            );
         }
         assert!(ZSTD_DDictHashSet_getDDict(&set, 0xFFFF).is_none());
 
+        let selected = ZSTD_DDictHashSet_getDDict(&set, 117)
+            .expect("present")
+            .clone();
         let mut dctx = ZSTD_DCtx::default();
+        dctx.ddictSet = Some(set);
         dctx.fParams.dictID = 117;
-        assert!(ZSTD_DCtx_selectFrameDDict(&mut dctx, &set).is_none());
+        // No active DDict: nothing is selected.
+        ZSTD_DCtx_selectFrameDDict(&mut dctx);
         assert_eq!(dctx.dictID, 0);
         assert_eq!(dctx.dictUses, ZSTD_dictUses_e::ZSTD_dont_use);
 
         assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &first), 0);
         dctx.fParams.dictID = 117;
-        let selected = ZSTD_DCtx_selectFrameDDict(&mut dctx, &set).expect("selected");
-        assert_eq!(
-            crate::decompress::zstd_ddict::ZSTD_getDictID_fromDDict(selected),
-            117
-        );
+        ZSTD_DCtx_selectFrameDDict(&mut dctx);
         assert_eq!(dctx.dictID, 117);
         assert_eq!(dctx.dictUses, ZSTD_dictUses_e::ZSTD_use_indefinitely);
         assert_eq!(
             dctx.stream_dict,
-            crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(selected)
+            crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(&selected)
         );
     }
 
@@ -5707,6 +5715,11 @@ pub fn ZSTD_decompressFrame_withOpStart(
     if crate::common::error::ERR_isError(rc) {
         return rc;
     }
+    // Shrink the blockSizeMax if enabled
+    if dctx.maxBlockSizeParam != 0 {
+        dctx.fParams.blockSizeMax = dctx.fParams.blockSizeMax.min(dctx.maxBlockSizeParam as u32);
+        dctx.blockSizeMax = dctx.fParams.blockSizeMax as usize;
+    }
     let zfh = dctx.fParams;
     if zfh.frameType != ZSTD_FrameType_e::ZSTD_frame {
         return ERROR(ErrorCode::PrefixUnknown);
@@ -5840,6 +5853,11 @@ pub fn ZSTD_decompressFrame(
     }
     if crate::common::error::ERR_isError(rc) {
         return rc;
+    }
+    // Shrink the blockSizeMax if enabled
+    if dctx.maxBlockSizeParam != 0 {
+        dctx.fParams.blockSizeMax = dctx.fParams.blockSizeMax.min(dctx.maxBlockSizeParam as u32);
+        dctx.blockSizeMax = dctx.fParams.blockSizeMax as usize;
     }
     let zfh = dctx.fParams;
     if zfh.frameType != ZSTD_FrameType_e::ZSTD_frame {
@@ -6352,6 +6370,28 @@ pub fn ZSTD_dParam_getBounds(
                         as i32,
             }
         }
+        ZSTD_dParameter::ZSTD_d_stableOutBuffer => crate::compress::zstd_compress::ZSTD_bounds {
+            error: 0,
+            lowerBound: crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_buffered as i32,
+            upperBound: crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_stable as i32,
+        },
+        ZSTD_dParameter::ZSTD_d_refMultipleDDicts => crate::compress::zstd_compress::ZSTD_bounds {
+            error: 0,
+            lowerBound:
+                crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refSingleDDict
+                    as i32,
+            upperBound:
+                crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+                    as i32,
+        },
+        ZSTD_dParameter::ZSTD_d_disableHuffmanAssembly => {
+            crate::compress::zstd_compress::ZSTD_bounds { error: 0, lowerBound: 0, upperBound: 1 }
+        }
+        ZSTD_dParameter::ZSTD_d_maxBlockSize => crate::compress::zstd_compress::ZSTD_bounds {
+            error: 0,
+            lowerBound: crate::compress::zstd_compress::ZSTD_BLOCKSIZE_MAX_MIN as i32,
+            upperBound: crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX as i32,
+        },
     }
 }
 
@@ -6389,24 +6429,26 @@ pub const DDICT_HASHSET_TABLE_BASE_SIZE: usize = 64;
 pub const DDICT_HASHSET_RESIZE_FACTOR: usize = 2;
 
 /// Port of upstream `ZSTD_DDictHashSet`: an open-addressed table of
-/// borrowed DDict references keyed by `dictID`.
-pub struct ZSTD_DDictHashSet<'a> {
-    pub ddictPtrTable: Vec<Option<&'a crate::decompress::zstd_ddict::ZSTD_DDict>>,
-    pub ddictPtrTableSize: usize,
-    pub ddictPtrCount: usize,
+/// DDicts keyed by `dictID`. Upstream stores `const ZSTD_DDict*`; this
+/// port stores shared `ZSTD_DDict` handles (an `Arc` clone, no copy).
+#[derive(Clone)]
+pub struct ZSTD_DDictHashSet {
+    pub(crate) ddictPtrTable: Vec<Option<crate::decompress::zstd_ddict::ZSTD_DDict>>,
+    pub(crate) ddictPtrTableSize: usize,
+    pub(crate) ddictPtrCount: usize,
 }
 
 /// Port of `ZSTD_DDictHashSet_getIndex`.
-pub fn ZSTD_DDictHashSet_getIndex(hashSet: &ZSTD_DDictHashSet<'_>, dictID: u32) -> usize {
+pub(crate) fn ZSTD_DDictHashSet_getIndex(hashSet: &ZSTD_DDictHashSet, dictID: u32) -> usize {
     let hash = crate::common::xxhash::XXH64(&dictID.to_le_bytes(), 0);
     (hash as usize) & (hashSet.ddictPtrTableSize - 1)
 }
 
 /// Port of `ZSTD_DDictHashSet_emplaceDDict`. Inserts without resizing,
 /// replacing an existing DDict with the same dictID.
-pub fn ZSTD_DDictHashSet_emplaceDDict<'a>(
-    hashSet: &mut ZSTD_DDictHashSet<'a>,
-    ddict: &'a crate::decompress::zstd_ddict::ZSTD_DDict,
+pub(crate) fn ZSTD_DDictHashSet_emplaceDDict(
+    hashSet: &mut ZSTD_DDictHashSet,
+    ddict: &crate::decompress::zstd_ddict::ZSTD_DDict,
 ) -> usize {
     use crate::decompress::zstd_ddict::ZSTD_getDictID_fromDDict;
 
@@ -6416,21 +6458,21 @@ pub fn ZSTD_DDictHashSet_emplaceDDict<'a>(
     if hashSet.ddictPtrCount == hashSet.ddictPtrTableSize {
         return ERROR(ErrorCode::Generic);
     }
-    while let Some(existing) = hashSet.ddictPtrTable[idx] {
+    while let Some(existing) = &hashSet.ddictPtrTable[idx] {
         if ZSTD_getDictID_fromDDict(existing) == dictID {
-            hashSet.ddictPtrTable[idx] = Some(ddict);
+            hashSet.ddictPtrTable[idx] = Some(ddict.clone());
             return 0;
         }
         idx = (idx + 1) & idxRangeMask;
     }
-    hashSet.ddictPtrTable[idx] = Some(ddict);
+    hashSet.ddictPtrTable[idx] = Some(ddict.clone());
     hashSet.ddictPtrCount += 1;
     0
 }
 
 /// Port of `ZSTD_DDictHashSet_expand`.
-pub fn ZSTD_DDictHashSet_expand<'a>(
-    hashSet: &mut ZSTD_DDictHashSet<'a>,
+pub(crate) fn ZSTD_DDictHashSet_expand(
+    hashSet: &mut ZSTD_DDictHashSet,
     _customMem: crate::compress::zstd_compress::ZSTD_customMem,
 ) -> usize {
     let oldTable = core::mem::take(&mut hashSet.ddictPtrTable);
@@ -6438,7 +6480,7 @@ pub fn ZSTD_DDictHashSet_expand<'a>(
     hashSet.ddictPtrTable = vec![None; hashSet.ddictPtrTableSize];
     hashSet.ddictPtrCount = 0;
     for ddict in oldTable.into_iter().flatten() {
-        let rc = ZSTD_DDictHashSet_emplaceDDict(hashSet, ddict);
+        let rc = ZSTD_DDictHashSet_emplaceDDict(hashSet, &ddict);
         if crate::common::error::ERR_isError(rc) {
             return rc;
         }
@@ -6447,16 +6489,16 @@ pub fn ZSTD_DDictHashSet_expand<'a>(
 }
 
 /// Port of `ZSTD_DDictHashSet_getDDict`.
-pub fn ZSTD_DDictHashSet_getDDict<'a>(
-    hashSet: &ZSTD_DDictHashSet<'a>,
+pub(crate) fn ZSTD_DDictHashSet_getDDict(
+    hashSet: &ZSTD_DDictHashSet,
     dictID: u32,
-) -> Option<&'a crate::decompress::zstd_ddict::ZSTD_DDict> {
+) -> Option<&crate::decompress::zstd_ddict::ZSTD_DDict> {
     use crate::decompress::zstd_ddict::ZSTD_getDictID_fromDDict;
 
     let mut idx = ZSTD_DDictHashSet_getIndex(hashSet, dictID);
     let idxRangeMask = hashSet.ddictPtrTableSize - 1;
     loop {
-        match hashSet.ddictPtrTable[idx] {
+        match &hashSet.ddictPtrTable[idx] {
             Some(ddict) if ZSTD_getDictID_fromDDict(ddict) == dictID => return Some(ddict),
             Some(_) => idx = (idx + 1) & idxRangeMask,
             None => return None,
@@ -6465,9 +6507,9 @@ pub fn ZSTD_DDictHashSet_getDDict<'a>(
 }
 
 /// Port of `ZSTD_createDDictHashSet`.
-pub fn ZSTD_createDDictHashSet<'a>(
+pub(crate) fn ZSTD_createDDictHashSet(
     _customMem: crate::compress::zstd_compress::ZSTD_customMem,
-) -> ZSTD_DDictHashSet<'a> {
+) -> ZSTD_DDictHashSet {
     ZSTD_DDictHashSet {
         ddictPtrTable: vec![None; DDICT_HASHSET_TABLE_BASE_SIZE],
         ddictPtrTableSize: DDICT_HASHSET_TABLE_BASE_SIZE,
@@ -6476,9 +6518,9 @@ pub fn ZSTD_createDDictHashSet<'a>(
 }
 
 /// Port of `ZSTD_DDictHashSet_addDDict`.
-pub fn ZSTD_DDictHashSet_addDDict<'a>(
-    hashSet: &mut ZSTD_DDictHashSet<'a>,
-    ddict: &'a crate::decompress::zstd_ddict::ZSTD_DDict,
+pub(crate) fn ZSTD_DDictHashSet_addDDict(
+    hashSet: &mut ZSTD_DDictHashSet,
+    ddict: &crate::decompress::zstd_ddict::ZSTD_DDict,
     customMem: crate::compress::zstd_compress::ZSTD_customMem,
 ) -> usize {
     if hashSet.ddictPtrCount * DDICT_HASHSET_MAX_LOAD_FACTOR_COUNT_MULT / hashSet.ddictPtrTableSize
@@ -6493,31 +6535,32 @@ pub fn ZSTD_DDictHashSet_addDDict<'a>(
     ZSTD_DDictHashSet_emplaceDDict(hashSet, ddict)
 }
 
-/// Port of `ZSTD_DCtx_selectFrameDDict`.
-///
-/// Upstream reads `dctx->ddictSet` when `ZSTD_d_refMultipleDDicts` is
-/// enabled. This Rust port keeps the hash set explicit to avoid
-/// storing borrowed DDict references inside the long-lived `ZSTD_DCtx`;
-/// when a frame dictID is found, the selected DDict parameters are
-/// copied into the DCtx exactly like `ZSTD_DCtx_refDDict`.
-pub fn ZSTD_DCtx_selectFrameDDict<'a>(
-    dctx: &mut ZSTD_DCtx,
-    hashSet: &ZSTD_DDictHashSet<'a>,
-) -> Option<&'a crate::decompress::zstd_ddict::ZSTD_DDict> {
+/// Port of `ZSTD_DCtx_selectFrameDDict`: when the frame names a dictID that
+/// is registered in `dctx.ddictSet`, switch to that DDict. Upstream swaps
+/// the `ddict` pointer; this port loads the DDict's parameters into the
+/// DCtx (its dictionary lives in DCtx fields).
+pub(crate) fn ZSTD_DCtx_selectFrameDDict(dctx: &mut ZSTD_DCtx) {
     let has_active_ddict = dctx.dictUses != ZSTD_dictUses_e::ZSTD_dont_use
         && (!dctx.stream_dict.is_empty()
             || dctx.dictID != 0
             || dctx.litEntropy != 0
             || dctx.fseEntropy != 0);
     if !has_active_ddict {
-        return None;
+        return;
     }
-    let frameDDict = ZSTD_DDictHashSet_getDDict(hashSet, dctx.fParams.dictID)?;
+    let Some(set) = dctx.ddictSet.as_ref() else {
+        return;
+    };
+    let Some(frameDDict) = ZSTD_DDictHashSet_getDDict(set, dctx.fParams.dictID).cloned() else {
+        return;
+    };
+    if dctx.dictID == dctx.fParams.dictID {
+        return; // already the active dictionary
+    }
     ZSTD_clearDict(dctx);
     dctx.dictID = dctx.fParams.dictID;
-    crate::decompress::zstd_ddict::ZSTD_copyDDictParameters(dctx, frameDDict);
+    crate::decompress::zstd_ddict::ZSTD_copyDDictParameters(dctx, &frameDDict);
     dctx.dictUses = ZSTD_dictUses_e::ZSTD_use_indefinitely;
-    Some(frameDDict)
 }
 
 /// Port of `ZSTD_getDDict` (`zstd_decompress.c:1180`).
@@ -6604,6 +6647,11 @@ pub fn ZSTD_DCtx_resetParameters(dctx: &mut ZSTD_DCtx) {
     dctx.dictUses = ZSTD_dictUses_e::ZSTD_dont_use;
     dctx.forceIgnoreChecksum =
         crate::compress::zstd_compress::ZSTD_forceIgnoreChecksum_e::ZSTD_d_validateChecksum;
+    dctx.outBufferMode = crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_buffered;
+    dctx.refMultipleDDicts =
+        crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refSingleDDict;
+    dctx.disableHufAsm = 0;
+    dctx.maxBlockSizeParam = 0;
 }
 
 /// Port of `ZSTD_dParam_withinBounds` (zstd_decompress.c:1864).
@@ -6871,6 +6919,18 @@ pub fn ZSTD_DCtx_refDDict(
     // Upstream (zstd_decompress.c:1786) marks ref'd DDict as
     // `use_indefinitely`.
     dctx.dictUses = ZSTD_dictUses_e::ZSTD_use_indefinitely;
+    if dctx.refMultipleDDicts
+        == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+    {
+        let customMem = dctx.customMem;
+        let set = dctx
+            .ddictSet
+            .get_or_insert_with(|| ZSTD_createDDictHashSet(customMem));
+        let rc = ZSTD_DDictHashSet_addDDict(set, ddict, customMem);
+        if crate::common::error::ERR_isError(rc) {
+            return rc;
+        }
+    }
     0
 }
 
@@ -6899,8 +6959,16 @@ pub enum ZSTD_dParameter {
     /// Upstream `ZSTD_d_format` = `ZSTD_d_experimentalParam1` (1000).
     /// Toggles between `ZSTD_f_zstd1` and `ZSTD_f_zstd1_magicless`.
     ZSTD_d_format = 1000,
+    /// Upstream `ZSTD_d_stableOutBuffer` = `ZSTD_d_experimentalParam2` (1001).
+    ZSTD_d_stableOutBuffer = 1001,
     /// Upstream `ZSTD_d_forceIgnoreChecksum` = `ZSTD_d_experimentalParam3` (1002).
     ZSTD_d_forceIgnoreChecksum = 1002,
+    /// Upstream `ZSTD_d_refMultipleDDicts` = `ZSTD_d_experimentalParam4` (1003).
+    ZSTD_d_refMultipleDDicts = 1003,
+    /// Upstream `ZSTD_d_disableHuffmanAssembly` = `ZSTD_d_experimentalParam5` (1004).
+    ZSTD_d_disableHuffmanAssembly = 1004,
+    /// Upstream `ZSTD_d_maxBlockSize` = `ZSTD_d_experimentalParam6` (1005).
+    ZSTD_d_maxBlockSize = 1005,
 }
 
 /// Port of `ZSTD_DCtx_setParameter`. For `windowLogMax` we record
@@ -6970,6 +7038,45 @@ pub fn ZSTD_DCtx_setParameter(dctx: &mut ZSTD_DCtx, param: ZSTD_dParameter, valu
             };
             0
         }
+        ZSTD_dParameter::ZSTD_d_stableOutBuffer => {
+            if ZSTD_dParam_withinBounds(param, value) == 0 {
+                return ERROR(ErrorCode::ParameterOutOfBound);
+            }
+            dctx.outBufferMode = if value == 0 {
+                crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_buffered
+            } else {
+                crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_stable
+            };
+            0
+        }
+        ZSTD_dParameter::ZSTD_d_refMultipleDDicts => {
+            if ZSTD_dParam_withinBounds(param, value) == 0 {
+                return ERROR(ErrorCode::ParameterOutOfBound);
+            }
+            if dctx.staticSize != 0 {
+                return ERROR(ErrorCode::ParameterUnsupported);
+            }
+            dctx.refMultipleDDicts = if value == 0 {
+                crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refSingleDDict
+            } else {
+                crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+            };
+            0
+        }
+        ZSTD_dParameter::ZSTD_d_disableHuffmanAssembly => {
+            if ZSTD_dParam_withinBounds(param, value) == 0 {
+                return ERROR(ErrorCode::ParameterOutOfBound);
+            }
+            dctx.disableHufAsm = (value != 0) as i32;
+            0
+        }
+        ZSTD_dParameter::ZSTD_d_maxBlockSize => {
+            if value != 0 && ZSTD_dParam_withinBounds(param, value) == 0 {
+                return ERROR(ErrorCode::ParameterOutOfBound);
+            }
+            dctx.maxBlockSizeParam = value;
+            0
+        }
     }
 }
 
@@ -6984,6 +7091,10 @@ pub fn ZSTD_DCtx_getParameter(dctx: &ZSTD_DCtx, param: ZSTD_dParameter, value: &
         ZSTD_dParameter::ZSTD_d_windowLogMax => ZSTD_highbit64(dctx.d_maxWindowSize),
         ZSTD_dParameter::ZSTD_d_format => dctx.format as i32,
         ZSTD_dParameter::ZSTD_d_forceIgnoreChecksum => dctx.forceIgnoreChecksum as i32,
+        ZSTD_dParameter::ZSTD_d_stableOutBuffer => dctx.outBufferMode as i32,
+        ZSTD_dParameter::ZSTD_d_refMultipleDDicts => dctx.refMultipleDDicts as i32,
+        ZSTD_dParameter::ZSTD_d_disableHuffmanAssembly => dctx.disableHufAsm,
+        ZSTD_dParameter::ZSTD_d_maxBlockSize => dctx.maxBlockSizeParam,
     };
     0
 }
@@ -7210,6 +7321,13 @@ pub fn ZSTD_decodeFrameHeader(dctx: &mut ZSTD_DCtx, src: &[u8], headerSize: usiz
     }
     if result != 0 {
         return ERROR(ErrorCode::SrcSizeWrong);
+    }
+    // Reference DDict requested by frame if dctx references multiple ddicts
+    if dctx.refMultipleDDicts
+        == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+        && dctx.ddictSet.is_some()
+    {
+        ZSTD_DCtx_selectFrameDDict(dctx);
     }
     if dctx.fParams.dictID != 0 && dctx.dictID != dctx.fParams.dictID {
         return ERROR(ErrorCode::DictionaryWrong);
@@ -8651,11 +8769,26 @@ pub fn ZSTD_DCtx_isOversizedTooLong(zds: &ZSTD_DCtx) -> i32 {
         as i32
 }
 
-/// Port of `ZSTD_checkOutBuffer`. The stable-output-buffer mode isn't
-/// exposed by this Rust port yet, so every output buffer is accepted.
+/// Port of `ZSTD_checkOutBuffer`: with `ZSTD_d_stableOutBuffer`, every call
+/// after the first of a frame must pass the same output buffer and position.
+/// The buffer is identified by address and length (compared, never
+/// dereferenced).
 #[inline]
-pub fn ZSTD_checkOutBuffer(_zds: &ZSTD_DCtx, _output: &[u8], _output_pos: usize) -> usize {
-    0
+pub fn ZSTD_checkOutBuffer(zds: &ZSTD_DCtx, output: &[u8], output_pos: usize) -> usize {
+    // No requirement when ZSTD_obm_stable is not enabled.
+    if zds.outBufferMode != crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_stable {
+        return 0;
+    }
+    // Any buffer is allowed in zdss_init, this must be the same for every
+    // other call until the context is reset.
+    if zds.streamStage == ZSTD_dStreamStage::zdss_init {
+        return 0;
+    }
+    // The buffer must match our expectation exactly.
+    if zds.expectedOutBuffer == (output.as_ptr() as usize, output.len(), output_pos) {
+        return 0;
+    }
+    ERROR(ErrorCode::DstBufferWrong)
 }
 
 /// Port of `ZSTD_decompressContinueStream` (buffered output mode; the
@@ -8665,12 +8798,38 @@ pub fn ZSTD_checkOutBuffer(_zds: &ZSTD_DCtx, _output: &[u8], _output_pos: usize)
 /// upstream passes without reading (see `zdss_load`).
 pub fn ZSTD_decompressContinueStream(
     zds: &mut ZSTD_DCtx,
-    _output: &mut [u8],
-    _op: &mut usize,
+    output: &mut [u8],
+    op: &mut usize,
     src: &[u8],
     srcSize: usize,
 ) -> usize {
     let isSkipFrame = ZSTD_isSkipFrame(zds) != 0;
+    if zds.outBufferMode == crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_stable {
+        // Write directly into the output buffer. Rust: decode into the
+        // history buffer as usual, then copy the block out in the same call,
+        // which gives upstream's positions without a flush stage.
+        let decodedSize = if isSkipFrame {
+            let rc = ZSTD_decompressContinue_skipFrame(zds, srcSize);
+            if crate::common::error::ERR_isError(rc) {
+                return rc;
+            }
+            0
+        } else {
+            match ZSTD_decompressContinue_into_history(zds, &src[..srcSize]) {
+                Ok(produced) => produced.len(),
+                Err(error) => return error,
+            }
+        };
+        if decodedSize > output.len() - *op {
+            return ERROR(ErrorCode::DstSizeTooSmall);
+        }
+        let end = zds.historyBuffer.len();
+        output[*op..*op + decodedSize].copy_from_slice(&zds.historyBuffer[end - decodedSize..end]);
+        *op += decodedSize;
+        // Flushing is not needed.
+        zds.streamStage = ZSTD_dStreamStage::zdss_read;
+        return 0;
+    }
     let decodedSize = if isSkipFrame {
         let rc = ZSTD_decompressContinue_skipFrame(zds, srcSize);
         if crate::common::error::ERR_isError(rc) {
@@ -8791,6 +8950,7 @@ pub fn ZSTD_decompressStream(
                 zds.outStart = 0;
                 zds.outEnd = 0;
                 zds.hostageByte = 0;
+                zds.expectedOutBuffer = (output.as_ptr() as usize, output.len(), *output_pos);
                 // fall through to zdss_loadHeader
             }
 
@@ -8800,6 +8960,14 @@ pub fn ZSTD_decompressStream(
                     &zds.headerBuffer[..zds.lhSize],
                     zds.format,
                 );
+                if zds.refMultipleDDicts
+                    == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+                    && zds.ddictSet.is_some()
+                    && !ERR_isError(hSize)
+                    && hSize == 0
+                {
+                    ZSTD_DCtx_selectFrameDDict(zds);
+                }
                 if ERR_isError(hSize) {
                     return hSize;
                 }
@@ -8867,6 +9035,16 @@ pub fn ZSTD_decompressStream(
                     }
                 }
 
+                // Check output buffer is large enough for ZSTD_obm_stable.
+                if zds.outBufferMode
+                    == crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_stable
+                    && zds.fParams.frameType != ZSTD_FrameType_e::ZSTD_skippableFrame
+                    && zds.fParams.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN
+                    && ((oend - op) as u64) < zds.fParams.frameContentSize
+                {
+                    return ERROR(ErrorCode::DstSizeTooSmall);
+                }
+
                 // Consume header (see ZSTDds_decodeFrameHeader). Rust: fed
                 // through `ZSTD_decompressContinue`'s header stages, which
                 // also handle skippable headers and the window limit.
@@ -8892,15 +9070,26 @@ pub fn ZSTD_decompressStream(
                 if zds.fParams.windowSize > zds.d_maxWindowSize {
                     return ERROR(ErrorCode::FrameParameterWindowTooLarge);
                 }
+                if zds.maxBlockSizeParam != 0 {
+                    zds.fParams.blockSizeMax =
+                        zds.fParams.blockSizeMax.min(zds.maxBlockSizeParam as u32);
+                    zds.blockSizeMax = zds.fParams.blockSizeMax as usize;
+                }
 
                 // Adapt buffer sizes to frame header instructions
                 {
                     let neededInBuffSize = (zds.fParams.blockSizeMax as usize).max(4);
-                    let neededOutBuffSize = ZSTD_decodingBufferSize_internal(
-                        zds.fParams.windowSize,
-                        zds.fParams.frameContentSize,
-                        zds.fParams.blockSizeMax as usize,
-                    );
+                    let neededOutBuffSize = if zds.outBufferMode
+                        == crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_buffered
+                    {
+                        ZSTD_decodingBufferSize_internal(
+                            zds.fParams.windowSize,
+                            zds.fParams.frameContentSize,
+                            zds.fParams.blockSizeMax as usize,
+                        )
+                    } else {
+                        0
+                    };
                     ZSTD_DCtx_updateOversizedDuration(zds, neededInBuffSize, neededOutBuffSize);
                     let tooSmall = zds.stream_in_buffer.len() < neededInBuffSize
                         || zds.outBuffSize < neededOutBuffSize;
@@ -9016,6 +9205,9 @@ pub fn ZSTD_decompressStream(
     // result
     *input_pos = ip;
     *output_pos = op;
+
+    // Update the expected output buffer for ZSTD_obm_stable.
+    zds.expectedOutBuffer = (output.as_ptr() as usize, output.len(), op);
 
     if ip == istart && op == ostart {
         // no forward progress

@@ -578,6 +578,207 @@ fn parity(filter: Option<String>) -> usize {
     failures
 }
 
+// ---------------------------------------------------------------- decoder parameters
+
+/// One decoder configuration: parameters, DDicts to reference, stable output.
+struct DecCfg {
+    name: &'static str,
+    params: Vec<(c_int, c_int)>,
+    ddicts: Vec<Vec<u8>>,
+    stable_out: bool,
+}
+
+type Trace = (Vec<(usize, usize, usize)>, Result<Vec<u8>, String>);
+
+fn c_decode_cfg(frame: &[u8], cfg: &DecCfg, inc: usize, outc: usize) -> Trace {
+    let mut trace = Vec::new();
+    unsafe {
+        let dctx = c::ZSTD_createDCtx();
+        let mut ddicts = Vec::new();
+        for &(p, v) in &cfg.params {
+            let rc = c::ZSTD_DCtx_setParameter(dctx, p, v);
+            if c::is_error(rc) {
+                c::ZSTD_freeDCtx(dctx);
+                return (trace, Err(format!("setParameter: {}", c::err_name(rc))));
+            }
+        }
+        for d in &cfg.ddicts {
+            let dd = c::ZSTD_createDDict(d.as_ptr().cast(), d.len());
+            c::ZSTD_DCtx_refDDict(dctx, dd);
+            ddicts.push(dd);
+        }
+        let total = if cfg.stable_out { outc } else { outc };
+        let mut buf = vec![0u8; total];
+        let mut output = Vec::new();
+        let mut inb = c::ZSTD_inBuffer { src: frame.as_ptr().cast(), size: 0, pos: 0 };
+        let mut out = c::ZSTD_outBuffer { dst: buf.as_mut_ptr().cast::<c_void>(), size: outc, pos: 0 };
+        let result = loop {
+            inb.size = (inb.pos + inc).min(frame.len()).max(inb.size);
+            if !cfg.stable_out {
+                out.pos = 0;
+            }
+            let before = out.pos;
+            let r = c::ZSTD_decompressStream(dctx, &mut out, &mut inb);
+            if c::is_error(r) {
+                break Err(c::err_name(r));
+            }
+            trace.push((r, inb.pos, out.pos));
+            output.extend_from_slice(&buf[before..out.pos]);
+            if r == 0 && inb.pos == frame.len() {
+                break Ok(output);
+            }
+            if trace.len() > 10_000_000 {
+                break Err("runaway".into());
+            }
+        };
+        c::ZSTD_freeDCtx(dctx);
+        for dd in ddicts {
+            c::ZSTD_freeDDict(dd);
+        }
+        (trace, result)
+    }
+}
+
+fn rs_dparam(p: c_int) -> ZSTD_dParameter {
+    use ZSTD_dParameter::*;
+    const ALL: &[ZSTD_dParameter] = &[
+        ZSTD_d_windowLogMax, ZSTD_d_format, ZSTD_d_stableOutBuffer, ZSTD_d_forceIgnoreChecksum,
+        ZSTD_d_refMultipleDDicts, ZSTD_d_disableHuffmanAssembly, ZSTD_d_maxBlockSize,
+    ];
+    *ALL.iter().find(|x| **x as c_int == p).unwrap_or_else(|| panic!("dparam {p}"))
+}
+
+fn rs_decode_cfg(frame: &[u8], cfg: &DecCfg, inc: usize, outc: usize) -> Trace {
+    let mut trace = Vec::new();
+    let mut dctx = ZSTD_createDCtx();
+    for &(p, v) in &cfg.params {
+        let rc = ZSTD_DCtx_setParameter(&mut dctx, rs_dparam(p), v);
+        if ERR_isError(rc) {
+            return (trace, Err(format!("setParameter: {}", ERR_getErrorName(rc))));
+        }
+    }
+    let ddicts: Vec<_> = cfg.ddicts.iter().map(|d| ZSTD_createDDict(d).unwrap()).collect();
+    for dd in &ddicts {
+        ZSTD_DCtx_refDDict(&mut dctx, dd);
+    }
+    let mut buf = vec![0u8; outc];
+    let mut output = Vec::new();
+    let (mut ip, mut isize, mut op) = (0usize, 0usize, 0usize);
+    let result = loop {
+        isize = (ip + inc).min(frame.len()).max(isize);
+        if !cfg.stable_out {
+            op = 0;
+        }
+        let before = op;
+        let r = ZSTD_decompressStream(&mut dctx, &mut buf, &mut op, &frame[..isize], &mut ip);
+        if ERR_isError(r) {
+            break Err(ERR_getErrorName(r).to_string());
+        }
+        trace.push((r, ip, op));
+        output.extend_from_slice(&buf[before..op]);
+        if r == 0 && ip == frame.len() {
+            break Ok(output);
+        }
+        if trace.len() > 10_000_000 {
+            break Err("runaway".into());
+        }
+    };
+    (trace, result)
+}
+
+fn c_finalize_dict(content: &[u8], samples: &[&[u8]], dict_id: u32) -> Vec<u8> {
+    let joined: Vec<u8> = samples.concat();
+    let sizes: Vec<usize> = samples.iter().map(|s| s.len()).collect();
+    let mut dict = vec![0u8; content.len() + 4096];
+    let n = unsafe {
+        c::ZDICT_finalizeDictionary(
+            dict.as_mut_ptr().cast(),
+            dict.len(),
+            content.as_ptr().cast(),
+            content.len(),
+            joined.as_ptr().cast(),
+            sizes.as_ptr(),
+            sizes.len() as u32,
+            c::ZDICT_params_t { compressionLevel: 3, notificationLevel: 0, dictID: dict_id },
+        )
+    };
+    assert!(!c::is_error(n), "ZDICT_finalizeDictionary: {}", c::err_name(n));
+    dict.truncate(n);
+    dict
+}
+
+fn decparams() -> usize {
+    let mut failures = 0;
+    let csrc = cat_dir("zstd/lib/compress", "c");
+    let dsrc = cat_dir("zstd/lib/decompress", "c");
+    let samples: Vec<&[u8]> = csrc.chunks(4096).take(200).collect();
+    let dict_a = c_finalize_dict(&dsrc[..32 * 1024], &samples, 1001);
+    let dict_b = c_finalize_dict(&csrc[..32 * 1024], &samples, 2002);
+    // The Rust dictionary builder must produce the same bytes.
+    {
+        let joined: Vec<u8> = samples.concat();
+        let sizes: Vec<usize> = samples.iter().map(|s| s.len()).collect();
+        let mut rd = vec![0u8; 32 * 1024 + 4096];
+        let cap = rd.len();
+        let n = ZDICT_finalizeDictionary(
+            &mut rd, cap, &dsrc[..32 * 1024], 32 * 1024, &joined, &sizes, sizes.len() as u32,
+            ZDICT_params_t { compressionLevel: 3, notificationLevel: 0, dictID: 1001 },
+        );
+        rd.truncate(n);
+        if rd != dict_a {
+            failures += 1;
+            println!("ZDICT_finalizeDictionary MISMATCH: {}", first_diff(&dict_a, &rd));
+        }
+    }
+    let lorem = repo("tests/fixtures/lorem.txt");
+    let fastq = repo("tests/fixtures/small.fastq").repeat(4);
+    let l3 = cfg("l3", &[(LEVEL, 3)]);
+    let fa = c_compress(&l3, &DictMode::Load(dict_a.clone()), Api::OneShot, &lorem).unwrap();
+    let fb = c_compress(&l3, &DictMode::Load(dict_b.clone()), Api::OneShot, &fastq).unwrap();
+    let big = c_compress(&l3, &DictMode::None, Api::OneShot, &csrc).unwrap();
+    let plain = c_compress(&l3, &DictMode::None, Api::OneShot, &lorem).unwrap();
+    let multi: Vec<u8> = [fa.clone(), fb.clone(), fa.clone(), plain.clone()].concat();
+
+    let cases: Vec<(DecCfg, &[u8])> = vec![
+        (DecCfg { name: "refMultipleDDicts", params: vec![(1003, 1)], ddicts: vec![dict_a.clone(), dict_b.clone()], stable_out: false }, &multi),
+        (DecCfg { name: "singleDDict-wrong", params: vec![], ddicts: vec![dict_a.clone(), dict_b.clone()], stable_out: false }, &multi),
+        (DecCfg { name: "stableOut", params: vec![(1001, 1)], ddicts: vec![], stable_out: true }, &big),
+        (DecCfg { name: "stableOut-dict", params: vec![(1001, 1)], ddicts: vec![dict_a.clone()], stable_out: true }, &fa),
+        (DecCfg { name: "maxBlock4K", params: vec![(1005, 4096)], ddicts: vec![], stable_out: false }, &big),
+        (DecCfg { name: "maxBlock128K", params: vec![(1005, 1 << 17)], ddicts: vec![], stable_out: false }, &big),
+        (DecCfg { name: "disableHufAsm", params: vec![(1004, 1)], ddicts: vec![], stable_out: false }, &big),
+        (DecCfg { name: "maxBlock-oob", params: vec![(1005, 100)], ddicts: vec![], stable_out: false }, &big),
+    ];
+    for (cfg, frame) in &cases {
+        let sizes: &[(usize, usize)] = if cfg.stable_out {
+            &[(usize::MAX / 2, 1 << 22), (777, 1 << 22), (1, 1 << 22), (usize::MAX / 2, 1000)]
+        } else {
+            &[(usize::MAX / 2, 1 << 22), (1 << 17, 1 << 17), (777, 555)]
+        };
+        for &(inc, outc) in sizes {
+            let (ct, cr) = c_decode_cfg(frame, cfg, inc, outc);
+            let (rt, rr) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rs_decode_cfg(frame, cfg, inc, outc)
+            }))
+            .unwrap_or_else(|_| (Vec::new(), Err("Rust PANIC".into())));
+            let same = ct == rt && cr == rr;
+            if !same {
+                failures += 1;
+                let i = ct.iter().zip(&rt).position(|(a, b)| a != b);
+                println!(
+                    "DECPARAM MISMATCH {} in{inc}/out{outc}: calls C {} Rust {}, first diff {:?}: C {:?} Rust {:?}; result C {:?} Rust {:?}",
+                    cfg.name, ct.len(), rt.len(), i, i.and_then(|i| ct.get(i)), i.and_then(|i| rt.get(i)),
+                    cr.as_ref().map(|v| v.len()), rr.as_ref().map(|v| v.len()),
+                );
+            } else {
+                println!("ok {} in{inc}/out{outc}: {} calls, {:?}", cfg.name, ct.len(), cr.as_ref().map(|v| v.len()));
+            }
+        }
+    }
+    println!("decparams: {failures} failures");
+    failures
+}
+
 // ---------------------------------------------------------------- bench
 
 fn time<F: FnMut()>(mut f: F) -> f64 {
@@ -627,6 +828,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("bench") => bench(),
+        Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
         Some("parity") | None => {
             let failures = parity(args.next());
             std::process::exit(if failures == 0 { 0 } else { 1 });

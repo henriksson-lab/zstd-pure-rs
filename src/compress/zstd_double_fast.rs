@@ -266,8 +266,12 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
                 *chainTable.add(hs0) = curr;
             }
 
+            // Upstream checks `offset_1 > 0` only: offsets kept at block start
+            // are within `current - lowest prefix index`, and later ones come
+            // from matches, so the repcode stays at or above `dictLimit` (the
+            // start of `src`). Rust also checks that bound explicitly.
             if rep_offset1 > 0
-                && rep_offset1 as usize <= (ip + 1).saturating_sub(prefixStart)
+                && rep_offset1 as usize <= ip + 1
                 && unsafe {
                     (src.as_ptr()
                         .wrapping_add((ip + 1).wrapping_sub(rep_offset1 as usize))
@@ -482,7 +486,7 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
                 *chainTable.add(h) = base_off.wrapping_add((ip - 1) as u32);
             }
 
-            while ip <= ilimit && rep_offset2 > 0 && rep_offset2 as usize <= ip - prefixStart {
+            while ip <= ilimit && rep_offset2 > 0 && rep_offset2 as usize <= ip {
                 // SAFETY: `ip ≤ ilimit = iend - 8` so `ip + 4 ≤ iend
                 // = src.len()`; `ip - rep_offset2 ≤ ip` so safe.
                 let cval =

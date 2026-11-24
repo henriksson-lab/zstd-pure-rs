@@ -868,8 +868,19 @@ fn seqdiff(args: &[String]) {
     let input = inputs().into_iter().find(|i| i.name == input_name).expect("input");
     let mut src = input.data;
     if let Some(n) = args.get(3) {
-        src.truncate(n.parse().unwrap());
+        if n != "-" {
+            src.truncate(n.parse().unwrap());
+        }
     }
+    // Extra `param=value` pairs (numeric ZSTD_cParameter ids).
+    let extra: Vec<(c_int, c_int)> = args
+        .iter()
+        .skip(4)
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap();
+            (k.parse().unwrap(), v.parse().unwrap())
+        })
+        .collect();
     let dict_src = cat_dir("zstd/lib/decompress", "c");
     let raw_dict = dict_src[..32 * 1024].to_vec();
     let cap = src.len() + 1024;
@@ -877,6 +888,9 @@ fn seqdiff(args: &[String]) {
     let cseqs = unsafe {
         let cctx = c::ZSTD_createCCtx();
         c::ZSTD_CCtx_setParameter(cctx, LEVEL, level);
+        for &(k, v) in &extra {
+            c::ZSTD_CCtx_setParameter(cctx, k, v);
+        }
         let mut cd = core::ptr::null_mut();
         match mode {
             "cdict" | "cdict-attach" => {
@@ -908,6 +922,9 @@ fn seqdiff(args: &[String]) {
     let rseqs = {
         let mut cctx = ZSTD_createCCtx().unwrap();
         ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, level);
+        for &(k, v) in &extra {
+            ZSTD_CCtx_setParameter(&mut cctx, rs_cparam(k), v);
+        }
         let cd;
         match mode {
             "cdict" | "cdict-attach" => {
@@ -950,6 +967,74 @@ fn seqdiff(args: &[String]) {
     println!("no difference in the common prefix");
 }
 
+/// `blkdiff <level> <input> <chunk> [nodict]`: block-level API
+/// (compressBegin_usingDict + compressContinue per chunk + compressEnd)
+/// on both sides; prints the first differing output chunk.
+fn blkdiff(args: &[String]) {
+    let level: c_int = args.first().map_or(3, |a| a.parse().unwrap());
+    let input_name = args.get(1).map_or("csrc", |s| s.as_str());
+    let chunk: usize = args.get(2).map_or(131072, |a| a.parse().unwrap());
+    let nodict = args.get(3).is_some_and(|a| a == "nodict");
+    let src = inputs().into_iter().find(|i| i.name == input_name).expect("input").data;
+    let dict_src = cat_dir("zstd/lib/decompress", "c");
+    let dict: Vec<u8> = if nodict { Vec::new() } else { dict_src[..32 * 1024].to_vec() };
+    let chunks: Vec<&[u8]> = src.chunks(chunk).collect();
+    let mut couts = Vec::new();
+    unsafe {
+        let cctx = c::ZSTD_createCCtx();
+        let rc = c::ZSTD_compressBegin_usingDict(cctx, dict.as_ptr() as *const c_void, dict.len(), level);
+        assert!(!c::is_error(rc));
+        for (i, ch) in chunks.iter().enumerate() {
+            let mut out = vec![0u8; c::ZSTD_compressBound(ch.len()) + 32];
+            let f = if i + 1 == chunks.len() { c::ZSTD_compressEnd } else { c::ZSTD_compressContinue };
+            let n = f(cctx, out.as_mut_ptr() as *mut c_void, out.len(), ch.as_ptr() as *const c_void, ch.len());
+            assert!(!c::is_error(n), "C {}", c::err_name(n));
+            out.truncate(n);
+            couts.push(out);
+        }
+        c::ZSTD_freeCCtx(cctx);
+    }
+    let mut routs = Vec::new();
+    {
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        let rc = ZSTD_compressBegin_usingDict(&mut cctx, &dict, level);
+        assert!(!ZSTD_isError(rc));
+        for (i, ch) in chunks.iter().enumerate() {
+            let mut out = vec![0u8; ZSTD_compressBound(ch.len()) + 32];
+            let n = if i + 1 == chunks.len() {
+                ZSTD_compressEnd(&mut cctx, &mut out, ch)
+            } else {
+                ZSTD_compressContinue(&mut cctx, &mut out, ch)
+            };
+            assert!(!ZSTD_isError(n), "Rust {}", ZSTD_getErrorName(n));
+            out.truncate(n);
+            routs.push(out);
+        }
+    }
+    for (i, (a, b)) in couts.iter().zip(routs.iter()).enumerate() {
+        if a != b {
+            println!("chunk {i} differs: C {} bytes, Rust {} bytes", a.len(), b.len());
+            let hdrs = |d: &[u8]| {
+                let mut v = Vec::new();
+                let mut p = 0usize;
+                while p + 3 <= d.len() {
+                    let h = d[p] as u32 | (d[p + 1] as u32) << 8 | (d[p + 2] as u32) << 16;
+                    let (t, sz) = ((h >> 1) & 3, (h >> 3) as usize);
+                    v.push((t, sz));
+                    p += 3 + if t == 1 { 1 } else { sz };
+                }
+                v
+            };
+            println!("  C blocks {:?}", hdrs(a));
+            println!("  R blocks {:?}", hdrs(b));
+            let first = a.iter().zip(b.iter()).position(|(x, y)| x != y);
+            println!("  first differing byte {:?}", first);
+            return;
+        }
+    }
+    println!("all {} chunks identical", couts.len());
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -958,6 +1043,10 @@ fn main() {
             std::process::exit(bench_cmd(&rest));
         }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
+        Some("blkdiff") => {
+            let rest: Vec<String> = args.collect();
+            blkdiff(&rest);
+        }
         Some("seqdiff") => {
             let rest: Vec<String> = args.collect();
             seqdiff(&rest);

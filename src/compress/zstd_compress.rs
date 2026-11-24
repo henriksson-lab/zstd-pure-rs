@@ -5696,38 +5696,28 @@ pub struct ZSTD_CDict_s {
     pub(crate) customMem: ZSTD_customMem,
 }
 
-/// Port of `ZSTD_createCDict`. By-copy dict load — stores a clone.
-/// Routes through the real advanced-create path so the CDict's match
-/// state and entropy tables are initialized like upstream.
+/// Port of `ZSTD_createCDict` (`zstd_compress.c:5707`).
 pub fn ZSTD_createCDict(dict: &[u8], compressionLevel: i32) -> Option<Box<ZSTD_CDict>> {
     use crate::decompress::zstd_ddict::{ZSTD_dictContentType_e, ZSTD_dictLoadMethod_e};
     use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
-    // Upstream `ZSTD_createCDict_advanced` routes through the
-    // level-clamp / default-mapping before deriving cParams. Match
-    // here so callers passing 0 (= default) or out-of-range values
-    // get the same cParams as `ZSTD_compress` at the equivalent
-    // level.
-    let mut clamped = compressionLevel;
-    let _ = ZSTD_cParam_clampBounds(ZSTD_cParameter::ZSTD_c_compressionLevel, &mut clamped);
-    let effective_level = if clamped == 0 {
-        ZSTD_CLEVEL_DEFAULT
-    } else {
-        clamped
-    };
-    let params = ZSTD_getParams_internal(
-        effective_level,
+    let cParams = ZSTD_getCParams_internal(
+        compressionLevel,
         ZSTD_CONTENTSIZE_UNKNOWN,
         dict.len(),
         ZSTD_CParamMode_e::ZSTD_cpm_createCDict,
     );
-    let mut cctxParams = ZSTD_CCtx_params::default();
-    ZSTD_CCtxParams_init_internal(&mut cctxParams, &params, effective_level);
-    ZSTD_createCDict_advanced2(
+    let mut cdict = ZSTD_createCDict_advanced(
         dict,
         ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy,
         ZSTD_dictContentType_e::ZSTD_dct_auto,
-        &cctxParams,
-    )
+        cParams,
+    )?;
+    cdict.compressionLevel = if compressionLevel == 0 {
+        ZSTD_CLEVEL_DEFAULT
+    } else {
+        compressionLevel
+    };
+    Some(cdict)
 }
 
 /// Port of `ZSTD_getDictID_fromCDict`. Reads the dictID parsed at
@@ -5737,49 +5727,43 @@ pub fn ZSTD_getDictID_fromCDict(cdict: &ZSTD_CDict) -> u32 {
     cdict.dictID
 }
 
-/// Port of `ZSTD_createCDict_byReference`. By-reference load — Rust
-/// can't store a borrow without a lifetime parameter on `ZSTD_CDict`,
-/// so this still owns the bytes. It does, however, route through the
-/// real advanced-create path with `ZSTD_dlm_byRef`, so sizing and
-/// parameter selection follow the same upstream branch.
+/// Port of `ZSTD_createCDict_byReference` (`zstd_compress.c:5718`). Rust:
+/// the CDict still owns a copy (a borrow would need a lifetime on the
+/// CDict).
 pub fn ZSTD_createCDict_byReference(dict: &[u8], compressionLevel: i32) -> Option<Box<ZSTD_CDict>> {
     use crate::decompress::zstd_ddict::{ZSTD_dictContentType_e, ZSTD_dictLoadMethod_e};
     use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
-    let mut clamped = compressionLevel;
-    let _ = ZSTD_cParam_clampBounds(ZSTD_cParameter::ZSTD_c_compressionLevel, &mut clamped);
-    let effective_level = if clamped == 0 {
-        ZSTD_CLEVEL_DEFAULT
-    } else {
-        clamped
-    };
-    let params = ZSTD_getParams_internal(
-        effective_level,
+    let cParams = ZSTD_getCParams_internal(
+        compressionLevel,
         ZSTD_CONTENTSIZE_UNKNOWN,
         dict.len(),
         ZSTD_CParamMode_e::ZSTD_cpm_createCDict,
     );
-    let mut cctxParams = ZSTD_CCtx_params::default();
-    ZSTD_CCtxParams_init_internal(&mut cctxParams, &params, effective_level);
-    ZSTD_createCDict_advanced2(
+    let mut cdict = ZSTD_createCDict_advanced(
         dict,
         ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
         ZSTD_dictContentType_e::ZSTD_dct_auto,
-        &cctxParams,
-    )
+        cParams,
+    )?;
+    cdict.compressionLevel = if compressionLevel == 0 {
+        ZSTD_CLEVEL_DEFAULT
+    } else {
+        compressionLevel
+    };
+    Some(cdict)
 }
 
-/// Port of `ZSTD_createCDict_advanced`. Accepts explicit
-/// `dictLoadMethod`, `dictContentType`, and `cParams` knobs.
+/// Port of `ZSTD_createCDict_advanced` (`zstd_compress.c:5662`).
 pub fn ZSTD_createCDict_advanced(
     dict: &[u8],
     dictLoadMethod: crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e,
     dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
     cParams: crate::compress::match_state::ZSTD_compressionParameters,
 ) -> Option<Box<ZSTD_CDict>> {
-    let mut params = ZSTD_CCtx_params::default();
-    ZSTD_CCtxParams_init(&mut params, ZSTD_NO_CLEVEL);
-    params.cParams = cParams;
-    ZSTD_createCDict_advanced2(dict, dictLoadMethod, dictContentType, &params)
+    let mut cctxParams = ZSTD_CCtx_params::default();
+    let _ = ZSTD_CCtxParams_init(&mut cctxParams, 0);
+    cctxParams.cParams = cParams;
+    ZSTD_createCDict_advanced2(dict, dictLoadMethod, dictContentType, &cctxParams)
 }
 
 /// Upstream `ZSTD_USE_CDICT_PARAMS_SRCSIZE_CUTOFF` (`zstd_compress.c:5256`).
@@ -6771,7 +6755,9 @@ pub fn ZSTD_createCDict_advanced2(
         cctxParams.enableDedicatedDictSearch,
         cctxParams.customMem,
     )?;
-    cdict.compressionLevel = cctxParams.compressionLevel;
+    // Upstream leaves `compressionLevel` at ZSTD_NO_CLEVEL here ("advanced
+    // API usage"), which makes ZSTD_compressBegin_internal use the CDict's
+    // tables for any source size.
     let rc = ZSTD_initCDict_internal(
         &mut cdict,
         dict,

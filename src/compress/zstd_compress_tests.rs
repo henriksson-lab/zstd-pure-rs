@@ -1505,26 +1505,15 @@ fn compress_advanced_uses_zstd1_format_despite_cctx_format() {
 }
 
 #[test]
-fn createCDict_clamps_level_and_applies_default_mapping() {
-    // Upstream: `ZSTD_createCDict` routes through the level
-    // clamp/default helpers before deriving cParams. Previously
-    // our port stashed `compressionLevel` verbatim. Pin the
-    // clamp-then-derive contract so a future regression is
-    // detected loudly.
-    let dict = b"createCDict-clamp-guard".to_vec();
-
-    // Level 0 maps to CLEVEL_DEFAULT.
+fn createCDict_stores_level_with_default_mapping() {
+    // Upstream `ZSTD_createCDict`: `compressionLevel == 0` becomes
+    // ZSTD_CLEVEL_DEFAULT, other levels are stored as given (they are
+    // clamped where parameters are derived).
+    let dict = b"createCDict-level-guard".to_vec();
     let c = ZSTD_createCDict(&dict, 0).expect("cdict");
     assert_eq!(c.compressionLevel, ZSTD_CLEVEL_DEFAULT);
-
-    // Out-of-range levels clamp to [minCLevel, maxCLevel].
-    let c_high = ZSTD_createCDict(&dict, i32::MAX).expect("cdict");
-    assert_eq!(c_high.compressionLevel, ZSTD_MAX_CLEVEL);
-
-    let c_low = ZSTD_createCDict(&dict, i32::MIN).expect("cdict");
-    assert_eq!(c_low.compressionLevel, ZSTD_minCLevel());
-
-    // Mid-range level stored as-is.
+    let c_high = ZSTD_createCDict(&dict, 1000).expect("cdict");
+    assert_eq!(c_high.compressionLevel, 1000);
     let c_mid = ZSTD_createCDict(&dict, 5).expect("cdict");
     assert_eq!(c_mid.compressionLevel, 5);
 }

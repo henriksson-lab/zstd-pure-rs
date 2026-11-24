@@ -5449,7 +5449,10 @@ mod tests {
         frame_with_window_descriptor_and_empty_block((window_log - 10) << 3)
     }
 
-    fn assert_one_shot_frame_decoders_reject_oversized_block(src: &[u8]) {
+    /// Upstream's one-shot frame loop does not bound raw/RLE block sizes by
+    /// blockSizeMax (verified against the vendored C library: both frames
+    /// decode to 1025 bytes); only the streaming path checks them.
+    fn assert_one_shot_frame_decoders_accept_oversized_block(src: &[u8], byte: u8) {
         use crate::common::xxhash::XXH64_state_t;
         use crate::decompress::zstd_decompress_block::{
             ZSTD_DCtx, ZSTD_buildDefaultSeqTables, ZSTD_decoder_entropy_rep,
@@ -5462,40 +5465,21 @@ mod tests {
         let mut dst = vec![0u8; 2048];
         let mut consumed = 0usize;
         let rc = ZSTD_decompressFrame(&mut dctx, &mut rep, &mut xxh, &mut dst, src, &mut consumed);
-        assert!(crate::common::error::ERR_isError(rc));
-        assert_eq!(
-            crate::common::error::ERR_getErrorCode(rc),
-            ErrorCode::CorruptionDetected
-        );
+        assert!(!crate::common::error::ERR_isError(rc), "rc={rc:#x}");
+        assert_eq!(rc, 1025);
+        assert!(dst[..1025].iter().all(|&b| b == byte));
+        assert_eq!(consumed, src.len());
 
-        let mut dctx = ZSTD_DCtx::new();
-        ZSTD_buildDefaultSeqTables(&mut dctx);
-        let mut rep = ZSTD_decoder_entropy_rep::default();
-        let mut xxh = XXH64_state_t::default();
-        let mut dst = vec![0u8; 2056];
-        let mut consumed = 0usize;
-        let rc = ZSTD_decompressFrame_withOpStart(
-            &mut dctx,
-            &mut rep,
-            &mut xxh,
-            &mut dst,
-            8,
-            src,
-            &mut consumed,
-        );
-        assert!(crate::common::error::ERR_isError(rc));
-        assert_eq!(
-            crate::common::error::ERR_getErrorCode(rc),
-            ErrorCode::CorruptionDetected
-        );
+        let mut out = vec![0u8; 2048];
+        assert_eq!(ZSTD_decompress(&mut out, src), 1025);
     }
 
     #[test]
-    fn one_shot_frame_decoders_reject_raw_block_larger_than_blockSizeMax() {
+    fn one_shot_frame_decoders_accept_raw_block_larger_than_blockSizeMax() {
         let raw = vec![b'A'; 1025];
         let bh = (1025u32 << 3) | 1; // lastBlock=1, bt_raw=0
         let src = small_window_frame_with_block(bh, &raw);
-        assert_one_shot_frame_decoders_reject_oversized_block(&src);
+        assert_one_shot_frame_decoders_accept_oversized_block(&src, b'A');
     }
 
     #[test]
@@ -5606,10 +5590,10 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_frame_decoders_reject_rle_block_larger_than_blockSizeMax() {
+    fn one_shot_frame_decoders_accept_rle_block_larger_than_blockSizeMax() {
         let bh = (1025u32 << 3) | (1 << 1) | 1; // lastBlock=1, bt_rle=1
         let src = small_window_frame_with_block(bh, &[b'R']);
-        assert_one_shot_frame_decoders_reject_oversized_block(&src);
+        assert_one_shot_frame_decoders_accept_oversized_block(&src, b'R');
     }
 
     #[test]

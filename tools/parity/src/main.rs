@@ -1118,7 +1118,9 @@ fn main() {
             let frame = c_compress(&cfg, &DictMode::None, Api::OneShot, &input.data).unwrap();
             let mut out = vec![0u8; input.data.len()];
             let t = Instant::now();
+            let mut best = f64::MAX;
             for _ in 0..reps {
+                let t1 = Instant::now();
                 if rest[2] == "c" {
                     unsafe {
                         let d = c::ZSTD_createDCtx();
@@ -1129,8 +1131,13 @@ fn main() {
                     let mut d = ZSTD_createDCtx();
                     ZSTD_decompressDCtx(&mut d, &mut out, &frame);
                 }
+                best = best.min(t1.elapsed().as_secs_f64());
             }
-            println!("{:.1} MB/s", (input.data.len() * reps) as f64 / t.elapsed().as_secs_f64() / 1e6);
+            println!(
+                "{:.1} MB/s average, {:.1} MB/s best",
+                (input.data.len() * reps) as f64 / t.elapsed().as_secs_f64() / 1e6,
+                input.data.len() as f64 / best / 1e6
+            );
         }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
         Some("blkdiff") => {

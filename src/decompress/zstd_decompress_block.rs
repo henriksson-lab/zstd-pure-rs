@@ -332,12 +332,13 @@ unsafe fn BIT_readBits_bmi2(
     bitD: &mut crate::common::bitstream::BIT_DStream_t,
     nbBits: u32,
 ) -> usize {
-    let v = if bitD.bitsConsumed + nbBits <= 64 {
-        let start = 64 - bitD.bitsConsumed - nbBits;
-        core::arch::x86_64::_bextr_u64(bitD.bitContainer as u64, start, nbBits) as usize
-    } else {
-        crate::common::bitstream::BIT_lookBits(bitD, nbBits)
-    };
+    // Upstream's BMI2 `BIT_lookBits`: `BIT_getMiddleBits(container,
+    // 64 - consumed - nbBits, nbBits)` = `bzhi(container >> (start & 63),
+    // nbBits)`, branchless (an overflowed stream is caught later by
+    // `BIT_endOfDStream`).
+    let start = 64u32.wrapping_sub(bitD.bitsConsumed).wrapping_sub(nbBits);
+    let v = core::arch::x86_64::_bzhi_u64((bitD.bitContainer as u64) >> (start & 63), nbBits)
+        as usize;
     crate::common::bitstream::BIT_skipBits(bitD, nbBits);
     v
 }

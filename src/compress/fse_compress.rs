@@ -576,6 +576,9 @@ pub fn FSE_writeNCount(
 pub struct FSE_CState_t {
     pub value: isize,
     pub stateLog: u32,
+    /// Upstream `symbolTT` pointer, as the u32-slot offset of the
+    /// symbol transform table inside the CTable (set by `FSE_initCState`).
+    pub symbolTT: usize,
 }
 
 /// Read the nextState u16 at logical index `i` inside a CTable.
@@ -602,6 +605,14 @@ fn ct_u16_read(ct: &[FSE_CTable], i: usize) -> u16 {
 /// SAFETY: `1 + i/2 < ct.len()`.
 #[inline(always)]
 unsafe fn ct_u16_read_unchecked(ct: &[FSE_CTable], i: usize) -> u16 {
+    // Upstream reads `stateTable[i]` as a u16 array starting 4 bytes into
+    // the CTable; on little-endian that is exactly the halves read below.
+    #[cfg(target_endian = "little")]
+    {
+        debug_assert!(1 + i / 2 < ct.len());
+        return unsafe { *(ct.as_ptr() as *const u16).add(2 + i) };
+    }
+    #[allow(unreachable_code)]
     let slot = 1 + (i / 2);
     let w = unsafe { *ct.get_unchecked(slot) };
     if i % 2 == 0 {
@@ -617,6 +628,7 @@ pub fn FSE_initCState(st: &mut FSE_CState_t, ct: &[FSE_CTable]) {
     let tableLog = ct_header_tableLog(ct);
     st.value = 1isize << tableLog;
     st.stateLog = tableLog;
+    st.symbolTT = symbolTT_offset(tableLog);
 }
 
 /// Port of `FSE_initCState2` (first-symbol init optimization).
@@ -654,10 +666,15 @@ pub fn FSE_encodeSymbol(
     ct: &[FSE_CTable],
     symbol: u32,
 ) {
-    let tableLog = st.stateLog;
     // SAFETY: see function docstring — symbol ≤ maxSymbolValue, idx is
     // in-range by FSE state-machine invariants, ct sized accordingly.
-    let tt = unsafe { symbolTT_read_unchecked(ct, tableLog, symbol as usize) };
+    let tt = unsafe {
+        let base = st.symbolTT + 2 * symbol as usize;
+        FSE_symbolCompressionTransform {
+            deltaFindState: *ct.get_unchecked(base) as i32,
+            deltaNbBits: *ct.get_unchecked(base + 1),
+        }
+    };
     let nbBitsOut = ((st.value as isize + tt.deltaNbBits as isize) >> 16) as u32;
     crate::common::bitstream::BIT_addBits(bitC, st.value as usize, nbBitsOut);
     let idx = ((st.value >> nbBitsOut) + tt.deltaFindState as isize) as usize;
@@ -698,10 +715,12 @@ fn FSE_compress_usingCTable_generic<const FAST: bool>(
     let mut state1 = FSE_CState_t {
         value: 0,
         stateLog: 0,
+        symbolTT: 0,
     };
     let mut state2 = FSE_CState_t {
         value: 0,
         stateLog: 0,
+        symbolTT: 0,
     };
 
     if srcSize % 2 == 0 {

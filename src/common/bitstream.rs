@@ -128,11 +128,8 @@ pub fn BIT_flushBits(bitC: &mut BIT_CStream_t) {
         bitC.ptr = bitC.endPtr;
     }
     bitC.bitPos &= 7;
-    if nbBytes * 8 >= CONTAINER_BITS as usize {
-        bitC.bitContainer = 0;
-    } else {
-        bitC.bitContainer >>= nbBytes * 8;
-    }
+    // bitPos < CONTAINER_BITS, so nbBytes * 8 < CONTAINER_BITS.
+    bitC.bitContainer >>= nbBytes * 8;
 }
 
 /// Port of `BIT_flushBitsFast` — unsafe variant: no endPtr cap.
@@ -153,11 +150,7 @@ pub fn BIT_flushBitsFast(bitC: &mut BIT_CStream_t) {
     }
     bitC.ptr += nbBytes;
     bitC.bitPos &= 7;
-    if nbBytes * 8 >= CONTAINER_BITS as usize {
-        bitC.bitContainer = 0;
-    } else {
-        bitC.bitContainer >>= nbBytes * 8;
-    }
+    bitC.bitContainer >>= nbBytes * 8;
 }
 
 /// Port of `BIT_closeCStream`.

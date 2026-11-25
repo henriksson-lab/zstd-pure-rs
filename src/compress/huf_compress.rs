@@ -1294,7 +1294,8 @@ pub fn HUF_flushBits(bitC: &mut HUF_CStream_t, kFast: bool) {
     let nbBytes = nbBits >> 3;
     let bitContainer = bitC.bitContainer[0] >> (HUF_BITS_IN_CONTAINER - nbBits);
     bitC.bitPos[0] &= 7;
-    crate::common::mem::MEM_writeLEST(&mut bitC.dst[bitC.ptr..], bitContainer);
+    const W: usize = core::mem::size_of::<usize>();
+    bitC.dst[bitC.ptr..bitC.ptr + W].copy_from_slice(&bitContainer.to_le_bytes());
     bitC.ptr += nbBytes;
     if !kFast && bitC.ptr > bitC.endPtr {
         bitC.ptr = bitC.endPtr;
@@ -1353,6 +1354,27 @@ pub fn HUF_compress1X_usingCTable_body_loop_specialized<
     ip: &[u8],
     srcSize: usize,
     ctable: &[HUF_CElt],
+) {
+    // Byte symbols index a 1 + 256 entry table: with a fixed-size view
+    // the per-symbol lookup needs no bounds check. (A table built for a
+    // smaller maxSymbolValue is padded; symbols above it never occur.)
+    if let Some(ct) = ctable.get(..257).and_then(|t| <&[HUF_CElt; 257]>::try_from(t).ok()) {
+        HUF_compress1X_usingCTable_body_loop_fixed::<KU, KFF, KLF>(bitC, ip, srcSize, ct);
+    } else {
+        let mut padded = [0 as HUF_CElt; 257];
+        padded[..ctable.len()].copy_from_slice(ctable);
+        HUF_compress1X_usingCTable_body_loop_fixed::<KU, KFF, KLF>(bitC, ip, srcSize, &padded);
+    }
+}
+
+/// Rust-only helper: body of `HUF_compress1X_usingCTable_body_loop_specialized`
+/// over a fixed-size CTable view.
+#[inline(always)]
+fn HUF_compress1X_usingCTable_body_loop_fixed<const KU: usize, const KFF: bool, const KLF: bool>(
+    bitC: &mut HUF_CStream_t,
+    ip: &[u8],
+    srcSize: usize,
+    ctable: &[HUF_CElt; 257],
 ) {
     let mut n = srcSize;
     let mut rem = n % KU;

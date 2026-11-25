@@ -1107,6 +1107,31 @@ fn main() {
                 }
             }
         }
+        Some("compprof") => {
+            // `compprof <level> <reps> <rust|c>`: one-shot compression of
+            // the bench input only, for profiling.
+            let rest: Vec<String> = args.collect();
+            let level: c_int = rest[0].parse().unwrap();
+            let reps: usize = rest[1].parse().unwrap();
+            let input = big_input();
+            let cfg = cfg(format!("level{level}"), &[(LEVEL, level)]);
+            let t = Instant::now();
+            let mut best = f64::MAX;
+            for _ in 0..reps {
+                let t1 = Instant::now();
+                if rest[2] == "c" {
+                    c_compress(&cfg, &DictMode::None, Api::OneShot, &input.data).unwrap();
+                } else {
+                    rs_compress(&cfg, &DictMode::None, Api::OneShot, &input.data).unwrap();
+                }
+                best = best.min(t1.elapsed().as_secs_f64());
+            }
+            println!(
+                "{:.1} MB/s average, {:.1} MB/s best",
+                (input.data.len() * reps) as f64 / t.elapsed().as_secs_f64() / 1e6,
+                input.data.len() as f64 / best / 1e6
+            );
+        }
         Some("decprof") => {
             // `decprof <level> <reps> <rust|c>`: decompress the bench input
             // only, for profiling.

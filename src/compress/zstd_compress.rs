@@ -309,7 +309,8 @@ impl Default for ZSTD_CCtx {
         Self {
             stage: ZSTD_compressionStage_e::ZSTDcs_created,
             cParamsChanged: 0,
-            bmi2: 0,
+            // Upstream `ZSTD_initCCtx`: `cctx->bmi2 = ZSTD_cpuSupportsBmi2()`.
+            bmi2: crate::common::zstd_internal::ZSTD_cpuSupportsBmi2(),
             requestedParams,
             appliedParams: ZSTD_CCtx_params::default(),
             simpleApiParams: ZSTD_CCtx_params::default(),
@@ -3699,11 +3700,17 @@ pub fn ZSTD_seqToCodes(seqStore: &mut SeqStore_t) -> i32 {
     seqStore.mlCode.resize(nbSeq, 0);
 
     let mut longOffsets = 0i32;
-    for (u, seq) in seqStore.sequences.iter().enumerate() {
+    // Iterate the four arrays together (no bounds check per store).
+    let codes = seqStore
+        .llCode
+        .iter_mut()
+        .zip(seqStore.ofCode.iter_mut())
+        .zip(seqStore.mlCode.iter_mut());
+    for (seq, ((llCode, ofCodeOut), mlCode)) in seqStore.sequences.iter().zip(codes) {
         let ofCode = ZSTD_highbit32(seq.offBase);
-        seqStore.llCode[u] = ZSTD_LLcode(seq.litLength as u32) as u8;
-        seqStore.ofCode[u] = ofCode as u8;
-        seqStore.mlCode[u] = ZSTD_MLcode(seq.mlBase as u32) as u8;
+        *llCode = ZSTD_LLcode(seq.litLength as u32) as u8;
+        *ofCodeOut = ofCode as u8;
+        *mlCode = ZSTD_MLcode(seq.mlBase as u32) as u8;
         debug_assert!(!(MEM_64bits() != 0 && ofCode >= STREAM_ACCUMULATOR_MIN()));
         if MEM_32bits() != 0 && ofCode >= STREAM_ACCUMULATOR_MIN() {
             longOffsets = 1;

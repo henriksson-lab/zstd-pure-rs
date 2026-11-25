@@ -173,6 +173,7 @@ pub fn ZSTD_fseBitCost(ctable: &[FSE_CTable], count: &[u32], max: u32) -> usize 
     let mut cstate = FSE_CState_t {
         value: 0,
         stateLog: 0,
+        symbolTT: 0,
     };
     FSE_initCState(&mut cstate, ctable);
     if ZSTD_getFSEMaxSymbolValue(ctable) < max {
@@ -409,14 +410,17 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
     let mut stateMatchLength = FSE_CState_t {
         value: 0,
         stateLog: 0,
+        symbolTT: 0,
     };
     let mut stateOffsetBits = FSE_CState_t {
         value: 0,
         stateLog: 0,
+        symbolTT: 0,
     };
     let mut stateLitLength = FSE_CState_t {
         value: 0,
         stateLog: 0,
+        symbolTT: 0,
     };
 
     // --- first symbols (the last sequence in the array) ---

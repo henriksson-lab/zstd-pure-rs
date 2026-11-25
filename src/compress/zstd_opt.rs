@@ -869,6 +869,7 @@ pub fn ZSTD_rescaleFreqs(
             let mut llstate = FSE_CState_t {
                 value: 0,
                 stateLog: 0,
+                symbolTT: 0,
             };
             FSE_initCState(&mut llstate, &symbolCosts.fse.litlengthCTable);
             for ll in 0..=MaxLL as usize {
@@ -888,6 +889,7 @@ pub fn ZSTD_rescaleFreqs(
             let mut mlstate = FSE_CState_t {
                 value: 0,
                 stateLog: 0,
+                symbolTT: 0,
             };
             FSE_initCState(&mut mlstate, &symbolCosts.fse.matchlengthCTable);
             for ml in 0..=MaxML as usize {
@@ -907,6 +909,7 @@ pub fn ZSTD_rescaleFreqs(
             let mut ofstate = FSE_CState_t {
                 value: 0,
                 stateLog: 0,
+                symbolTT: 0,
             };
             FSE_initCState(&mut ofstate, &symbolCosts.fse.offcodeCTable);
             for of in 0..=MaxOff as usize {

@@ -469,6 +469,12 @@ unsafe fn ZSTD_count_2segments_first_segment_unchecked(
 /// 8-byte-stride compare loop.
 #[inline(always)]
 pub fn ZSTD_count(buf: &[u8], in_pos: usize, match_pos: usize, in_limit: usize) -> usize {
+    if match_pos <= in_pos {
+        // SAFETY: both positions advance together, so every read at
+        // pMatch is at or before the read at pIn, which the unchecked
+        // count bounds by `min(in_limit, buf.len())`.
+        return unsafe { ZSTD_count_unchecked(buf, in_pos, match_pos, in_limit) };
+    }
     let word = core::mem::size_of::<usize>();
     let start = in_pos;
     let mut pIn = in_pos;

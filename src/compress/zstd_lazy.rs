@@ -728,8 +728,71 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
 /// `dictMode` / `rowLog`, so inlining lets LLVM constant-fold the
 /// per-byte runtime branches inside.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
 pub fn ZSTD_RowFindBestMatch(
+    ms: &mut ZSTD_MatchState_t,
+    input_buf: &[u8],
+    ext_dict_buf: Option<&[u8]>,
+    ip: usize,
+    iLimit: usize,
+    offsetPtr: &mut u32,
+    mls: u32,
+    dictMode: ZSTD_dictMode_e,
+    rowLog: u32,
+) -> usize {
+    // Upstream generates one `ZSTD_RowFindBestMatch_<dictMode>_<mls>_<rowLog>`
+    // per combination (ZSTD_FOR_EACH_DICT_MODE / _MLS_ROWLOG), each with
+    // the parameters as constants. Same here with const generics.
+    use ZSTD_dictMode_e::*;
+    macro_rules! spec {
+        ($dm:expr, $($m:literal, $r:literal);*) => {
+            match (mls, rowLog) {
+                $(($m, $r) => ZSTD_RowFindBestMatch_spec::<$m, $r, { $dm as u8 }>(
+                    ms, input_buf, ext_dict_buf, ip, iLimit, offsetPtr,
+                ),)*
+                _ => ZSTD_RowFindBestMatch_body(
+                    ms, input_buf, ext_dict_buf, ip, iLimit, offsetPtr, mls, dictMode, rowLog,
+                ),
+            }
+        };
+    }
+    macro_rules! all {
+        ($dm:expr) => {
+            spec!($dm, 4, 4; 4, 5; 4, 6; 5, 4; 5, 5; 5, 6; 6, 4; 6, 5; 6, 6)
+        };
+    }
+    match dictMode {
+        ZSTD_noDict => all!(ZSTD_noDict),
+        ZSTD_extDict => all!(ZSTD_extDict),
+        ZSTD_dictMatchState => all!(ZSTD_dictMatchState),
+        ZSTD_dedicatedDictSearch => all!(ZSTD_dedicatedDictSearch),
+    }
+}
+
+/// Rust-only helper: one specialization of `ZSTD_RowFindBestMatch`
+/// (upstream `ZSTD_RowFindBestMatch_<dictMode>_<mls>_<rowLog>`).
+#[inline(never)]
+fn ZSTD_RowFindBestMatch_spec<const MLS: u32, const ROWLOG: u32, const DM: u8>(
+    ms: &mut ZSTD_MatchState_t,
+    input_buf: &[u8],
+    ext_dict_buf: Option<&[u8]>,
+    ip: usize,
+    iLimit: usize,
+    offsetPtr: &mut u32,
+) -> usize {
+    let dictMode = match DM {
+        0 => ZSTD_dictMode_e::ZSTD_noDict,
+        1 => ZSTD_dictMode_e::ZSTD_extDict,
+        2 => ZSTD_dictMode_e::ZSTD_dictMatchState,
+        _ => ZSTD_dictMode_e::ZSTD_dedicatedDictSearch,
+    };
+    ZSTD_RowFindBestMatch_body(ms, input_buf, ext_dict_buf, ip, iLimit, offsetPtr, MLS, dictMode, ROWLOG)
+}
+
+/// Rust-only helper: body of `ZSTD_RowFindBestMatch` (upstream's
+/// `FORCE_INLINE_TEMPLATE ZSTD_RowFindBestMatch`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn ZSTD_RowFindBestMatch_body(
     ms: &mut ZSTD_MatchState_t,
     input_buf: &[u8],
     ext_dict_buf: Option<&[u8]>,
@@ -1125,19 +1188,21 @@ pub fn ZSTD_searchMax(
     dictMode: ZSTD_dictMode_e,
 ) -> usize {
     match searchMethod {
-        searchMethod_e::search_hashChain => ZSTD_HcFindBestMatch(
-            ms,
-            input_buf,
-            ext_dict_buf.unwrap_or(&[]),
-            ip,
-            iend,
-            offsetPtr,
-            mls,
-            dictMode,
-        ),
+        searchMethod_e::search_hashChain => {
+            ZSTD_FindBestMatch_select::<false>(
+                ms,
+                input_buf,
+                ext_dict_buf.unwrap_or(&[]),
+                ip,
+                iend,
+                offsetPtr,
+                mls,
+                dictMode,
+            )
+        }
         searchMethod_e::search_binaryTree => match dictMode {
             ZSTD_dictMode_e::ZSTD_dedicatedDictSearch => 0,
-            _ => ZSTD_BtFindBestMatch(
+            _ => ZSTD_FindBestMatch_select::<true>(
                 ms,
                 input_buf,
                 ext_dict_buf.unwrap_or(&[]),
@@ -1159,6 +1224,82 @@ pub fn ZSTD_searchMax(
             dictMode,
             rowLog,
         ),
+    }
+}
+
+/// Rust-only helper: upstream's `ZSTD_SWITCH_MLS` over the generated
+/// `ZSTD_BtFindBestMatch_<dictMode>_<mls>` / `ZSTD_HcFindBestMatch_<dictMode>_<mls>`
+/// functions (`GEN_ZSTD_BT_SEARCH_FN`, `GEN_ZSTD_HC_SEARCH_FN`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn ZSTD_FindBestMatch_select<const BT: bool>(
+    ms: &mut ZSTD_MatchState_t,
+    src: &[u8],
+    dictBase: &[u8],
+    ip: usize,
+    iLimit: usize,
+    offsetPtr: &mut u32,
+    mls: u32,
+    dictMode: ZSTD_dictMode_e,
+) -> usize {
+    macro_rules! by_mls {
+        ($dm:literal) => {
+            match mls {
+                4 => ZSTD_FindBestMatch_spec::<BT, $dm, 4>(ms, src, dictBase, ip, iLimit, offsetPtr),
+                5 => ZSTD_FindBestMatch_spec::<BT, $dm, 5>(ms, src, dictBase, ip, iLimit, offsetPtr),
+                6 => ZSTD_FindBestMatch_spec::<BT, $dm, 6>(ms, src, dictBase, ip, iLimit, offsetPtr),
+                _ => ZSTD_FindBestMatch_spec_dyn::<BT>(
+                    ms, src, dictBase, ip, iLimit, offsetPtr, mls, dictMode,
+                ),
+            }
+        };
+    }
+    match dictMode {
+        ZSTD_dictMode_e::ZSTD_noDict => by_mls!(0),
+        ZSTD_dictMode_e::ZSTD_extDict => by_mls!(1),
+        ZSTD_dictMode_e::ZSTD_dictMatchState => by_mls!(2),
+        ZSTD_dictMode_e::ZSTD_dedicatedDictSearch => by_mls!(3),
+    }
+}
+
+#[inline(never)]
+fn ZSTD_FindBestMatch_spec<const BT: bool, const DM: u8, const MLS: u32>(
+    ms: &mut ZSTD_MatchState_t,
+    src: &[u8],
+    dictBase: &[u8],
+    ip: usize,
+    iLimit: usize,
+    offsetPtr: &mut u32,
+) -> usize {
+    let dictMode = match DM {
+        0 => ZSTD_dictMode_e::ZSTD_noDict,
+        1 => ZSTD_dictMode_e::ZSTD_extDict,
+        2 => ZSTD_dictMode_e::ZSTD_dictMatchState,
+        _ => ZSTD_dictMode_e::ZSTD_dedicatedDictSearch,
+    };
+    if BT {
+        ZSTD_BtFindBestMatch(ms, src, dictBase, ip, iLimit, offsetPtr, MLS, dictMode)
+    } else {
+        ZSTD_HcFindBestMatch(ms, src, dictBase, ip, iLimit, offsetPtr, MLS, dictMode)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn ZSTD_FindBestMatch_spec_dyn<const BT: bool>(
+    ms: &mut ZSTD_MatchState_t,
+    src: &[u8],
+    dictBase: &[u8],
+    ip: usize,
+    iLimit: usize,
+    offsetPtr: &mut u32,
+    mls: u32,
+    dictMode: ZSTD_dictMode_e,
+) -> usize {
+    if BT {
+        ZSTD_BtFindBestMatch(ms, src, dictBase, ip, iLimit, offsetPtr, mls, dictMode)
+    } else {
+        ZSTD_HcFindBestMatch(ms, src, dictBase, ip, iLimit, offsetPtr, mls, dictMode)
     }
 }
 
@@ -1221,7 +1362,7 @@ pub fn ZSTD_insertAndFindFirstIndex_internal(
 /// match length (in bytes) and fills `offBase_out` with the chosen
 /// match's offBase. Returns 0 if no match ≥ 4 bytes was found.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline(always)]
 pub fn ZSTD_HcFindBestMatch_noDict(
     ms: &mut ZSTD_MatchState_t,
     src: &[u8],
@@ -1296,6 +1437,7 @@ pub fn ZSTD_HcFindBestMatch_noDict(
 /// `dedicatedDictSearch`); the `noDict` fast path is split out into
 /// `ZSTD_HcFindBestMatch_noDict`.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn ZSTD_HcFindBestMatch(
     ms: &mut ZSTD_MatchState_t,
     src: &[u8],
@@ -3266,6 +3408,7 @@ pub fn ZSTD_DUBT_findBetterDictMatch(
 /// against the attached dictionary tree. Writes the chosen offset
 /// code to `*offBasePtr` and returns the match length.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn ZSTD_DUBT_findBestMatch(
     ms: &mut ZSTD_MatchState_t,
     src: &[u8],
@@ -3339,20 +3482,27 @@ pub fn ZSTD_DUBT_findBestMatch(
     let mut matchEndIdx = curr.wrapping_add(9);
     let mut bestLength = 0usize;
 
-    matchIndex = ms.hashTable[h];
-    ms.hashTable[h] = curr;
+    // Upstream: `U32* const bt = ms->chainTable` etc. as locals (the
+    // tables are not reloaded through `ms` after each store).
+    let base_offset = ms.window.base_offset;
+    let dictLimit = ms.window.dictLimit;
+    let dictBase_offset = ms.window.dictBase_offset;
+    let hashTable = &mut ms.hashTable[..];
+    let bt = &mut ms.chainTable[..];
+    matchIndex = hashTable[h];
+    hashTable[h] = curr;
 
     while nbCompares > 0 && matchIndex > windowLow {
         let nextPtr = (2 * (matchIndex & btMask)) as usize;
         let mut matchLength = commonLengthSmaller.min(commonLengthLarger);
         if dictMode != ZSTD_dictMode_e::ZSTD_extDict
-            || matchIndex.wrapping_add(matchLength as u32) >= ms.window.dictLimit
+            || matchIndex.wrapping_add(matchLength as u32) >= dictLimit
         {
-            let match_pos = matchIndex.wrapping_sub(ms.window.base_offset) as usize;
+            let match_pos = matchIndex.wrapping_sub(base_offset) as usize;
             matchLength += ZSTD_count(src, ip + matchLength, match_pos + matchLength, iLimit);
         } else {
-            let prefixStart = ms.window.dictLimit.wrapping_sub(ms.window.base_offset) as usize;
-            let dict_pos = matchIndex.wrapping_sub(ms.window.dictBase_offset) as usize;
+            let prefixStart = dictLimit.wrapping_sub(base_offset) as usize;
+            let dict_pos = matchIndex.wrapping_sub(dictBase_offset) as usize;
             matchLength += ZSTD_count_2segments(
                 src,
                 ip + matchLength,
@@ -3384,22 +3534,22 @@ pub fn ZSTD_DUBT_findBestMatch(
         }
 
         let match_byte = if dictMode == ZSTD_dictMode_e::ZSTD_extDict
-            && matchIndex.wrapping_add(matchLength as u32) < ms.window.dictLimit
+            && matchIndex.wrapping_add(matchLength as u32) < dictLimit
         {
             let dict_pos = matchIndex
-                .wrapping_sub(ms.window.dictBase_offset)
+                .wrapping_sub(dictBase_offset)
                 .wrapping_add(matchLength as u32) as usize;
             dictBase[dict_pos]
         } else {
             let match_pos = matchIndex
                 .wrapping_add(matchLength as u32)
-                .wrapping_sub(ms.window.base_offset) as usize;
+                .wrapping_sub(base_offset) as usize;
             src[match_pos]
         };
 
         if match_byte < src[ip + matchLength] {
             if let Some(slot) = smaller_slot {
-                ms.chainTable[slot] = matchIndex;
+                bt[slot] = matchIndex;
             }
             commonLengthSmaller = matchLength;
             if matchIndex <= btLow {
@@ -3407,10 +3557,10 @@ pub fn ZSTD_DUBT_findBestMatch(
                 break;
             }
             smaller_slot = Some(nextPtr + 1);
-            matchIndex = ms.chainTable[nextPtr + 1];
+            matchIndex = bt[nextPtr + 1];
         } else {
             if let Some(slot) = larger_slot {
-                ms.chainTable[slot] = matchIndex;
+                bt[slot] = matchIndex;
             }
             commonLengthLarger = matchLength;
             if matchIndex <= btLow {
@@ -3418,17 +3568,17 @@ pub fn ZSTD_DUBT_findBestMatch(
                 break;
             }
             larger_slot = Some(nextPtr);
-            matchIndex = ms.chainTable[nextPtr];
+            matchIndex = bt[nextPtr];
         }
 
         nbCompares -= 1;
     }
 
     if let Some(slot) = smaller_slot {
-        ms.chainTable[slot] = 0;
+        bt[slot] = 0;
     }
     if let Some(slot) = larger_slot {
-        ms.chainTable[slot] = 0;
+        bt[slot] = 0;
     }
 
     if dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState && nbCompares > 0 {
@@ -3460,6 +3610,7 @@ pub fn ZSTD_DUBT_findBestMatch(
 /// binary tree up to `ip` via `ZSTD_updateDUBT`, then defers to
 /// `ZSTD_DUBT_findBestMatch` for the actual search.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn ZSTD_BtFindBestMatch(
     ms: &mut ZSTD_MatchState_t,
     src: &[u8],
@@ -3509,6 +3660,7 @@ pub fn ZSTD_compressBlock_btlazy2(
 ///
 /// `buf` is the window buffer, `target` is the absolute index to
 /// fill up to.
+#[inline(always)]
 pub fn ZSTD_updateDUBT(ms: &mut ZSTD_MatchState_t, buf: &[u8], target: u32, mls: u32) {
     use crate::compress::match_state::ZSTD_DUBT_UNSORTED_MARK;
     let base_off = ms.window.base_offset;
@@ -3560,6 +3712,7 @@ pub fn ZSTD_updateDUBT(ms: &mut ZSTD_MatchState_t, buf: &[u8], target: u32, mls:
 ///   - `iend_pos`: end offset of input (clamp for `ZSTD_count`)
 ///   - `nbCompares`, `btLow`: caller-supplied search limits
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn ZSTD_insertDUBT1(
     ms: &mut ZSTD_MatchState_t,
     buf: &[u8],
@@ -3604,6 +3757,7 @@ pub fn ZSTD_insertDUBT1(
         windowValid
     };
 
+    let bt = &mut ms.chainTable[..];
     debug_assert!(curr >= btLow);
 
     while nbCompares > 0 && matchIndex > windowLow {
@@ -3671,7 +3825,7 @@ pub fn ZSTD_insertDUBT1(
 
         if match_byte < ip_buf[ip_pos + matchLength] {
             if let Some(s) = smaller_slot {
-                ms.chainTable[s] = matchIndex;
+                bt[s] = matchIndex;
             }
             commonLengthSmaller = matchLength;
             if matchIndex <= btLow {
@@ -3679,10 +3833,10 @@ pub fn ZSTD_insertDUBT1(
                 break;
             }
             smaller_slot = Some(nextBase + 1);
-            matchIndex = ms.chainTable[nextBase + 1];
+            matchIndex = bt[nextBase + 1];
         } else {
             if let Some(l) = larger_slot {
-                ms.chainTable[l] = matchIndex;
+                bt[l] = matchIndex;
             }
             commonLengthLarger = matchLength;
             if matchIndex <= btLow {
@@ -3690,17 +3844,17 @@ pub fn ZSTD_insertDUBT1(
                 break;
             }
             larger_slot = Some(nextBase);
-            matchIndex = ms.chainTable[nextBase];
+            matchIndex = bt[nextBase];
         }
 
         nbCompares -= 1;
     }
 
     if let Some(s) = smaller_slot {
-        ms.chainTable[s] = 0;
+        bt[s] = 0;
     }
     if let Some(l) = larger_slot {
-        ms.chainTable[l] = 0;
+        bt[l] = 0;
     }
 }
 

@@ -89,10 +89,13 @@ pub enum ZSTD_OptPrice_e {
 ///
 #[derive(Debug, Clone)]
 pub struct optState_t {
-    pub litFreq: Vec<u32>,
-    pub litLengthFreq: Vec<u32>,
-    pub matchLengthFreq: Vec<u32>,
-    pub offCodeFreq: Vec<u32>,
+    // Fixed-size tables held in the state (upstream: pointers into the
+    // CCtx workspace). Inline arrays need no pointer reload after stores
+    // into the price table.
+    pub litFreq: [u32; (MaxLit + 1) as usize],
+    pub litLengthFreq: [u32; (MaxLL + 1) as usize],
+    pub matchLengthFreq: [u32; (MaxML + 1) as usize],
+    pub offCodeFreq: [u32; (MaxOff + 1) as usize],
     pub matchTable: Vec<ZSTD_match_t>,
     pub priceTable: Vec<ZSTD_optimal_t>,
 
@@ -111,10 +114,10 @@ pub struct optState_t {
 impl Default for optState_t {
     fn default() -> Self {
         Self {
-            litFreq: vec![0u32; (MaxLit + 1) as usize],
-            litLengthFreq: vec![0u32; (MaxLL + 1) as usize],
-            matchLengthFreq: vec![0u32; (MaxML + 1) as usize],
-            offCodeFreq: vec![0u32; (MaxOff + 1) as usize],
+            litFreq: [0u32; (MaxLit + 1) as usize],
+            litLengthFreq: [0u32; (MaxLL + 1) as usize],
+            matchLengthFreq: [0u32; (MaxML + 1) as usize],
+            offCodeFreq: [0u32; (MaxOff + 1) as usize],
             matchTable: vec![ZSTD_match_t::default(); ZSTD_OPT_SIZE],
             priceTable: vec![ZSTD_optimal_t::default(); ZSTD_OPT_SIZE],
             litSum: 0,
@@ -429,6 +432,7 @@ pub fn ZSTD_updateStats(
 ///
 /// Upstream asserts the table always lives in the contiguous prefix
 /// (never extDict); the Rust port inherits that invariant.
+#[inline(always)]
 pub fn ZSTD_insertAndFindFirstIndexHash3(
     ms: &mut ZSTD_MatchState_t,
     nextToUpdate3: &mut u32,
@@ -629,6 +633,7 @@ pub fn listStats(table: &[u32], lastEltID: i32) -> usize {
 ///
 /// Supports both the regular prefix tree and the ext-dict two-segment
 /// match-counting path.
+#[inline(always)]
 pub fn ZSTD_insertBt1(
     ms: &mut ZSTD_MatchState_t,
     buf: &[u8],
@@ -667,9 +672,11 @@ pub fn ZSTD_insertBt1(
     let dictEnd = dict.len();
     let dictBaseOffset = ms.window.dictBase_offset;
 
+    let hashTable = &mut ms.hashTable[..];
+    let bt = &mut ms.chainTable[..];
     // Update hash table to point at `curr`.
-    let mut matchIndex = ms.hashTable[h];
-    ms.hashTable[h] = curr;
+    let mut matchIndex = hashTable[h];
+    hashTable[h] = curr;
 
     debug_assert!(windowLow > 0);
     while nbCompares > 0 && matchIndex >= windowLow && matchIndex < curr {
@@ -681,14 +688,14 @@ pub fn ZSTD_insertBt1(
         // length reaches the prefix (`matchIndex` itself may be in the
         // extDict, below `base`): compute that position from the index
         // (32-bit wrapping, as the window's index arithmetic).
-        let mut match_pos = matchIndex.wrapping_sub(ms.window.base_offset) as usize;
+        let mut match_pos = matchIndex.wrapping_sub(base_off) as usize;
         if !extDict || matchIndex.wrapping_add(matchLength as u32) >= dictLimit {
             matchLength += ZSTD_count(
                 buf,
                 ip_pos + matchLength,
                 matchIndex
                     .wrapping_add(matchLength as u32)
-                    .wrapping_sub(ms.window.base_offset) as usize,
+                    .wrapping_sub(base_off) as usize,
                 iend_pos,
             );
         } else {
@@ -723,7 +730,7 @@ pub fn ZSTD_insertBt1(
             if nextIndex < dictLimit {
                 dict[nextIndex.saturating_sub(dictBaseOffset) as usize]
             } else {
-                buf[nextIndex.wrapping_sub(ms.window.base_offset) as usize]
+                buf[nextIndex.wrapping_sub(base_off) as usize]
             }
         } else {
             buf[match_pos + matchLength]
@@ -731,7 +738,7 @@ pub fn ZSTD_insertBt1(
         if match_byte < buf[ip_pos + matchLength] {
             // match is smaller than current
             if let Some(s) = smaller_slot {
-                ms.chainTable[s] = matchIndex;
+                bt[s] = matchIndex;
             }
             commonLengthSmaller = matchLength;
             if matchIndex <= btLow {
@@ -739,11 +746,11 @@ pub fn ZSTD_insertBt1(
                 break;
             }
             smaller_slot = Some(next_base + 1);
-            matchIndex = ms.chainTable[next_base + 1];
+            matchIndex = bt[next_base + 1];
         } else {
             // match is larger than current
             if let Some(l) = larger_slot {
-                ms.chainTable[l] = matchIndex;
+                bt[l] = matchIndex;
             }
             commonLengthLarger = matchLength;
             if matchIndex <= btLow {
@@ -751,7 +758,7 @@ pub fn ZSTD_insertBt1(
                 break;
             }
             larger_slot = Some(next_base);
-            matchIndex = ms.chainTable[next_base];
+            matchIndex = bt[next_base];
         }
 
         nbCompares -= 1;
@@ -759,10 +766,10 @@ pub fn ZSTD_insertBt1(
 
     // Nullify open ends.
     if let Some(s) = smaller_slot {
-        ms.chainTable[s] = 0;
+        bt[s] = 0;
     }
     if let Some(l) = larger_slot {
-        ms.chainTable[l] = 0;
+        bt[l] = 0;
     }
 
     let positions = if bestLength > 384 {
@@ -968,6 +975,7 @@ pub fn ZSTD_rescaleFreqs(
 /// length order — the tree walk discovers them that way). Returns
 /// the number of matches written.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn ZSTD_insertBtAndGetAllMatches(
     matches: &mut [ZSTD_match_t],
     ms: &mut ZSTD_MatchState_t,
@@ -1198,8 +1206,10 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     }
 
     // ---- 3. Binary-tree walk ----
-    let mut matchIndex = ms.hashTable[h];
-    ms.hashTable[h] = curr;
+    let hashTable = &mut ms.hashTable[..];
+    let bt = &mut ms.chainTable[..];
+    let mut matchIndex = hashTable[h];
+    hashTable[h] = curr;
 
     while nbCompares > 0 && matchIndex >= matchLow && matchIndex < curr {
         let nextBase = (2 * (matchIndex & btMask)) as usize;
@@ -1208,7 +1218,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
 
         // See ZSTD_insertBt1: `base + matchIndex + matchLength` once the
         // common length reaches the prefix.
-        let mut match_pos = matchIndex.wrapping_sub(ms.window.base_offset) as usize;
+        let mut match_pos = matchIndex.wrapping_sub(base_off) as usize;
         if dictMode == ZSTD_dictMode_e::ZSTD_noDict
             || dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState
             || matchIndex.wrapping_add(matchLength as u32) >= dictLimit
@@ -1218,7 +1228,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
                 ip_pos + matchLength,
                 matchIndex
                     .wrapping_add(matchLength as u32)
-                    .wrapping_sub(ms.window.base_offset) as usize,
+                    .wrapping_sub(base_off) as usize,
                 ilimit_pos,
             );
         } else {
@@ -1255,14 +1265,14 @@ pub fn ZSTD_insertBtAndGetAllMatches(
             if nextIndex < dictLimit {
                 extDict()[nextIndex.saturating_sub(dictBaseOffset) as usize]
             } else {
-                buf[nextIndex.wrapping_sub(ms.window.base_offset) as usize]
+                buf[nextIndex.wrapping_sub(base_off) as usize]
             }
         } else {
             buf[match_pos + matchLength]
         };
         if matchByte < buf[ip_pos + matchLength] {
             if let Some(s) = smaller_slot {
-                ms.chainTable[s] = matchIndex;
+                bt[s] = matchIndex;
             }
             commonLengthSmaller = matchLength;
             if matchIndex <= btLow {
@@ -1270,10 +1280,10 @@ pub fn ZSTD_insertBtAndGetAllMatches(
                 break;
             }
             smaller_slot = Some(nextBase + 1);
-            matchIndex = ms.chainTable[nextBase + 1];
+            matchIndex = bt[nextBase + 1];
         } else {
             if let Some(l) = larger_slot {
-                ms.chainTable[l] = matchIndex;
+                bt[l] = matchIndex;
             }
             commonLengthLarger = matchLength;
             if matchIndex <= btLow {
@@ -1281,16 +1291,16 @@ pub fn ZSTD_insertBtAndGetAllMatches(
                 break;
             }
             larger_slot = Some(nextBase);
-            matchIndex = ms.chainTable[nextBase];
+            matchIndex = bt[nextBase];
         }
         nbCompares -= 1;
     }
 
     if let Some(s) = smaller_slot {
-        ms.chainTable[s] = 0;
+        bt[s] = 0;
     }
     if let Some(l) = larger_slot {
-        ms.chainTable[l] = 0;
+        bt[l] = 0;
     }
 
     if dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState && nbCompares > 0 {
@@ -1372,6 +1382,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
 /// `ZSTD_insertBtAndGetAllMatches_prefixOnly`. Returns the match
 /// count (0 when `ip_abs` is already covered by prior tree updates).
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn ZSTD_btGetAllMatches_internal(
     matches: &mut [ZSTD_match_t],
     ms: &mut ZSTD_MatchState_t,
@@ -1435,6 +1446,78 @@ pub fn ZSTD_btGetAllMatches_noDict(
         lengthToBeat,
         ZSTD_dictMode_e::ZSTD_noDict,
         mls,
+    )
+}
+
+/// Port of `ZSTD_selectBtGetAllMatches` + the
+/// `ZSTD_btGetAllMatches_<dictMode>_<mls>` functions it selects from
+/// (`GEN_ZSTD_BT_GET_ALL_MATCHES`): one copy of the force-inlined
+/// `ZSTD_btGetAllMatches_internal` per (dictMode, mls). Upstream returns a
+/// function pointer; here the call dispatches directly.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn ZSTD_selectBtGetAllMatches(
+    matches: &mut [ZSTD_match_t],
+    ms: &mut ZSTD_MatchState_t,
+    nextToUpdate3: &mut u32,
+    buf: &[u8],
+    dictBase: &[u8],
+    ip_abs: u32,
+    ihigh_pos: usize,
+    rep: &[u32; ZSTD_REP_NUM],
+    ll0: u32,
+    lengthToBeat: u32,
+    dictMode: ZSTD_dictMode_e,
+    mls: u32,
+) -> u32 {
+    macro_rules! go {
+        ($dm:literal, $mls:literal) => {
+            ZSTD_btGetAllMatches_spec::<$dm, $mls>(
+                matches, ms, nextToUpdate3, buf, dictBase, ip_abs, ihigh_pos, rep, ll0,
+                lengthToBeat,
+            )
+        };
+    }
+    macro_rules! by_mls {
+        ($dm:literal) => {
+            match mls.clamp(3, 6) {
+                3 => go!($dm, 3),
+                4 => go!($dm, 4),
+                5 => go!($dm, 5),
+                _ => go!($dm, 6),
+            }
+        };
+    }
+    match dictMode {
+        ZSTD_dictMode_e::ZSTD_noDict => by_mls!(0),
+        ZSTD_dictMode_e::ZSTD_extDict => by_mls!(1),
+        _ => by_mls!(2),
+    }
+}
+
+/// Rust-only helper: one `ZSTD_btGetAllMatches_<dictMode>_<mls>`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn ZSTD_btGetAllMatches_spec<const DM: u8, const MLS: u32>(
+    matches: &mut [ZSTD_match_t],
+    ms: &mut ZSTD_MatchState_t,
+    nextToUpdate3: &mut u32,
+    buf: &[u8],
+    dictBase: &[u8],
+    ip_abs: u32,
+    ihigh_pos: usize,
+    rep: &[u32; ZSTD_REP_NUM],
+    ll0: u32,
+    lengthToBeat: u32,
+) -> u32 {
+    let dictMode = match DM {
+        0 => ZSTD_dictMode_e::ZSTD_noDict,
+        1 => ZSTD_dictMode_e::ZSTD_extDict,
+        _ => ZSTD_dictMode_e::ZSTD_dictMatchState,
+    };
+    ZSTD_btGetAllMatches_internal(
+        matches, ms, nextToUpdate3, buf, dictBase, ip_abs, ihigh_pos, rep, ll0, lengthToBeat,
+        dictMode, MLS,
     )
 }
 
@@ -1533,6 +1616,7 @@ pub fn GEN_ZSTD_BT_GET_ALL_MATCHES() {
 ///
 /// `buf` spans the window; `iend_pos` is the end offset used for
 /// match-length counting (`ZSTD_count` clamps at it).
+#[inline(always)]
 pub fn ZSTD_updateTree_internal(
     ms: &mut ZSTD_MatchState_t,
     buf: &[u8],
@@ -1590,6 +1674,7 @@ fn LL_INCPRICE(litLength: u32, optPtr: &optState_t, optLevel: i32) -> i32 {
 /// window blocks. `src_pos..src_end` is the block being parsed, while
 /// `window_buf` can include prefix history before `src_pos`.
 #[allow(clippy::too_many_lines)]
+#[inline(always)]
 fn ZSTD_compressBlock_opt_generic(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut crate::compress::seq_store::SeqStore_t,
@@ -1647,7 +1732,7 @@ fn ZSTD_compressBlock_opt_generic(
         let litlen = (ip - anchor) as u32;
         let ll0 = u32::from(litlen == 0);
         let ip_abs = base_off.wrapping_add(src_pos.wrapping_add(ip) as u32);
-        let mut nbMatches = ZSTD_btGetAllMatches_internal(
+        let mut nbMatches = ZSTD_selectBtGetAllMatches(
             &mut optState.matchTable,
             ms,
             &mut nextToUpdate3,
@@ -1807,7 +1892,7 @@ fn ZSTD_compressBlock_opt_generic(
             let previousPrice = optState.priceTable[cur as usize].price;
             let basePrice = previousPrice + LL_PRICE(0, optState, optLevel);
             let inr_abs = base_off.wrapping_add(src_pos.wrapping_add(inr) as u32);
-            let mut nbMatches = ZSTD_btGetAllMatches_internal(
+            let mut nbMatches = ZSTD_selectBtGetAllMatches(
                 &mut optState.matchTable,
                 ms,
                 &mut nextToUpdate3,

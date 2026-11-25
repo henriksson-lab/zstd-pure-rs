@@ -6864,10 +6864,10 @@ fn ZSTD_sizeof_matchState_allocated(ms: &crate::compress::match_state::ZSTD_Matc
 }
 
 fn ZSTD_sizeof_optState_allocated(opt: &crate::compress::zstd_opt::optState_t) -> usize {
-    opt.litFreq.capacity() * core::mem::size_of::<u32>()
-        + opt.litLengthFreq.capacity() * core::mem::size_of::<u32>()
-        + opt.matchLengthFreq.capacity() * core::mem::size_of::<u32>()
-        + opt.offCodeFreq.capacity() * core::mem::size_of::<u32>()
+    opt.litFreq.len() * core::mem::size_of::<u32>()
+        + opt.litLengthFreq.len() * core::mem::size_of::<u32>()
+        + opt.matchLengthFreq.len() * core::mem::size_of::<u32>()
+        + opt.offCodeFreq.len() * core::mem::size_of::<u32>()
         + opt.matchTable.capacity()
             * core::mem::size_of::<crate::compress::zstd_opt::ZSTD_match_t>()
         + opt.priceTable.capacity()

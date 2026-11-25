@@ -431,9 +431,9 @@ pub fn HUF_fillDTableX2ForWeight(
     for sym_byte in sortedList.iter().take(end).skip(begin) {
         let sym = *sym_byte as u32;
         let delt = HUF_buildDEltX2U32(sym, nbBits, baseSeq as u32, level);
-        for j in 0..length as usize {
-            dtable[1 + pos + j] = delt;
-        }
+        // Upstream switches on `length` to store 2 entries per 8-byte
+        // write; one slice fill does the same.
+        dtable[1 + pos..1 + pos + length as usize].fill(delt);
         pos += length as usize;
     }
 }
@@ -460,9 +460,8 @@ pub fn HUF_fillDTableX2Level2(
         let length = 1u32 << ((targetLog - consumedBits) & 0x1F);
         let delt = HUF_buildDEltX2U32(baseSeq as u32, consumedBits, 0, 1);
         let skipSize = rankVal[minWeight as usize] as usize;
-        for i in 0..skipSize.min(length as usize) {
-            dtable[1 + dtable_start + i] = delt;
-        }
+        let n = skipSize.min(length as usize);
+        dtable[1 + dtable_start..1 + dtable_start + n].fill(delt);
     }
 
     // Fill the remaining positions, grouped by second-level weight.
@@ -1402,7 +1401,7 @@ fn HUF_decompress4X1_usingDTable_internal_fast_impl(
         Err(err) => return err,
     };
 
-    HUF_decompress4X1_usingDTable_internal_fast_c_loop_impl(&mut args, dst, cSrc, dtable);
+    HUF_decompress4X1_usingDTable_internal_fast_c_loop_dispatch(&mut args, dst, cSrc, dtable);
 
     if args.ip.iter().any(|&ip| ip < args.ilowest) || args.op[3] > args.oend {
         return ERROR(ErrorCode::CorruptionDetected);
@@ -1433,10 +1432,47 @@ fn HUF_decompress4X1_usingDTable_internal_fast_impl(
     dst.len()
 }
 
+/// Rust-only helper: upstream compiles the fast loops with
+/// `HUF_FAST_BMI2_ATTRS` (BMI2 target attribute; they are only called
+/// when the CPU has BMI2). Runs the BMI2-compiled copy when available.
+#[inline]
+fn HUF_decompress4X1_usingDTable_internal_fast_c_loop_dispatch(
+    args: &mut HUF_DecompressFastArgs,
+    dst: &mut [u8],
+    cSrc: &[u8],
+    dtable: &[HUF_DTable],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2")
+            && std::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: the CPU supports the enabled target features.
+            return unsafe {
+                HUF_decompress4X1_usingDTable_internal_fast_c_loop_bmi2(args, dst, cSrc, dtable)
+            };
+        }
+    }
+    HUF_decompress4X1_usingDTable_internal_fast_c_loop_impl(args, dst, cSrc, dtable)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi1,bmi2,lzcnt")]
+unsafe fn HUF_decompress4X1_usingDTable_internal_fast_c_loop_bmi2(
+    args: &mut HUF_DecompressFastArgs,
+    dst: &mut [u8],
+    cSrc: &[u8],
+    dtable: &[HUF_DTable],
+) {
+    HUF_decompress4X1_usingDTable_internal_fast_c_loop_impl(args, dst, cSrc, dtable)
+}
+
 /// Rust-only helper: portable C-style fast loop for
 /// `HUF_decompress4X1_usingDTable_internal_fast`. Steps four streams in
 /// parallel, decoding five symbols per stream per iteration while
 /// margin is available in each output segment.
+#[inline(always)]
 fn HUF_decompress4X1_usingDTable_internal_fast_c_loop_impl(
     args: &mut HUF_DecompressFastArgs,
     dst: &mut [u8],
@@ -1461,11 +1497,16 @@ fn HUF_decompress4X1_usingDTable_internal_fast_c_loop_impl(
             break;
         }
 
+        // tableLog 11: `bits >> 53` < 2048, two X1 entries per slot.
+        let Some(dt) = dtable.get(1..1 + 1024).and_then(|t| <&[HUF_DTable; 1024]>::try_from(t).ok()) else {
+            break;
+        };
         while op[3] < olimit {
             for symbol in 0..5 {
                 for stream in 0..4 {
                     let index = (bits[stream] >> 53) as usize;
-                    let entry = HUF_DEltX1_pack(read_entry(dtable, index));
+                    let slot = dt[index >> 1];
+                    let entry = (slot >> ((index & 1) << 4)) as u16;
                     bits[stream] <<= (entry & 0x3f) as u32;
                     dst[op[stream] + symbol] = (entry >> 8) as u8;
                 }
@@ -2118,7 +2159,7 @@ fn HUF_decompress4X2_usingDTable_internal_fast_impl(
         Err(err) => return err,
     };
 
-    HUF_decompress4X2_usingDTable_internal_fast_c_loop_impl(&mut args, dst, cSrc, dtable);
+    HUF_decompress4X2_usingDTable_internal_fast_c_loop_dispatch(&mut args, dst, cSrc, dtable);
 
     if args.ip.iter().any(|&ip| ip < args.ilowest) || args.op[3] > args.oend {
         return ERROR(ErrorCode::CorruptionDetected);
@@ -2149,10 +2190,47 @@ fn HUF_decompress4X2_usingDTable_internal_fast_impl(
     dst.len()
 }
 
+/// Rust-only helper: upstream compiles the fast loops with
+/// `HUF_FAST_BMI2_ATTRS` (BMI2 target attribute; they are only called
+/// when the CPU has BMI2). Runs the BMI2-compiled copy when available.
+#[inline]
+fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_dispatch(
+    args: &mut HUF_DecompressFastArgs,
+    dst: &mut [u8],
+    cSrc: &[u8],
+    dtable: &[HUF_DTable],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2")
+            && std::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: the CPU supports the enabled target features.
+            return unsafe {
+                HUF_decompress4X2_usingDTable_internal_fast_c_loop_bmi2(args, dst, cSrc, dtable)
+            };
+        }
+    }
+    HUF_decompress4X2_usingDTable_internal_fast_c_loop_impl(args, dst, cSrc, dtable)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi1,bmi2,lzcnt")]
+unsafe fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_bmi2(
+    args: &mut HUF_DecompressFastArgs,
+    dst: &mut [u8],
+    cSrc: &[u8],
+    dtable: &[HUF_DTable],
+) {
+    HUF_decompress4X2_usingDTable_internal_fast_c_loop_impl(args, dst, cSrc, dtable)
+}
+
 /// Rust-only helper: portable C-style fast loop for
 /// `HUF_decompress4X2_usingDTable_internal_fast`. Decodes X2 symbols
 /// from four streams in parallel; each output slot may absorb 1 or 2
 /// bytes per decode step.
+#[inline(always)]
 fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_impl(
     args: &mut HUF_DecompressFastArgs,
     dst: &mut [u8],
@@ -2169,6 +2247,11 @@ fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_impl(
     oend[1] = op[2];
     oend[2] = op[3];
     oend[3] = args.oend;
+    // The unchecked accesses below rely on these (set up by
+    // `HUF_DecompressFastArgs_init`; ip only decreases, op stays below oend).
+    if args.oend > dst.len() || args.ip.iter().any(|&p| p.checked_add(8).is_none_or(|e| e > cSrc.len())) {
+        return;
+    }
 
     loop {
         let mut iters = (ip[0] - ilowest) / 7;
@@ -2183,40 +2266,64 @@ fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_impl(
             break;
         }
 
-        while op[3] < olimit {
-            for _ in 0..5 {
-                for stream in 0..3 {
-                    let index = (bits[stream] >> 53) as usize;
-                    let entry = read_entry_x2(dtable, index);
-                    let bytes = entry.sequence.to_le_bytes();
-                    dst[op[stream]] = bytes[0];
-                    if entry.length > 1 {
-                        dst[op[stream] + 1] = bytes[1];
-                    }
-                    bits[stream] <<= (entry.nbBits & 0x3f) as u32;
-                    op[stream] += entry.length as usize;
+        // The fast loop runs with tableLog 11 (`HUF_DecompressFastArgs_init`),
+        // so `bits >> 53` indexes a 2048-entry table: a fixed-size view
+        // needs no bounds check per symbol.
+        let Some(dt) = dtable.get(1..1 + 2048).and_then(|t| <&[HUF_DTable; 2048]>::try_from(t).ok()) else {
+            break;
+        };
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = cSrc.as_ptr();
+        // Upstream's manually unrolled 3-way form (x86-64): 5 symbols from
+        // each of the first 3 streams, then 1 + 4 symbols from the final
+        // stream, interleaved with the reloads. Each symbol writes 2 bytes
+        // unconditionally (the second is overwritten by the next symbol
+        // when the entry has length 1); `iters` keeps both inside the
+        // stream's segment.
+        macro_rules! decode_symbol {
+            ($s:expr) => {{
+                let index = (bits[$s] >> 53) as usize;
+                let entry = dt[index] as usize;
+                debug_assert!(op[$s] + 2 <= oend[$s]);
+                // SAFETY: `iters` leaves at least 10 bytes in each stream's
+                // segment per iteration, an iteration writes at most 10
+                // (5 symbols of length <= 2: `HUF_readDTableX2` builds
+                // entries of length 1 or 2), and oend[3] <= dst.len().
+                unsafe {
+                    core::ptr::write_unaligned(dst_ptr.add(op[$s]) as *mut u16, (entry as u16).to_le());
                 }
-            }
-
-            for _ in 0..5 {
-                let index = (bits[3] >> 53) as usize;
-                let entry = read_entry_x2(dtable, index);
-                let bytes = entry.sequence.to_le_bytes();
-                dst[op[3]] = bytes[0];
-                if entry.length > 1 {
-                    dst[op[3] + 1] = bytes[1];
-                }
-                bits[3] <<= (entry.nbBits & 0x3f) as u32;
-                op[3] += entry.length as usize;
-            }
-
-            for stream in 0..4 {
-                let ctz = bits[stream].trailing_zeros() as usize;
+                bits[$s] <<= (entry >> 16) & 0x3F;
+                op[$s] += entry >> 24;
+            }};
+        }
+        macro_rules! reload_stream {
+            ($s:expr) => {{
+                decode_symbol!(3);
+                let ctz = bits[$s].trailing_zeros() as usize;
                 let nbBits = ctz & 7;
                 let nbBytes = ctz >> 3;
-                ip[stream] -= nbBytes;
-                bits[stream] = crate::common::mem::MEM_readLE64(&cSrc[ip[stream]..]) | 1;
-                bits[stream] <<= nbBits as u32;
+                ip[$s] -= nbBytes;
+                debug_assert!(ip[$s] >= ilowest && ip[$s] + 8 <= cSrc.len());
+                // SAFETY: streams are read backwards from 8 bytes before
+                // their end, at most 7 bytes per reload, and `iters` keeps
+                // ip[0] (the lowest) at or above `ilowest`.
+                bits[$s] = u64::from_le(unsafe { core::ptr::read_unaligned(src_ptr.add(ip[$s]) as *const u64) }) | 1;
+                bits[$s] <<= nbBits;
+            }};
+        }
+        loop {
+            for _ in 0..5 {
+                decode_symbol!(0);
+                decode_symbol!(1);
+                decode_symbol!(2);
+            }
+            decode_symbol!(3);
+            reload_stream!(0);
+            reload_stream!(1);
+            reload_stream!(2);
+            reload_stream!(3);
+            if op[3] >= olimit {
+                break;
             }
         }
     }

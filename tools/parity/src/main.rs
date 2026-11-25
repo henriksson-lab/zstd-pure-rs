@@ -1107,6 +1107,31 @@ fn main() {
                 }
             }
         }
+        Some("decprof") => {
+            // `decprof <level> <reps> <rust|c>`: decompress the bench input
+            // only, for profiling.
+            let rest: Vec<String> = args.collect();
+            let level: c_int = rest[0].parse().unwrap();
+            let reps: usize = rest[1].parse().unwrap();
+            let input = big_input();
+            let cfg = cfg(format!("level{level}"), &[(LEVEL, level)]);
+            let frame = c_compress(&cfg, &DictMode::None, Api::OneShot, &input.data).unwrap();
+            let mut out = vec![0u8; input.data.len()];
+            let t = Instant::now();
+            for _ in 0..reps {
+                if rest[2] == "c" {
+                    unsafe {
+                        let d = c::ZSTD_createDCtx();
+                        c::ZSTD_decompressDCtx(d, out.as_mut_ptr().cast(), out.len(), frame.as_ptr().cast(), frame.len());
+                        c::ZSTD_freeDCtx(d);
+                    }
+                } else {
+                    let mut d = ZSTD_createDCtx();
+                    ZSTD_decompressDCtx(&mut d, &mut out, &frame);
+                }
+            }
+            println!("{:.1} MB/s", (input.data.len() * reps) as f64 / t.elapsed().as_secs_f64() / 1e6);
+        }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
         Some("blkdiff") => {
             let rest: Vec<String> = args.collect();

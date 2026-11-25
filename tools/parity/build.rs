@@ -14,10 +14,18 @@ fn main() {
             }
         }
     }
+    // ZSTD_PARITY_ASM=1 builds upstream as its default build does on
+    // x86-64 (with the Huffman decoding loops in huf_decompress_amd64.S),
+    // for speed comparisons; by default the C fallback loops are used.
+    println!("cargo:rerun-if-env-changed=ZSTD_PARITY_ASM");
+    if std::env::var("ZSTD_PARITY_ASM").is_ok_and(|v| v == "1") {
+        build.file(lib.join("decompress/huf_decompress_amd64.S"));
+    } else {
+        build.define("ZSTD_DISABLE_ASM", None);
+    }
     build
         .include(&lib)
         .define("ZSTD_MULTITHREAD", None)
-        .define("ZSTD_DISABLE_ASM", None)
         .define("ZSTD_LEGACY_SUPPORT", "0")
         .opt_level(3)
         .warnings(false)

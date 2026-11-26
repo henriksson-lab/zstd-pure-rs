@@ -3727,6 +3727,11 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         let lit_abs = op_start + dctx.litPtr_offset;
         let lit_dst_len = dctx.litBufferEnd_offset - dctx.litBuffer_offset;
         let out_limit = op_start + dctx.litBuffer_offset;
+        // The split-literal body writes `dst[..out_limit]` through a slice
+        // and reads the literals at `dst[lit_abs..lit_abs + lit_dst_len]`
+        // through `lit_base`: both ranges must lie in `dst`, the literals
+        // at or after `out_limit`.
+        assert!(out_limit <= lit_abs && lit_abs + lit_dst_len <= dst.len());
         let dst_ptr = dst.as_mut_ptr();
         let lit_base = unsafe { dst_ptr.add(lit_abs) as *const u8 };
         if usePrefetchDecoder {
@@ -3827,6 +3832,10 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
     if dctx.litPtr_from_dst {
         let lit_abs = op_start + dctx.litPtr_offset;
         let out_limit = op_start + dctx.litBuffer_offset;
+        // `dst_limited` (`dst[..out_limit]`) and the literals
+        // (`dst[lit_abs..lit_abs + litSize]`, read through `lit_base`) must
+        // both lie in `dst` and not overlap.
+        assert!(out_limit <= lit_abs && lit_abs + litSize <= dst.len());
         let dst_ptr = dst.as_mut_ptr();
         let lit_base = unsafe { dst_ptr.add(lit_abs) as *const u8 };
         let dst_limited = unsafe { std::slice::from_raw_parts_mut(dst_ptr, out_limit) };
@@ -4577,7 +4586,30 @@ pub fn ZSTD_buildFSETable(
     tableLog: u32,
 ) {
     let maxSV1 = (maxSymbolValue + 1) as usize;
+    // Contract of the unchecked accesses below, checked here rather than
+    // left to the callers (`FSE_readNCount` validates the same for
+    // compressed input): table and alphabet sizes, slice lengths, and the
+    // counts summing to exactly `tableSize` (a "-1" low-probability count
+    // occupies one cell). With an odd step (`FSE_TABLESTEP` of a power of
+    // two >= 32) the spread then assigns every cell a symbol < maxSV1, so
+    // the build loop's symbol indices are in range too.
+    assert!(
+        (crate::common::fse_decompress::FSE_MIN_TABLELOG..=MaxFSELog).contains(&tableLog)
+            && maxSV1 <= (MaxSeq + 1) as usize
+            && normalizedCounter.len() >= maxSV1
+            && baseValue.len() >= maxSV1
+            && nbAdditionalBits.len() >= maxSV1
+            && dt.len() > 1usize << tableLog
+    );
     let tableSize = 1usize << tableLog;
+    {
+        let mut total: usize = 0;
+        for &nc in &normalizedCounter[..maxSV1] {
+            assert!(nc >= -1);
+            total += if nc == -1 { 1 } else { nc as usize };
+        }
+        assert!(total == tableSize);
+    }
 
     // Rust: stack-allocate the scratch that C takes via workspace.
     // Both buffers are fully written in their used ranges before being read.

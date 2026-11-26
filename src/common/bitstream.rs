@@ -139,7 +139,7 @@ pub fn BIT_flushBitsFast(bitC: &mut BIT_CStream_t) {
     debug_assert!(bitC.bitPos < CONTAINER_BITS);
     debug_assert!(bitC.ptr <= bitC.endPtr);
     debug_assert!(bitC.endPtr + CONTAINER_BYTES <= bitC.dst.len());
-    // SAFETY: same as `BIT_flushBits`.
+    // SAFETY: same as `BIT_flushBits` (`ptr` is capped at `endPtr` below).
     unsafe {
         let p = bitC.dst.as_mut_ptr().add(bitC.ptr);
         if core::mem::size_of::<usize>() == 8 {
@@ -149,6 +149,12 @@ pub fn BIT_flushBitsFast(bitC: &mut BIT_CStream_t) {
         }
     }
     bitC.ptr += nbBytes;
+    // Rust-only cap (upstream's fast variant has none): it keeps the next
+    // unchecked store in bounds even if a caller's capacity estimate is
+    // wrong. When the estimate holds, `ptr` never exceeds `endPtr`.
+    if bitC.ptr > bitC.endPtr {
+        bitC.ptr = bitC.endPtr;
+    }
     bitC.bitPos &= 7;
     bitC.bitContainer >>= nbBytes * 8;
 }

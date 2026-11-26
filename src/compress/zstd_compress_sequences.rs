@@ -13,11 +13,13 @@ use crate::common::error::{ERR_isError, ErrorCode, ERROR};
 use crate::common::mem::MEM_32bits;
 use crate::compress::fse_compress::{
     ct_header_maxSV, FSE_CState_t, FSE_CTable, FSE_bitCost, FSE_buildCTable_rle,
-    FSE_buildCTable_wksp, FSE_encodeSymbol, FSE_flushCState, FSE_initCState, FSE_initCState2,
+    FSE_CTable_coversSymbols, FSE_buildCTable_wksp, FSE_encodeSymbol, FSE_flushCState, FSE_initCState, FSE_initCState2,
     FSE_normalizeCount, FSE_optimalTableLog, FSE_writeNCount, FSE_NCOUNTBOUND,
 };
 use crate::compress::seq_store::SeqDef;
-use crate::decompress::zstd_decompress_block::{LLFSELog, LL_bits, MLFSELog, ML_bits, OffFSELog};
+use crate::decompress::zstd_decompress_block::{
+    LLFSELog, LL_bits, MLFSELog, ML_bits, MaxLL, MaxML, MaxOff, OffFSELog,
+};
 
 /// Port of `FSE_repeat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ pub fn ZSTD_fseBitCost(ctable: &[FSE_CTable], count: &[u32], max: u32) -> usize 
         value: 0,
         stateLog: 0,
         symbolTT: 0,
+        stateMask: 0,
     };
     FSE_initCState(&mut cstate, ctable);
     if ZSTD_getFSEMaxSymbolValue(ctable) < max {
@@ -402,6 +405,15 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
     sequences: &[SeqDef],
     nbSeq: usize,
 ) -> usize {
+    // Contract of the unchecked FSE reads: each table covers its whole
+    // alphabet (tables built from counts, defaults, RLE and repeat tables
+    // all live in buffers sized for it), and the codes passed below lie in
+    // the alphabet (see the loop).
+    assert!(
+        FSE_CTable_coversSymbols(CTable_MatchLength, MaxML)
+            && FSE_CTable_coversSymbols(CTable_OffsetBits, MaxOff)
+            && FSE_CTable_coversSymbols(CTable_LitLength, MaxLL)
+    );
     let dstCapacity = dst.len();
     let (mut blockStream, rc) = BIT_initCStream(dst, dstCapacity);
     if rc != 0 {
@@ -411,16 +423,19 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
         value: 0,
         stateLog: 0,
         symbolTT: 0,
+        stateMask: 0,
     };
     let mut stateOffsetBits = FSE_CState_t {
         value: 0,
         stateLog: 0,
         symbolTT: 0,
+        stateMask: 0,
     };
     let mut stateLitLength = FSE_CState_t {
         value: 0,
         stateLog: 0,
         symbolTT: 0,
+        stateMask: 0,
     };
 
     // --- first symbols (the last sequence in the array) ---
@@ -428,17 +443,17 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
     FSE_initCState2(
         &mut stateMatchLength,
         CTable_MatchLength,
-        mlCodeTable[last] as u32,
+        (mlCodeTable[last] as u32).min(MaxML),
     );
     FSE_initCState2(
         &mut stateOffsetBits,
         CTable_OffsetBits,
-        ofCodeTable[last] as u32,
+        (ofCodeTable[last] as u32).min(MaxOff),
     );
     FSE_initCState2(
         &mut stateLitLength,
         CTable_LitLength,
-        llCodeTable[last] as u32,
+        (llCodeTable[last] as u32).min(MaxLL),
     );
     BIT_addBits(
         &mut blockStream,
@@ -484,14 +499,18 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
     // --- iterate remaining sequences in reverse order ---
     if nbSeq >= 2 {
         // SAFETY: n ∈ [0, nbSeq-2]; nbSeq-1 was already accessed above (the
-        // `last` init), so all four tables are guaranteed to have ≥ nbSeq
-        // entries. LL_bits/ML_bits are 36-entry const tables and llCode/mlCode
-        // are FSE-table symbol indices ≤ MaxLL=35 / MaxML=52 (we constrain
-        // ll/ml codes to ≤35; ofCode is its own bit count, no LUT needed).
+        // `last` init), so all four tables have ≥ nbSeq entries. Code
+        // values: the code tables are written only by `ZSTD_seqToCodes`
+        // (other code zero-fills them or copies slices of them), whose codes
+        // are at most MaxLL / MaxOff / MaxML (codes of u16 lengths, the long
+        // length codes, `ZSTD_highbit32` of a non-zero u32). Those are the
+        // last indices of LL_bits / ML_bits and of the alphabets the tables
+        // were checked to cover above.
         for n in (0..=nbSeq - 2).rev() {
             let llCode = unsafe { *llCodeTable.get_unchecked(n) };
             let ofCode = unsafe { *ofCodeTable.get_unchecked(n) };
             let mlCode = unsafe { *mlCodeTable.get_unchecked(n) };
+            debug_assert!(llCode as u32 <= MaxLL && ofCode as u32 <= MaxOff && mlCode as u32 <= MaxML);
             let llBits = unsafe { *LL_bits.get_unchecked(llCode as usize) } as u32;
             let ofBits = ofCode as u32;
             let mlBits = unsafe { *ML_bits.get_unchecked(mlCode as usize) } as u32;
@@ -1037,14 +1056,16 @@ mod tests {
         use crate::compress::seq_store::SeqDef;
         use crate::decompress::zstd_decompress_block::{
             DefaultMaxOff, LL_defaultNorm, LL_defaultNormLog, ML_defaultNorm, ML_defaultNormLog,
-            MaxLL, MaxML, OF_defaultNorm, OF_defaultNormLog,
+            MaxLL, MaxML, MaxOff, OF_defaultNorm, OF_defaultNormLog,
         };
 
         // Build FSE CTables from the default norms (zstd's baseline —
         // always valid to encode with).
         let mut ll_ct = vec![0u32; FSE_CTABLE_SIZE_U32(LL_defaultNormLog, MaxLL)];
         let mut ml_ct = vec![0u32; FSE_CTABLE_SIZE_U32(ML_defaultNormLog, MaxML)];
-        let mut of_ct = vec![0u32; FSE_CTABLE_SIZE_U32(OF_defaultNormLog, DefaultMaxOff)];
+        // Sized for the whole offset alphabet like the CCtx buffers
+        // (`ZSTD_encodeSequences` checks this), built for the default one.
+        let mut of_ct = vec![0u32; FSE_CTABLE_SIZE_U32(OF_defaultNormLog, MaxOff)];
         let mut wksp = vec![0u8; 4096];
         assert!(!ERR_isError(FSE_buildCTable_wksp(
             &mut ll_ct,

@@ -10,6 +10,7 @@
 //! `FSE_flushCState`).
 
 use crate::common::bits::ZSTD_highbit32;
+use crate::common::fse_decompress::FSE_TABLELOG_ABSOLUTE_MAX;
 pub use crate::common::fse_decompress::{FSE_MAX_TABLELOG, FSE_MIN_TABLELOG};
 
 /// Upstream `FSE_DEFAULT_MEMORY_USAGE`.
@@ -579,6 +580,10 @@ pub struct FSE_CState_t {
     /// Upstream `symbolTT` pointer, as the u32-slot offset of the
     /// symbol transform table inside the CTable (set by `FSE_initCState`).
     pub symbolTT: usize,
+    /// Rust-only: `(1 << stateLog) - 1`. Masks the next-state index so the
+    /// state-table read stays inside the table whatever the CTable holds
+    /// (a no-op for the valid transitions of a complete table).
+    pub stateMask: usize,
 }
 
 /// Read the nextState u16 at logical index `i` inside a CTable.
@@ -629,6 +634,18 @@ pub fn FSE_initCState(st: &mut FSE_CState_t, ct: &[FSE_CTable]) {
     st.value = 1isize << tableLog;
     st.stateLog = tableLog;
     st.symbolTT = symbolTT_offset(tableLog);
+    st.stateMask = (1usize << tableLog) - 1;
+}
+
+/// Rust-only: the bound the unchecked reads of `FSE_initCState2` /
+/// `FSE_encodeSymbol` rely on, for symbols up to `maxSymbolValue`: the
+/// CTable holds the state table (`1 << tableLog` u16 entries, indexed
+/// through `stateMask`) and the symbol transforms of symbols
+/// `0..=maxSymbolValue`. `tableLog` comes from the CTable header.
+#[inline]
+pub fn FSE_CTable_coversSymbols(ct: &[FSE_CTable], maxSymbolValue: u32) -> bool {
+    let tableLog = ct_header_tableLog(ct);
+    tableLog <= FSE_TABLELOG_ABSOLUTE_MAX && ct.len() >= FSE_CTABLE_SIZE_U32(tableLog, maxSymbolValue)
 }
 
 /// Port of `FSE_initCState2` (first-symbol init optimization).
@@ -636,29 +653,27 @@ pub fn FSE_initCState(st: &mut FSE_CState_t, ct: &[FSE_CTable]) {
 pub fn FSE_initCState2(st: &mut FSE_CState_t, ct: &[FSE_CTable], symbol: u32) {
     FSE_initCState(st, ct);
     let tableLog = st.stateLog;
-    // SAFETY: see `FSE_encodeSymbol` — same invariants apply (called once
-    // per block at the last sequence, not in a hot loop, but using the
-    // same unchecked path keeps the helper consistent and cheaper).
+    debug_assert!(FSE_CTable_coversSymbols(ct, symbol));
+    // SAFETY: as in `FSE_encodeSymbol` (caller contract
+    // `FSE_CTable_coversSymbols(ct, symbol)`; the state index is masked).
     let tt = unsafe { symbolTT_read_unchecked(ct, tableLog, symbol as usize) };
-    let nbBitsOut = (tt.deltaNbBits + (1 << 15)) >> 16;
+    let nbBitsOut = (tt.deltaNbBits.wrapping_add(1 << 15)) >> 16;
     let v = ((nbBitsOut as isize) << 16) - (tt.deltaNbBits as isize);
-    let idx = ((v >> nbBitsOut) + tt.deltaFindState as isize) as usize;
+    let idx = ((v >> (nbBitsOut & 63)) + tt.deltaFindState as isize) as usize & st.stateMask;
     st.value = unsafe { ct_u16_read_unchecked(ct, idx) } as isize;
 }
 
 /// Port of `FSE_encodeSymbol`. Emits up to `tableLog` bits into the
 /// bitstream and advances the state via the lookup table.
 ///
-/// Hot-path optimization: the symbol/state-table reads use unsafe
-/// unchecked indexing. The CTable allocation guarantees that all valid
-/// (tableLog, symbol) and (state) indices land in-range, but LLVM
-/// can't prove this from the slice length alone — every symbol read
-/// would otherwise emit a `cmp/jb` pair. Each call sites's invariants:
-///   - `symbol ≤ maxSymbolValue` (FSE precondition; checked by upstream
-///     too)
-///   - `idx = state >> nbBits + deltaFindState` is a valid state index
-///     0 ≤ idx < (1 << tableLog), upheld by FSE state-machine
-///     correctness
+/// Hot-path optimization: the symbol/state-table reads are unchecked.
+/// Caller contract: `FSE_CTable_coversSymbols(ct, symbol)` (checked once
+/// per block by the callers, with the largest symbol they can pass). The
+/// next-state index is masked with `stateMask`, a no-op for a complete
+/// table's transitions, so the state read stays in the table even when a
+/// reused (repeat-mode) table does not represent `symbol`: upstream
+/// relies on the repeat-mode bookkeeping for that, which spans blocks
+/// and dictionaries.
 #[inline(always)]
 pub fn FSE_encodeSymbol(
     bitC: &mut crate::common::bitstream::BIT_CStream_t,
@@ -666,8 +681,9 @@ pub fn FSE_encodeSymbol(
     ct: &[FSE_CTable],
     symbol: u32,
 ) {
-    // SAFETY: see function docstring — symbol ≤ maxSymbolValue, idx is
-    // in-range by FSE state-machine invariants, ct sized accordingly.
+    debug_assert!(FSE_CTable_coversSymbols(ct, symbol));
+    // SAFETY: `symbolTT + 2 * symbol + 1 < FSE_CTABLE_SIZE_U32(tableLog,
+    // symbol) <= ct.len()` (caller contract, see above).
     let tt = unsafe {
         let base = st.symbolTT + 2 * symbol as usize;
         FSE_symbolCompressionTransform {
@@ -677,7 +693,8 @@ pub fn FSE_encodeSymbol(
     };
     let nbBitsOut = ((st.value as isize + tt.deltaNbBits as isize) >> 16) as u32;
     crate::common::bitstream::BIT_addBits(bitC, st.value as usize, nbBitsOut);
-    let idx = ((st.value >> nbBitsOut) + tt.deltaFindState as isize) as usize;
+    let idx = ((st.value >> (nbBitsOut & 63)) + tt.deltaFindState as isize) as usize & st.stateMask;
+    // SAFETY: `idx <= stateMask`, so `1 + idx / 2 < symbolTT <= ct.len()`.
     st.value = unsafe { ct_u16_read_unchecked(ct, idx) } as isize;
 }
 
@@ -711,16 +728,23 @@ fn FSE_compress_usingCTable_generic<const FAST: bool>(
 
     let container_bits = (core::mem::size_of::<usize>() as u32) * 8;
 
+    // Contract of the unchecked reads in `FSE_initCState2` /
+    // `FSE_encodeSymbol`: the table covers every symbol of `src`.
+    let maxSymbol = src.iter().copied().max().unwrap_or(0) as u32;
+    assert!(FSE_CTable_coversSymbols(ct, maxSymbol));
+
     let mut ip = srcSize; // upstream: ip starts at iend and walks down
     let mut state1 = FSE_CState_t {
         value: 0,
         stateLog: 0,
         symbolTT: 0,
+        stateMask: 0,
     };
     let mut state2 = FSE_CState_t {
         value: 0,
         stateLog: 0,
         symbolTT: 0,
+        stateMask: 0,
     };
 
     if srcSize % 2 == 0 {

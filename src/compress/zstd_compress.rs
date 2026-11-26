@@ -3707,7 +3707,9 @@ pub fn ZSTD_seqToCodes(seqStore: &mut SeqStore_t) -> i32 {
         .zip(seqStore.ofCode.iter_mut())
         .zip(seqStore.mlCode.iter_mut());
     for (seq, ((llCode, ofCodeOut), mlCode)) in seqStore.sequences.iter().zip(codes) {
-        let ofCode = ZSTD_highbit32(seq.offBase);
+        // `| 1` changes nothing for `offBase >= 1` and keeps the code <= 31
+        // (MaxOff) for any value: `ZSTD_encodeSequences` relies on that.
+        let ofCode = ZSTD_highbit32(seq.offBase | 1);
         *llCode = ZSTD_LLcode(seq.litLength as u32) as u8;
         *ofCodeOut = ofCode as u8;
         *mlCode = ZSTD_MLcode(seq.mlBase as u32) as u8;

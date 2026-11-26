@@ -2287,26 +2287,38 @@ fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_impl(
                 debug_assert!(op[$s] + 2 <= oend[$s]);
                 // SAFETY: `iters` leaves at least 10 bytes in each stream's
                 // segment per iteration, an iteration writes at most 10
-                // (5 symbols of length <= 2: `HUF_readDTableX2` builds
-                // entries of length 1 or 2), and oend[3] <= dst.len().
+                // (5 symbols advancing by 1 or 2, see below), and
+                // oend[3] <= dst.len().
                 unsafe {
                     core::ptr::write_unaligned(dst_ptr.add(op[$s]) as *mut u16, (entry as u16).to_le());
                 }
                 bits[$s] <<= (entry >> 16) & 0x3F;
-                op[$s] += entry >> 24;
+                // Upstream adds the entry's length (`entry >> 24`, 1 or 2
+                // for every entry `HUF_readDTableX2` builds). Deriving the
+                // advance from bit 25 gives the same value for those and
+                // keeps it in {1, 2} whatever the table holds, which the
+                // write bound above and the iteration count rely on.
+                debug_assert!(matches!(entry >> 24, 1 | 2));
+                op[$s] += 1 + ((entry >> 25) & 1);
             }};
         }
         macro_rules! reload_stream {
             ($s:expr) => {{
                 decode_symbol!(3);
-                let ctz = bits[$s].trailing_zeros() as usize;
+                // Bit 63 caps the count at 63 (a reload of at most 7 bytes,
+                // as `iters` assumes) even if the shifts consumed the marker
+                // bit; for a non-zero container the count is unchanged.
+                let ctz = (bits[$s] | (1 << 63)).trailing_zeros() as usize;
                 let nbBits = ctz & 7;
                 let nbBytes = ctz >> 3;
                 ip[$s] -= nbBytes;
                 debug_assert!(ip[$s] >= ilowest && ip[$s] + 8 <= cSrc.len());
                 // SAFETY: streams are read backwards from 8 bytes before
-                // their end, at most 7 bytes per reload, and `iters` keeps
-                // ip[0] (the lowest) at or above `ilowest`.
+                // their end, at most 7 bytes per reload (ctz <= 63), one
+                // reload per iteration, at most `iters` iterations (op[3]
+                // advances >= 5 per iteration up to `olimit`), and `iters`
+                // keeps ip[0] (the lowest at loop start) at or above
+                // `ilowest`.
                 bits[$s] = u64::from_le(unsafe { core::ptr::read_unaligned(src_ptr.add(ip[$s]) as *const u64) }) | 1;
                 bits[$s] <<= nbBits;
             }};

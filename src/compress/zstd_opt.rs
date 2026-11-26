@@ -683,10 +683,13 @@ pub fn ZSTD_insertBt1(
 
     // Invariants for the unchecked accesses below (checked once per call):
     // every chain-table index is `2 * (x & btMask) + {0, 1}` < `2 << btLog`
-    // (the binary-tree chain table holds `1 << chainLog` entries), and every
-    // input read is at `ip_pos + matchLength` < `iend_pos` (the walk stops
-    // when the match reaches `iend_pos`) or below it.
-    assert!(bt.len() >= 2usize << btLog && iend_pos <= buf.len());
+    // (the binary-tree chain table holds `1 << chainLog` entries; `btLog <=
+    // 30` also rules out a wrapped `chainLog - 1`), and every input read is
+    // at `ip_pos + matchLength` < `iend_pos` (the walk starts below it and
+    // stops when the match reaches it) or below it.
+    assert!(
+        btLog <= 30 && bt.len() >= 2usize << btLog && ip_pos < iend_pos && iend_pos <= buf.len()
+    );
     // Without an ext-dict every walked index must lie in `buf`: a buffer that
     // starts after `windowLow` (`base_offset > lowLimit`) stops the walk at
     // its start, where the checked read used to panic. A no-op otherwise.
@@ -1079,12 +1082,17 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     let mut nbCompares: u32 = 1u32 << ms.cParams.searchLog;
     let mut bestLength: usize = (lengthToBeat - 1) as usize;
     // Invariants for the unchecked reads in the tree walk below (checked
-    // once per call). `bestLength < ilimit_pos - ip_pos` holds on entry and
-    // is kept: every path that sets `bestLength` to `ilimit_pos - ip_pos`
-    // returns or breaks. So a match reaching `ilimit_pos` is always a new
-    // best and breaks before the next-byte read, i.e. reads are at
-    // `ip_pos + matchLength < ilimit_pos <= buf.len()`.
-    assert!(ilimit_pos <= buf.len() && ip_pos + (lengthToBeat as usize) <= ilimit_pos);
+    // once per call). Every length found is at most `ilimit_pos - ip_pos`
+    // (the counts stop at `ilimit_pos`; repcode counts start at `ip_pos +
+    // minMatch <= ilimit_pos`). `bestLength < ilimit_pos - ip_pos` holds on
+    // entry (`lengthToBeat - 1 < ilimit_pos - ip_pos`) and is kept: every
+    // path that sets `bestLength` to `ilimit_pos - ip_pos` returns or
+    // breaks. So a match reaching `ilimit_pos` is always a new best and
+    // breaks before the next-byte read, i.e. reads are at `ip_pos +
+    // matchLength < ilimit_pos <= buf.len()`.
+    assert!(
+        ilimit_pos <= buf.len() && ip_pos + (lengthToBeat.max(minMatch) as usize) <= ilimit_pos
+    );
 
     // ---- 1. Rep codes ----
     debug_assert!(ll0 <= 1);
@@ -1239,8 +1247,9 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     let mut matchIndex = hashTable[h];
     hashTable[h] = curr;
     // The binary-tree chain table holds `1 << chainLog` entries; every index
-    // below is `2 * (x & btMask) + {0, 1}` < `2 << btLog`.
-    assert!(bt.len() >= 2usize << btLog);
+    // below is `2 * (x & btMask) + {0, 1}` < `2 << btLog` (`btLog <= 30`
+    // rules out a wrapped `chainLog - 1`).
+    assert!(btLog <= 30 && bt.len() >= 2usize << btLog);
     // As in `ZSTD_insertBt1`: without an ext-dict, walked indices stay at or
     // above `base_offset` (a no-op unless the buffer starts after the window
     // low, where the checked read used to panic), so match positions are
@@ -2005,8 +2014,10 @@ fn ZSTD_compressBlock_opt_generic(
                 // Sorted matches make the clamp a no-op (see the first-match
                 // loop above); it keeps `pos < ZSTD_OPT_NUM` local.
                 let lastML = optState.matchTable[matchNb].len.min(longestML);
+                // Saturating: `startML >= 1`, so `mlen -= 1` below cannot wrap
+                // (upstream's `len + 1`; lengths are far below `u32::MAX`).
                 let startML = if matchNb > 0 {
-                    optState.matchTable[matchNb - 1].len + 1
+                    optState.matchTable[matchNb - 1].len.saturating_add(1)
                 } else {
                     minMatch
                 };

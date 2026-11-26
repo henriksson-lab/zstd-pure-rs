@@ -8481,12 +8481,18 @@ pub fn ZSTD_decompressContinue_into_history<'a>(
     };
     let old_len = dctx.historyBuffer.len();
     let dst_capacity = max_out.saturating_add(WILDCOPY_OVERLENGTH);
-    dctx.historyBuffer.reserve(dst_capacity);
+    // Initialize the spare region the block decoder writes into (a slice
+    // must cover initialized bytes), then restore the length: the bytes
+    // stay initialized in the allocation, and ext-history lookups keep
+    // seeing only bytes from previous blocks.
+    dctx.historyBuffer.resize(old_len + dst_capacity, 0);
+    // SAFETY: shrinking the length; the elements are plain bytes.
+    unsafe { dctx.historyBuffer.set_len(old_len) };
 
-    // SAFETY: reserve() guarantees at least `dst_capacity` spare bytes
-    // after `old_len`. The Vec length remains `old_len` while the block
-    // decoder writes into that spare region, so ext-history lookups see
-    // only bytes from previous blocks. The overlength slack mirrors
+    // SAFETY: the `dst_capacity` bytes after `old_len` are allocated and
+    // initialized (above). The Vec length remains `old_len` while the
+    // block decoder writes into that region, which the history slices
+    // (`..old_len`) do not overlap. The overlength slack mirrors
     // upstream's wildcopy contract; only the reported `rSize` is
     // committed to the Vec below.
     let dst = unsafe {

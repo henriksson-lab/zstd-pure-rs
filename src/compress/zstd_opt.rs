@@ -111,6 +111,40 @@ pub struct optState_t {
     pub literalCompressionMode: ZSTD_ParamSwitch_e,
 }
 
+impl optState_t {
+    /// Rust-only: a placeholder without tables (no allocation), left in
+    /// the match state while the parser owns the real state.
+    fn detached() -> Self {
+        Self {
+            matchTable: Vec::new(),
+            priceTable: Vec::new(),
+            ..Self::default_stats()
+        }
+    }
+
+    /// Rust-only: the scalar/frequency part of `Default`, without tables.
+    fn default_stats() -> Self {
+        Self {
+            litFreq: [0u32; (MaxLit + 1) as usize],
+            litLengthFreq: [0u32; (MaxLL + 1) as usize],
+            matchLengthFreq: [0u32; (MaxML + 1) as usize],
+            offCodeFreq: [0u32; (MaxOff + 1) as usize],
+            matchTable: Vec::new(),
+            priceTable: Vec::new(),
+            litSum: 0,
+            litLengthSum: 0,
+            matchLengthSum: 0,
+            offCodeSum: 0,
+            litSumBasePrice: 0,
+            litLengthSumBasePrice: 0,
+            matchLengthSumBasePrice: 0,
+            offCodeSumBasePrice: 0,
+            priceType: ZSTD_OptPrice_e::zop_dynamic,
+            literalCompressionMode: ZSTD_ParamSwitch_e::ZSTD_ps_auto,
+        }
+    }
+}
+
 impl Default for optState_t {
     fn default() -> Self {
         Self {
@@ -901,6 +935,7 @@ pub fn ZSTD_rescaleFreqs(
                 value: 0,
                 stateLog: 0,
                 symbolTT: 0,
+                stateMask: 0,
             };
             FSE_initCState(&mut llstate, &symbolCosts.fse.litlengthCTable);
             for ll in 0..=MaxLL as usize {
@@ -921,6 +956,7 @@ pub fn ZSTD_rescaleFreqs(
                 value: 0,
                 stateLog: 0,
                 symbolTT: 0,
+                stateMask: 0,
             };
             FSE_initCState(&mut mlstate, &symbolCosts.fse.matchlengthCTable);
             for ml in 0..=MaxML as usize {
@@ -941,6 +977,7 @@ pub fn ZSTD_rescaleFreqs(
                 value: 0,
                 stateLog: 0,
                 symbolTT: 0,
+                stateMask: 0,
             };
             FSE_initCState(&mut ofstate, &symbolCosts.fse.offcodeCTable);
             for of in 0..=MaxOff as usize {
@@ -1741,10 +1778,16 @@ fn ZSTD_compressBlock_opt_generic(
     dictMode: ZSTD_dictMode_e,
 ) -> usize {
     let src_end = window_buf.len();
-    // Upstream keeps the optimal parser scratch in the CCtx workspace
-    // while match finding mutates the surrounding match state. Mirror
-    // that layout directly: the BT matcher never touches `ms.opt`.
-    let optState: &mut optState_t = unsafe { &mut *core::ptr::addr_of_mut!(ms.opt) };
+    // Upstream keeps the optimal parser state in the CCtx workspace, apart
+    // from the match state the match finders mutate. Move it out of `ms` for
+    // the duration of the block (the match finders never touch `ms.opt`) so
+    // both can be borrowed mutably; it is put back before returning. (A
+    // reference derived from `addr_of_mut!(ms.opt)` is invalidated each time
+    // `ms` is passed on as `&mut`: Miri, Stacked Borrows.) A panic in
+    // between leaves the empty placeholder, which the price-table assert
+    // below rejects.
+    let mut optStateOwned = core::mem::replace(&mut ms.opt, optState_t::detached());
+    let optState: &mut optState_t = &mut optStateOwned;
     let activeLdmSeqStore = if let Some(src) = ms.ldmSeqStore.as_ref() {
         let end = src.size.min(src.seq.len());
         RawSeqStore_t {
@@ -2072,6 +2115,7 @@ fn ZSTD_compressBlock_opt_generic(
         );
     }
 
+    ms.opt = optStateOwned;
     iend - anchor
 }
 

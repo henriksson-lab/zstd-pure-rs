@@ -1126,9 +1126,12 @@ pub fn HUF_writeCTable_wksp(
     if aligned.is_none() || workspaceSize < HUF_WRITE_CTABLE_WORKSPACE_SIZE {
         return ERROR(ErrorCode::Generic);
     }
-    let aligned = aligned.unwrap();
+    // Index the workspace at the aligned offset instead of casting the
+    // aligned address back to a pointer (which would lose the slice's
+    // write provenance: Miri, Stacked Borrows).
+    let offset = aligned.unwrap() - workspace.as_ptr() as usize;
     let weight_len = HUF_SYMBOLVALUE_MAX as usize + 1;
-    let huffWeight = unsafe { core::slice::from_raw_parts_mut(aligned as *mut u8, weight_len) };
+    let huffWeight = &mut workspace[offset..offset + weight_len];
     HUF_writeCTable_body(dst, ct, maxSymbolValue, huffLog, huffWeight)
 }
 

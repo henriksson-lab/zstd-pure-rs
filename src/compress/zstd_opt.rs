@@ -622,6 +622,9 @@ pub fn listStats(table: &[u32], lastEltID: i32) -> usize {
     table.len().min(nbElts)
 }
 
+/// Stands for upstream's `&dummy32`: a tree slot whose writes are dropped.
+const BT_DUMMY: usize = usize::MAX;
+
 /// Port of `ZSTD_insertBt1`.
 ///
 /// Inserts position `curr` (= `ip_abs`) into the match-state's binary
@@ -654,11 +657,11 @@ pub fn ZSTD_insertBt1(
     let curr = ip_abs;
     let btLow: u32 = curr.saturating_sub(btMask);
 
-    // Two chain-table slots at position `curr`, one for "smaller
-    // subtree root", one for "larger subtree root". We track them by
-    // index; `None` means "we hit btLow and stopped writing".
-    let mut smaller_slot: Option<usize> = Some((2 * (curr & btMask)) as usize);
-    let mut larger_slot: Option<usize> = Some((2 * (curr & btMask)) as usize + 1);
+    // Upstream's `smallerPtr` / `largerPtr`: the chain-table slots that
+    // receive the next smaller / larger subtree root. `BT_DUMMY` stands for
+    // upstream's `&dummy32` (set when the walk stops at `btLow`).
+    let mut smaller_slot: usize = (2 * (curr & btMask)) as usize;
+    let mut larger_slot: usize = (2 * (curr & btMask)) as usize + 1;
 
     let mut commonLengthSmaller = 0usize;
     let mut commonLengthLarger = 0usize;
@@ -678,8 +681,20 @@ pub fn ZSTD_insertBt1(
     let mut matchIndex = hashTable[h];
     hashTable[h] = curr;
 
+    // Invariants for the unchecked accesses below (checked once per call):
+    // every chain-table index is `2 * (x & btMask) + {0, 1}` < `2 << btLog`
+    // (the binary-tree chain table holds `1 << chainLog` entries), and every
+    // input read is at `ip_pos + matchLength` < `iend_pos` (the walk stops
+    // when the match reaches `iend_pos`) or below it.
+    assert!(bt.len() >= 2usize << btLog && iend_pos <= buf.len());
+    // Without an ext-dict every walked index must lie in `buf`: a buffer that
+    // starts after `windowLow` (`base_offset > lowLimit`) stops the walk at
+    // its start, where the checked read used to panic. A no-op otherwise.
+    // With `matchIndex >= base_off` and `matchIndex < curr`, the match
+    // position is below `ip_pos`.
+    let walkLow = if extDict { windowLow } else { windowLow.max(base_off) };
     debug_assert!(windowLow > 0);
-    while nbCompares > 0 && matchIndex >= windowLow && matchIndex < curr {
+    while nbCompares > 0 && matchIndex >= walkLow && matchIndex < curr {
         let next_base = (2 * (matchIndex & btMask)) as usize;
         let mut matchLength = commonLengthSmaller.min(commonLengthLarger);
         debug_assert!(matchIndex < curr);
@@ -725,6 +740,7 @@ pub fn ZSTD_insertBt1(
         }
 
         // Compare the byte after the common prefix to decide direction.
+        debug_assert!(ip_pos + matchLength < iend_pos);
         let match_byte = if extDict {
             let nextIndex = matchIndex.wrapping_add(matchLength as u32);
             if nextIndex < dictLimit {
@@ -733,43 +749,48 @@ pub fn ZSTD_insertBt1(
                 buf[nextIndex.wrapping_sub(base_off) as usize]
             }
         } else {
-            buf[match_pos + matchLength]
+            debug_assert!(match_pos < ip_pos);
+            // SAFETY: `base_off <= walkLow <= matchIndex < curr`, so
+            // `match_pos < ip_pos`, and `ip_pos + matchLength < iend_pos <=
+            // buf.len()` (asserted above).
+            unsafe { *buf.get_unchecked(match_pos + matchLength) }
         };
-        if match_byte < buf[ip_pos + matchLength] {
+        // SAFETY: `ip_pos + matchLength < iend_pos <= buf.len()`.
+        let ip_byte = unsafe { *buf.get_unchecked(ip_pos + matchLength) };
+        // SAFETY (all `bt` accesses): `smaller_slot`, `larger_slot` and
+        // `next_base + 1` are `2 * (x & btMask) + {0, 1}` < `2 << btLog`
+        // <= `bt.len()` (asserted above).
+        if match_byte < ip_byte {
             // match is smaller than current
-            if let Some(s) = smaller_slot {
-                bt[s] = matchIndex;
-            }
+            unsafe { *bt.get_unchecked_mut(smaller_slot) = matchIndex };
             commonLengthSmaller = matchLength;
             if matchIndex <= btLow {
-                smaller_slot = None;
+                smaller_slot = BT_DUMMY;
                 break;
             }
-            smaller_slot = Some(next_base + 1);
-            matchIndex = bt[next_base + 1];
+            smaller_slot = next_base + 1;
+            matchIndex = unsafe { *bt.get_unchecked(next_base + 1) };
         } else {
             // match is larger than current
-            if let Some(l) = larger_slot {
-                bt[l] = matchIndex;
-            }
+            unsafe { *bt.get_unchecked_mut(larger_slot) = matchIndex };
             commonLengthLarger = matchLength;
             if matchIndex <= btLow {
-                larger_slot = None;
+                larger_slot = BT_DUMMY;
                 break;
             }
-            larger_slot = Some(next_base);
-            matchIndex = bt[next_base];
+            larger_slot = next_base;
+            matchIndex = unsafe { *bt.get_unchecked(next_base) };
         }
 
         nbCompares -= 1;
     }
 
-    // Nullify open ends.
-    if let Some(s) = smaller_slot {
-        bt[s] = 0;
+    // Nullify open ends (upstream writes `dummy32` too).
+    if smaller_slot != BT_DUMMY {
+        bt[smaller_slot] = 0;
     }
-    if let Some(l) = larger_slot {
-        bt[l] = 0;
+    if larger_slot != BT_DUMMY {
+        bt[larger_slot] = 0;
     }
 
     let positions = if bestLength > 384 {
@@ -1051,12 +1072,19 @@ pub fn ZSTD_insertBtAndGetAllMatches(
             (0, 0, 0, 0, hashLog, 0, 0)
         };
 
-    let mut smaller_slot: Option<usize> = Some((2 * (curr & btMask)) as usize);
-    let mut larger_slot: Option<usize> = Some((2 * (curr & btMask)) as usize + 1);
+    let mut smaller_slot: usize = (2 * (curr & btMask)) as usize;
+    let mut larger_slot: usize = (2 * (curr & btMask)) as usize + 1;
     let mut matchEndIdx: u32 = curr.wrapping_add(8).wrapping_add(1);
     let mut mnum: u32 = 0;
     let mut nbCompares: u32 = 1u32 << ms.cParams.searchLog;
     let mut bestLength: usize = (lengthToBeat - 1) as usize;
+    // Invariants for the unchecked reads in the tree walk below (checked
+    // once per call). `bestLength < ilimit_pos - ip_pos` holds on entry and
+    // is kept: every path that sets `bestLength` to `ilimit_pos - ip_pos`
+    // returns or breaks. So a match reaching `ilimit_pos` is always a new
+    // best and breaks before the next-byte read, i.e. reads are at
+    // `ip_pos + matchLength < ilimit_pos <= buf.len()`.
+    assert!(ilimit_pos <= buf.len() && ip_pos + (lengthToBeat as usize) <= ilimit_pos);
 
     // ---- 1. Rep codes ----
     debug_assert!(ll0 <= 1);
@@ -1210,8 +1238,20 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     let bt = &mut ms.chainTable[..];
     let mut matchIndex = hashTable[h];
     hashTable[h] = curr;
+    // The binary-tree chain table holds `1 << chainLog` entries; every index
+    // below is `2 * (x & btMask) + {0, 1}` < `2 << btLog`.
+    assert!(bt.len() >= 2usize << btLog);
+    // As in `ZSTD_insertBt1`: without an ext-dict, walked indices stay at or
+    // above `base_offset` (a no-op unless the buffer starts after the window
+    // low, where the checked read used to panic), so match positions are
+    // below `ip_pos`.
+    let walkLow = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
+        matchLow
+    } else {
+        matchLow.max(base_off)
+    };
 
-    while nbCompares > 0 && matchIndex >= matchLow && matchIndex < curr {
+    while nbCompares > 0 && matchIndex >= walkLow && matchIndex < curr {
         let nextBase = (2 * (matchIndex & btMask)) as usize;
         let mut matchLength = commonLengthSmaller.min(commonLengthLarger);
         debug_assert!(curr > matchIndex);
@@ -1260,6 +1300,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
             }
         }
 
+        debug_assert!(ip_pos + matchLength < ilimit_pos);
         let matchByte = if dictMode == ZSTD_dictMode_e::ZSTD_extDict {
             let nextIndex = matchIndex.wrapping_add(matchLength as u32);
             if nextIndex < dictLimit {
@@ -1268,39 +1309,44 @@ pub fn ZSTD_insertBtAndGetAllMatches(
                 buf[nextIndex.wrapping_sub(base_off) as usize]
             }
         } else {
-            buf[match_pos + matchLength]
+            debug_assert!(match_pos < ip_pos);
+            // SAFETY: `base_off <= walkLow <= matchIndex < curr`, so
+            // `match_pos < ip_pos`, and `ip_pos + matchLength < ilimit_pos <=
+            // buf.len()` (see above).
+            unsafe { *buf.get_unchecked(match_pos + matchLength) }
         };
-        if matchByte < buf[ip_pos + matchLength] {
-            if let Some(s) = smaller_slot {
-                bt[s] = matchIndex;
-            }
+        // SAFETY: `ip_pos + matchLength < ilimit_pos <= buf.len()`.
+        let ipByte = unsafe { *buf.get_unchecked(ip_pos + matchLength) };
+        // SAFETY (all `bt` accesses): `smaller_slot`, `larger_slot` and
+        // `nextBase + 1` are `2 * (x & btMask) + {0, 1}` < `2 << btLog`
+        // <= `bt.len()` (asserted above).
+        if matchByte < ipByte {
+            unsafe { *bt.get_unchecked_mut(smaller_slot) = matchIndex };
             commonLengthSmaller = matchLength;
             if matchIndex <= btLow {
-                smaller_slot = None;
+                smaller_slot = BT_DUMMY;
                 break;
             }
-            smaller_slot = Some(nextBase + 1);
-            matchIndex = bt[nextBase + 1];
+            smaller_slot = nextBase + 1;
+            matchIndex = unsafe { *bt.get_unchecked(nextBase + 1) };
         } else {
-            if let Some(l) = larger_slot {
-                bt[l] = matchIndex;
-            }
+            unsafe { *bt.get_unchecked_mut(larger_slot) = matchIndex };
             commonLengthLarger = matchLength;
             if matchIndex <= btLow {
-                larger_slot = None;
+                larger_slot = BT_DUMMY;
                 break;
             }
-            larger_slot = Some(nextBase);
-            matchIndex = bt[nextBase];
+            larger_slot = nextBase;
+            matchIndex = unsafe { *bt.get_unchecked(nextBase) };
         }
         nbCompares -= 1;
     }
 
-    if let Some(s) = smaller_slot {
-        bt[s] = 0;
+    if smaller_slot != BT_DUMMY {
+        bt[smaller_slot] = 0;
     }
-    if let Some(l) = larger_slot {
-        bt[l] = 0;
+    if larger_slot != BT_DUMMY {
+        bt[larger_slot] = 0;
     }
 
     if dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState && nbCompares > 0 {
@@ -1726,6 +1772,8 @@ fn ZSTD_compressBlock_opt_generic(
     ZSTD_rescaleFreqs(optState, src, src_len, optLevel, ms.entropySeed.as_ref());
     ip += usize::from(src_pos + ip == prefixStart);
 
+    // Bound for the unchecked `priceTable` accesses in the price loops.
+    assert!(optState.priceTable.len() >= ZSTD_OPT_SIZE);
     'match_loop: while ip < ilimit {
         let mut cur: u32;
         let mut last_pos: u32;
@@ -1797,17 +1845,25 @@ fn ZSTD_compressBlock_opt_generic(
                 optState.priceTable[pos as usize].litlen = litlen + pos;
                 pos += 1;
             }
+            let opt0Price = optState.priceTable[0].price;
             for matchNb in 0..nbMatches as usize {
                 let offBase = optState.matchTable[matchNb].off;
-                let end = optState.matchTable[matchNb].len;
+                // Matches are sorted by length (the match finders and
+                // `ZSTD_optLdm_maybeAddMatch` only append longer ones), so the
+                // clamp to `maxML` is a no-op that keeps the bound below local.
+                let end = optState.matchTable[matchNb].len.min(maxML);
                 while pos <= end {
                     let matchPrice = ZSTD_getMatchPrice(offBase, pos, optState, optLevel) as i32;
-                    let sequencePrice = optState.priceTable[0].price + matchPrice;
-                    optState.priceTable[pos as usize].mlen = pos;
-                    optState.priceTable[pos as usize].off = offBase;
-                    optState.priceTable[pos as usize].litlen = 0;
-                    optState.priceTable[pos as usize].price =
-                        sequencePrice + LL_PRICE(0, optState, optLevel);
+                    let sequencePrice = opt0Price + matchPrice;
+                    let price = sequencePrice + LL_PRICE(0, optState, optLevel);
+                    // SAFETY: `pos <= maxML <= sufficient_len < ZSTD_OPT_NUM`
+                    // (`maxML > sufficient_len` took the branch above) and
+                    // `priceTable.len() >= ZSTD_OPT_SIZE` (asserted on entry).
+                    let o = unsafe { optState.priceTable.get_unchecked_mut(pos as usize) };
+                    o.mlen = pos;
+                    o.off = offBase;
+                    o.litlen = 0;
+                    o.price = price;
                     pos += 1;
                 }
             }
@@ -1946,31 +2002,39 @@ fn ZSTD_compressBlock_opt_generic(
 
             for matchNb in 0..nbMatches as usize {
                 let offset = optState.matchTable[matchNb].off;
-                let lastML = optState.matchTable[matchNb].len;
+                // Sorted matches make the clamp a no-op (see the first-match
+                // loop above); it keeps `pos < ZSTD_OPT_NUM` local.
+                let lastML = optState.matchTable[matchNb].len.min(longestML);
                 let startML = if matchNb > 0 {
                     optState.matchTable[matchNb - 1].len + 1
                 } else {
                     minMatch
                 };
                 let mut mlen = lastML;
-                loop {
+                while mlen >= startML {
                     let pos = cur + mlen;
                     let price =
                         basePrice + ZSTD_getMatchPrice(offset, mlen, optState, optLevel) as i32;
-                    if pos > last_pos || price < optState.priceTable[pos as usize].price {
+                    // SAFETY (all `priceTable` accesses in this loop): every
+                    // index is at most `pos = cur + mlen <= cur + longestML
+                    // < ZSTD_OPT_NUM` (else the branch above took the
+                    // shortest path), and `priceTable.len() >= ZSTD_OPT_SIZE`.
+                    if pos > last_pos
+                        || price < unsafe { optState.priceTable.get_unchecked(pos as usize) }.price
+                    {
                         while last_pos < pos {
                             last_pos += 1;
-                            optState.priceTable[last_pos as usize].price = ZSTD_MAX_PRICE;
-                            optState.priceTable[last_pos as usize].litlen = !0;
+                            let o =
+                                unsafe { optState.priceTable.get_unchecked_mut(last_pos as usize) };
+                            o.price = ZSTD_MAX_PRICE;
+                            o.litlen = !0;
                         }
-                        optState.priceTable[pos as usize].mlen = mlen;
-                        optState.priceTable[pos as usize].off = offset;
-                        optState.priceTable[pos as usize].litlen = 0;
-                        optState.priceTable[pos as usize].price = price;
+                        let o = unsafe { optState.priceTable.get_unchecked_mut(pos as usize) };
+                        o.mlen = mlen;
+                        o.off = offset;
+                        o.litlen = 0;
+                        o.price = price;
                     } else if optLevel == 0 {
-                        break;
-                    }
-                    if mlen == startML {
                         break;
                     }
                     mlen -= 1;

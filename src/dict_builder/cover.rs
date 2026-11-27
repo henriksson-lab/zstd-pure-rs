@@ -526,7 +526,7 @@ fn COVER_ctx_init(
     };
     ctx.displayLevel = displayLevel;
     /* Checks */
-    if totalSamplesSize < core::cmp::max(d as usize, core::mem::size_of::<u64>())
+    if trainingSamplesSize < core::cmp::max(d as usize, core::mem::size_of::<u64>())
         || totalSamplesSize >= COVER_MAX_SAMPLES_SIZE
     {
         return ERROR(ErrorCode::SrcSizeWrong);
@@ -959,6 +959,12 @@ pub fn ZDICT_trainFromBuffer_cover(
     use crate::common::error::ERR_isError;
     use crate::dict_builder::zdict::ZDICT_finalizeDictionary;
 
+    if let Err(error) = super::validate_training_buffers(
+        dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples,
+    ) {
+        return error;
+    }
+
     let displayLevel = parameters.zParams.notificationLevel as i32;
     parameters.splitPoint = 1.0;
     /* Checks */
@@ -1092,6 +1098,15 @@ pub fn ZDICT_optimizeTrainFromBuffer_cover(
 ) -> usize {
     use crate::common::error::ERR_isError;
     use crate::dict_builder::zdict::ZDICT_DICTSIZE_MIN;
+
+    if let Err(error) = super::validate_training_buffers(
+        dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples,
+    ) {
+        return error;
+    }
+    if parameters.k as usize > dictBufferCapacity {
+        return ERROR(ErrorCode::ParameterOutOfBound);
+    }
 
     let _nbThreads = parameters.nbThreads; // POOL collapsed to sequential
     let splitPoint = if parameters.splitPoint <= 0.0 {

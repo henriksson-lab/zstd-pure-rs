@@ -492,31 +492,32 @@ pub const ZDICT_MIN_SAMPLES_SIZE: usize = ZDICT_CONTENTSIZE_MIN * MINRATIO as us
 /// `buffer[pMatch..]`. Presumes a noisy guard band after the buffer end.
 fn ZDICT_count(buffer: &[u8], mut pIn: usize, mut pMatch: usize) -> usize {
     use crate::common::bits::ZSTD_NbCommonBytes;
+    const W: usize = core::mem::size_of::<usize>();
     let pStart = pIn;
     let base = buffer.as_ptr();
-    loop {
-        // SAFETY: matches upstream `ZDICT_count`, which performs unchecked
-        // word-at-a-time `MEM_readST` loads. The buffer ends with a
-        // `NOISELENGTH`(=32)-byte noisy guard band appended by
-        // `ZDICT_trainFromBuffer_legacy` (> `size_of::<usize>()`). `pIn` and
-        // `pMatch` begin at distinct in-data positions, so the two suffixes
-        // differ: the compare hits a non-zero `diff` within the guard band
-        // before either offset's 8-byte load can reach the allocation end.
-        // `ZSTD_NbCommonBytes` then bounds the final advance to the differing
-        // word. Hence every `read_unaligned` stays within `buffer`. The
-        // native-endian load mirrors `MEM_readST` (`from_ne_bytes`).
+    // Upstream relies on the noise guard band to make the suffixes differ
+    // before the end, but input with the noise's period defeats that
+    // (upstream then reads past the buffer). Word compares while both
+    // words are in bounds, then bytes up to the end: the same count
+    // whenever upstream stays in bounds.
+    while pIn.max(pMatch) + W <= buffer.len() {
+        // SAFETY: both `W`-byte loads end within `buffer` (loop condition).
         let diff = unsafe {
             core::ptr::read_unaligned(base.add(pMatch) as *const usize)
                 ^ core::ptr::read_unaligned(base.add(pIn) as *const usize)
         };
-        if diff == 0 {
-            pIn += core::mem::size_of::<usize>();
-            pMatch += core::mem::size_of::<usize>();
-            continue;
+        if diff != 0 {
+            pIn += ZSTD_NbCommonBytes(diff) as usize;
+            return pIn - pStart;
         }
-        pIn += ZSTD_NbCommonBytes(diff) as usize;
-        return pIn - pStart;
+        pIn += W;
+        pMatch += W;
     }
+    while pIn < buffer.len() && pMatch < buffer.len() && buffer[pIn] == buffer[pMatch] {
+        pIn += 1;
+        pMatch += 1;
+    }
+    pIn - pStart
 }
 
 /// Port of `dictItem`.
@@ -1109,7 +1110,12 @@ pub fn ZDICT_trainFromBuffer_legacy(
     nbSamples: u32,
     params: ZDICT_legacy_params_t,
 ) -> usize {
-    let sBuffSize = ZDICT_totalSampleSize(samplesSizes, nbSamples);
+    let sBuffSize = match super::validate_training_buffers(
+        dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples,
+    ) {
+        Ok(size) => size,
+        Err(error) => return error,
+    };
     if sBuffSize < ZDICT_MIN_SAMPLES_SIZE {
         return 0; /* not enough content => no dictionary */
     }
@@ -1194,6 +1200,14 @@ pub fn ZDICT_finalizeDictionary(
     nbSamples: u32,
     params: ZDICT_params_t,
 ) -> usize {
+    if let Err(error) = super::validate_training_buffers(
+        dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples,
+    ) {
+        return error;
+    }
+    if dictContentSize > customDictContent.len() {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    }
     const HBUFFSIZE: usize = 256;
     let mut header = [0u8; HBUFFSIZE];
     let compressionLevel = if params.compressionLevel == 0 {
@@ -1285,6 +1299,16 @@ fn ZDICT_addEntropyTablesFromBuffer_advanced(
     nbSamples: u32,
     params: ZDICT_params_t,
 ) -> usize {
+    if let Err(error) = super::validate_training_buffers(
+        dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples,
+    ) {
+        return error;
+    }
+    // Rust-only length checks; upstream accepts capacities below
+    // ZDICT_DICTSIZE_MIN here, so only the header's 8 bytes are required.
+    if dictContentSize > dictBufferCapacity || dictBufferCapacity < 8 {
+        return ERROR(ErrorCode::DstSizeTooSmall);
+    }
     let compressionLevel = if params.compressionLevel == 0 {
         ZSTD_CLEVEL_DEFAULT
     } else {

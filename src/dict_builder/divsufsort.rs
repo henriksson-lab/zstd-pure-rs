@@ -3040,7 +3040,9 @@ unsafe fn construct_BWT_indexes(
 /// dropped — not built in zstd.)
 pub fn divsufsort(T: &[u8], SA: &mut [i32], n: i32) -> i32 {
     /* Check arguments. */
-    if n < 0 {
+    // Rust: the unchecked accesses below need both slices to hold `n`
+    // entries (upstream's NULL-pointer check becomes a length check).
+    if n < 0 || T.len() < n as usize || SA.len() < n as usize {
         return -1;
     } else if n == 0 {
         return 0;

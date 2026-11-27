@@ -281,7 +281,7 @@ pub mod fastcover_c {
         ctx.displayLevel = displayLevel;
 
         /* Checks */
-        if totalSamplesSize < core::cmp::max(d as usize, core::mem::size_of::<u64>())
+        if trainingSamplesSize < core::cmp::max(d as usize, core::mem::size_of::<u64>())
             || totalSamplesSize >= FASTCOVER_MAX_SAMPLES_SIZE
         {
             return ERROR(ErrorCode::SrcSizeWrong);
@@ -426,6 +426,12 @@ pub mod fastcover_c {
         use crate::common::error::ERR_isError;
         use crate::dict_builder::cover::COVER_warnOnSmallCorpus;
         use crate::dict_builder::zdict::{ZDICT_finalizeDictionary, ZDICT_DICTSIZE_MIN};
+
+        if let Err(error) = crate::dict_builder::validate_training_buffers(
+            dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples,
+        ) {
+            return error;
+        }
 
         let displayLevel = parameters.zParams.notificationLevel as i32;
         /* Assign splitPoint and f if not provided */
@@ -585,6 +591,17 @@ pub mod fastcover_c {
             COVER_warnOnSmallCorpus,
         };
         use crate::dict_builder::zdict::ZDICT_DICTSIZE_MIN;
+
+        if let Err(error) = crate::dict_builder::validate_training_buffers(
+            dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples,
+        ) {
+            return error;
+        }
+        if parameters.k as usize > dictBufferCapacity
+            || parameters.f > FASTCOVER_MAX_F
+        {
+            return ERROR(ErrorCode::ParameterOutOfBound);
+        }
 
         let _nbThreads = parameters.nbThreads; // POOL collapsed to sequential
         let splitPoint = if parameters.splitPoint <= 0.0 {

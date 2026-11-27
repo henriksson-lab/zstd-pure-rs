@@ -953,6 +953,21 @@ fn ZSTDMT_prepareJobSequences(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
     // then `ZSTD_ldm_generateSequences` over that window. Job input lives
     // in the round buffer, so the LDM window spans it (prefix and, after
     // the buffer wraps, extDict), not only this job's overlap.
+    // An empty (final) job: upstream's window update and sequence
+    // generation are no-ops for a zero-size source. Its `start` may not
+    // point into the round buffer, so skip them rather than locating it.
+    if src_range.size == 0 {
+        ZSTDMT_serialState_noteSequencesFinished(
+            &mut mtctx.serial,
+            &mut rawSeqStore,
+            src_range,
+            job_id,
+        );
+        if let Some(job) = mtctx.jobs.get_mut(wJobID) {
+            job.rawSeqStore = rawSeqStore;
+        }
+        return 0;
+    }
     let roundStart = mtctx.roundBuff.buffer.start();
     let round: &[u8] = &mtctx.roundBuff.buffer.data;
     let Some(pos) = src_range
@@ -1303,17 +1318,32 @@ pub fn ZSTDMT_tryGetInputRange(mtctx: &mut ZSTDMT_CCtx) -> i32 {
         ZSTDMT_waitForLdmComplete(mtctx, &prefixDst);
 
         if prefix.size != 0 {
-            if let Some(srcOffset) =
-                ZSTDMT_roundBufferOffset(&mtctx.roundBuff, prefix.start, prefix.size)
-            {
-                mtctx
-                    .roundBuff
-                    .buffer
-                    .data
-                    .copy_within(srcOffset..srcOffset + prefix.size, 0);
+            // Writes go through `Vec::as_mut_ptr` rather than a `&mut [u8]`
+            // over the whole round buffer, which would conflict with
+            // workers still reading other parts of it (as in
+            // `ZSTDMT_copyToInputBuffer`).
+            let srcOffset = ZSTDMT_roundBufferOffset(&mtctx.roundBuff, prefix.start, prefix.size);
+            let data = &mut mtctx.roundBuff.buffer.data;
+            assert!(prefix.size <= data.len());
+            if let Some(srcOffset) = srcOffset {
+                assert!(srcOffset + prefix.size <= data.len());
+                // SAFETY: both ranges are in bounds (checked above);
+                // `ptr::copy` allows them to overlap.
+                unsafe {
+                    let p = data.as_mut_ptr();
+                    core::ptr::copy(p.add(srcOffset), p, prefix.size);
+                }
             } else {
                 let prefixCopy = range_as_slice(prefix).to_vec();
-                mtctx.roundBuff.buffer.data[..prefix.size].copy_from_slice(&prefixCopy);
+                // SAFETY: `prefix.size <= data.len()` (checked above) and
+                // `prefixCopy` is a separate allocation.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        prefixCopy.as_ptr(),
+                        data.as_mut_ptr(),
+                        prefix.size,
+                    );
+                }
             }
         }
         mtctx.inBuff.prefix = Range {

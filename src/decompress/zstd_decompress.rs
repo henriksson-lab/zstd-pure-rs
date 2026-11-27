@@ -8113,6 +8113,8 @@ pub fn ZSTD_decompressBegin(dctx: &mut ZSTD_DCtx) -> usize {
     // clear entropy flags, zero dictID, set stage to "awaiting
     // frame header", rebuild default FSE DTables so set_basic
     // branches in block-0 find valid defaults.
+    dctx.hufTable[0] = crate::decompress::zstd_decompress_block::ZSTD_HUFFDTABLE_CAPACITY_LOG
+        * 0x01_00_00_01;
     dctx.litEntropy = 0;
     dctx.fseEntropy = 0;
     dctx.dictID = 0;

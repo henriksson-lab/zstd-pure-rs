@@ -5637,8 +5637,8 @@ fn zstd_level_bounds_and_buffer_sizes() {
     assert_eq!(ZSTD_MAX_CLEVEL, 22);
     assert_eq!(ZSTD_CLEVEL_DEFAULT, 3);
     assert_eq!(ZSTD_NO_CLEVEL, 0);
-    // And the min-level formula: 1 - (1 << 17) = -131071.
-    assert_eq!(ZSTD_minCLevel(), 1 - (1 << 17));
+    // And the min-level formula: -ZSTD_TARGETLENGTH_MAX = -131072.
+    assert_eq!(ZSTD_minCLevel(), -(1 << 17));
 }
 
 #[test]

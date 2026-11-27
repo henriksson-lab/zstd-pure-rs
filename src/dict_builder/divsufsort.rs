@@ -11,12 +11,25 @@
 //! Compiled for the only configuration zstd uses: `ALPHABET_SIZE == 256`
 //! and `SS_BLOCKSIZE == 1024`. The C preprocessor branches for other
 //! configurations are not reproduced.
+//!
+//! Rust: the C code routinely forms pointers one element before `SA` (and
+//! past bucket ends) without dereferencing them. `ptr::offset` and
+//! `offset_from` make that undefined behaviour in Rust, so all pointer
+//! steps use `wrapping_offset` and all differences use [`pdiff`]; only
+//! dereferences need to be in bounds.
 
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 #![allow(clippy::many_single_char_names)]
 // TODO(divsufsort): remove once the full file is translated and wired up.
 #![allow(dead_code)]
+
+/// Element distance `a - b`, like `offset_from` but defined for pointers
+/// outside the allocation (C's `a - b` on `int *` the code relies on).
+#[inline(always)]
+fn pdiff<T>(a: *const T, b: *const T) -> isize {
+    (a as isize).wrapping_sub(b as isize) / core::mem::size_of::<T>() as isize
+}
 
 // ---- Constants (ALPHABET_SIZE == 256, SS_BLOCKSIZE == 1024) ----
 const ALPHABET_SIZE: i32 = 256;
@@ -125,14 +138,14 @@ fn ss_isqrt(x: i32) -> i32 {
 /// Port of `ss_compare`. Compares two suffixes.
 #[inline(always)]
 unsafe fn ss_compare(T: *const u8, p1: *const i32, p2: *const i32, depth: i32) -> i32 {
-    let mut U1 = T.offset((depth + *p1) as isize);
-    let mut U2 = T.offset((depth + *p2) as isize);
-    let U1n = T.offset((*p1.offset(1) + 2) as isize);
-    let U2n = T.offset((*p2.offset(1) + 2) as isize);
+    let mut U1 = T.wrapping_offset((depth + *p1) as isize);
+    let mut U2 = T.wrapping_offset((depth + *p2) as isize);
+    let U1n = T.wrapping_offset((*p1.wrapping_offset(1) + 2) as isize);
+    let U2n = T.wrapping_offset((*p2.wrapping_offset(1) + 2) as isize);
 
     while (U1 < U1n) && (U2 < U2n) && (*U1 == *U2) {
-        U1 = U1.offset(1);
-        U2 = U2.offset(1);
+        U1 = U1.wrapping_offset(1);
+        U2 = U2.wrapping_offset(1);
     }
 
     if U1 < U1n {
@@ -163,18 +176,18 @@ unsafe fn ss_insertionsort(
     let mut t: i32;
     let mut r: i32;
 
-    i = last.offset(-2);
+    i = last.wrapping_offset(-2);
     while first <= i {
         t = *i;
-        j = i.offset(1);
+        j = i.wrapping_offset(1);
         loop {
-            r = ss_compare(T, PA.offset(t as isize), PA.offset(*j as isize), depth);
+            r = ss_compare(T, PA.wrapping_offset(t as isize), PA.wrapping_offset(*j as isize), depth);
             if r <= 0 {
                 break;
             }
             loop {
-                *j.offset(-1) = *j;
-                j = j.offset(1);
+                *j.wrapping_offset(-1) = *j;
+                j = j.wrapping_offset(1);
                 if !((j < last) && (*j < 0)) {
                     break;
                 }
@@ -186,8 +199,8 @@ unsafe fn ss_insertionsort(
         if r == 0 {
             *j = !*j;
         }
-        *j.offset(-1) = t;
-        i = i.offset(-1);
+        *j.wrapping_offset(-1) = t;
+        i = i.wrapping_offset(-1);
     }
 }
 
@@ -202,8 +215,8 @@ unsafe fn ss_fixdown(Td: *const u8, PA: *const i32, SA: *mut i32, mut i: i32, si
     let c: i32;
     let mut d: i32;
 
-    v = *SA.offset(i as isize);
-    c = *Td.offset(*PA.offset(v as isize) as isize) as i32;
+    v = *SA.wrapping_offset(i as isize);
+    c = *Td.wrapping_offset(*PA.wrapping_offset(v as isize) as isize) as i32;
     loop {
         j = 2 * i + 1;
         if !(j < size) {
@@ -211,8 +224,8 @@ unsafe fn ss_fixdown(Td: *const u8, PA: *const i32, SA: *mut i32, mut i: i32, si
         }
         k = j;
         j += 1;
-        d = *Td.offset(*PA.offset(*SA.offset(k as isize) as isize) as isize) as i32;
-        let e = *Td.offset(*PA.offset(*SA.offset(j as isize) as isize) as isize) as i32;
+        d = *Td.wrapping_offset(*PA.wrapping_offset(*SA.wrapping_offset(k as isize) as isize) as isize) as i32;
+        let e = *Td.wrapping_offset(*PA.wrapping_offset(*SA.wrapping_offset(j as isize) as isize) as isize) as i32;
         if d < e {
             k = j;
             d = e;
@@ -220,10 +233,10 @@ unsafe fn ss_fixdown(Td: *const u8, PA: *const i32, SA: *mut i32, mut i: i32, si
         if d <= c {
             break;
         }
-        *SA.offset(i as isize) = *SA.offset(k as isize);
+        *SA.wrapping_offset(i as isize) = *SA.wrapping_offset(k as isize);
         i = k;
     }
-    *SA.offset(i as isize) = v;
+    *SA.wrapping_offset(i as isize) = v;
 }
 
 /// Port of `ss_heapsort`. Simple top-down heapsort.
@@ -235,12 +248,12 @@ unsafe fn ss_heapsort(Td: *const u8, PA: *const i32, SA: *mut i32, size: i32) {
     m = size;
     if (size % 2) == 0 {
         m -= 1;
-        if (*Td.offset(*PA.offset(*SA.offset((m / 2) as isize) as isize) as isize) as i32)
-            < (*Td.offset(*PA.offset(*SA.offset(m as isize) as isize) as isize) as i32)
+        if (*Td.wrapping_offset(*PA.wrapping_offset(*SA.wrapping_offset((m / 2) as isize) as isize) as isize) as i32)
+            < (*Td.wrapping_offset(*PA.wrapping_offset(*SA.wrapping_offset(m as isize) as isize) as isize) as i32)
         {
-            t = *SA.offset(m as isize);
-            *SA.offset(m as isize) = *SA.offset((m / 2) as isize);
-            *SA.offset((m / 2) as isize) = t;
+            t = *SA.wrapping_offset(m as isize);
+            *SA.wrapping_offset(m as isize) = *SA.wrapping_offset((m / 2) as isize);
+            *SA.wrapping_offset((m / 2) as isize) = t;
         }
     }
 
@@ -250,17 +263,17 @@ unsafe fn ss_heapsort(Td: *const u8, PA: *const i32, SA: *mut i32, size: i32) {
         i -= 1;
     }
     if (size % 2) == 0 {
-        t = *SA.offset(0);
-        *SA.offset(0) = *SA.offset(m as isize);
-        *SA.offset(m as isize) = t;
+        t = *SA.wrapping_offset(0);
+        *SA.wrapping_offset(0) = *SA.wrapping_offset(m as isize);
+        *SA.wrapping_offset(m as isize) = t;
         ss_fixdown(Td, PA, SA, 0, m);
     }
     i = m - 1;
     while 0 < i {
-        t = *SA.offset(0);
-        *SA.offset(0) = *SA.offset(i as isize);
+        t = *SA.wrapping_offset(0);
+        *SA.wrapping_offset(0) = *SA.wrapping_offset(i as isize);
         ss_fixdown(Td, PA, SA, 0, i);
-        *SA.offset(i as isize) = t;
+        *SA.wrapping_offset(i as isize) = t;
         i -= 1;
     }
 }
@@ -276,16 +289,16 @@ unsafe fn ss_median3(
     mut v2: *mut i32,
     v3: *mut i32,
 ) -> *mut i32 {
-    if (*Td.offset(*PA.offset(*v1 as isize) as isize))
-        > (*Td.offset(*PA.offset(*v2 as isize) as isize))
+    if (*Td.wrapping_offset(*PA.wrapping_offset(*v1 as isize) as isize))
+        > (*Td.wrapping_offset(*PA.wrapping_offset(*v2 as isize) as isize))
     {
         core::mem::swap(&mut v1, &mut v2);
     }
-    if (*Td.offset(*PA.offset(*v2 as isize) as isize))
-        > (*Td.offset(*PA.offset(*v3 as isize) as isize))
+    if (*Td.wrapping_offset(*PA.wrapping_offset(*v2 as isize) as isize))
+        > (*Td.wrapping_offset(*PA.wrapping_offset(*v3 as isize) as isize))
     {
-        if (*Td.offset(*PA.offset(*v1 as isize) as isize))
-            > (*Td.offset(*PA.offset(*v3 as isize) as isize))
+        if (*Td.wrapping_offset(*PA.wrapping_offset(*v1 as isize) as isize))
+            > (*Td.wrapping_offset(*PA.wrapping_offset(*v3 as isize) as isize))
         {
             return v1;
         } else {
@@ -306,35 +319,35 @@ unsafe fn ss_median5(
     mut v4: *mut i32,
     mut v5: *mut i32,
 ) -> *mut i32 {
-    if (*Td.offset(*PA.offset(*v2 as isize) as isize))
-        > (*Td.offset(*PA.offset(*v3 as isize) as isize))
+    if (*Td.wrapping_offset(*PA.wrapping_offset(*v2 as isize) as isize))
+        > (*Td.wrapping_offset(*PA.wrapping_offset(*v3 as isize) as isize))
     {
         core::mem::swap(&mut v2, &mut v3);
     }
-    if (*Td.offset(*PA.offset(*v4 as isize) as isize))
-        > (*Td.offset(*PA.offset(*v5 as isize) as isize))
+    if (*Td.wrapping_offset(*PA.wrapping_offset(*v4 as isize) as isize))
+        > (*Td.wrapping_offset(*PA.wrapping_offset(*v5 as isize) as isize))
     {
         core::mem::swap(&mut v4, &mut v5);
     }
-    if (*Td.offset(*PA.offset(*v2 as isize) as isize))
-        > (*Td.offset(*PA.offset(*v4 as isize) as isize))
+    if (*Td.wrapping_offset(*PA.wrapping_offset(*v2 as isize) as isize))
+        > (*Td.wrapping_offset(*PA.wrapping_offset(*v4 as isize) as isize))
     {
         core::mem::swap(&mut v2, &mut v4);
         core::mem::swap(&mut v3, &mut v5);
     }
-    if (*Td.offset(*PA.offset(*v1 as isize) as isize))
-        > (*Td.offset(*PA.offset(*v3 as isize) as isize))
+    if (*Td.wrapping_offset(*PA.wrapping_offset(*v1 as isize) as isize))
+        > (*Td.wrapping_offset(*PA.wrapping_offset(*v3 as isize) as isize))
     {
         core::mem::swap(&mut v1, &mut v3);
     }
-    if (*Td.offset(*PA.offset(*v1 as isize) as isize))
-        > (*Td.offset(*PA.offset(*v4 as isize) as isize))
+    if (*Td.wrapping_offset(*PA.wrapping_offset(*v1 as isize) as isize))
+        > (*Td.wrapping_offset(*PA.wrapping_offset(*v4 as isize) as isize))
     {
         core::mem::swap(&mut v1, &mut v4);
         core::mem::swap(&mut v3, &mut v5);
     }
-    if (*Td.offset(*PA.offset(*v3 as isize) as isize))
-        > (*Td.offset(*PA.offset(*v4 as isize) as isize))
+    if (*Td.wrapping_offset(*PA.wrapping_offset(*v3 as isize) as isize))
+        > (*Td.wrapping_offset(*PA.wrapping_offset(*v4 as isize) as isize))
     {
         return v4;
     }
@@ -352,22 +365,22 @@ unsafe fn ss_pivot(
     let mut middle: *mut i32;
     let mut t: i32;
 
-    t = last.offset_from(first) as i32;
-    middle = first.offset((t / 2) as isize);
+    t = pdiff(last, first) as i32;
+    middle = first.wrapping_offset((t / 2) as isize);
 
     if t <= 512 {
         if t <= 32 {
-            return ss_median3(Td, PA, first, middle, last.offset(-1));
+            return ss_median3(Td, PA, first, middle, last.wrapping_offset(-1));
         } else {
             t >>= 2;
             return ss_median5(
                 Td,
                 PA,
                 first,
-                first.offset(t as isize),
+                first.wrapping_offset(t as isize),
                 middle,
-                last.offset(-1 - t as isize),
-                last.offset(-1),
+                last.wrapping_offset(-1 - t as isize),
+                last.wrapping_offset(-1),
             );
         }
     }
@@ -376,22 +389,22 @@ unsafe fn ss_pivot(
         Td,
         PA,
         first,
-        first.offset(t as isize),
-        first.offset((t << 1) as isize),
+        first.wrapping_offset(t as isize),
+        first.wrapping_offset((t << 1) as isize),
     );
     middle = ss_median3(
         Td,
         PA,
-        middle.offset(-(t as isize)),
+        middle.wrapping_offset(-(t as isize)),
         middle,
-        middle.offset(t as isize),
+        middle.wrapping_offset(t as isize),
     );
     last = ss_median3(
         Td,
         PA,
-        last.offset(-1 - (t << 1) as isize),
-        last.offset(-1 - t as isize),
-        last.offset(-1),
+        last.wrapping_offset(-1 - (t << 1) as isize),
+        last.wrapping_offset(-1 - t as isize),
+        last.wrapping_offset(-1),
     );
     ss_median3(Td, PA, first, middle, last)
 }
@@ -404,22 +417,22 @@ unsafe fn ss_partition(PA: *const i32, first: *mut i32, last: *mut i32, depth: i
     let mut a: *mut i32;
     let mut b: *mut i32;
     let mut t: i32;
-    a = first.offset(-1);
+    a = first.wrapping_offset(-1);
     b = last;
     loop {
         loop {
-            a = a.offset(1);
+            a = a.wrapping_offset(1);
             if !((a < b)
-                && ((*PA.offset(*a as isize) + depth) >= (*PA.offset((*a + 1) as isize) + 1)))
+                && ((*PA.wrapping_offset(*a as isize) + depth) >= (*PA.wrapping_offset((*a + 1) as isize) + 1)))
             {
                 break;
             }
             *a = !*a;
         }
         loop {
-            b = b.offset(-1);
+            b = b.wrapping_offset(-1);
             if !((a < b)
-                && ((*PA.offset(*b as isize) + depth) < (*PA.offset((*b + 1) as isize) + 1)))
+                && ((*PA.wrapping_offset(*b as isize) + depth) < (*PA.wrapping_offset((*b + 1) as isize) + 1)))
             {
                 break;
             }
@@ -497,74 +510,74 @@ unsafe fn ss_mintrosort(
         }};
     }
 
-    limit = ss_ilg(last.offset_from(first) as i32);
+    limit = ss_ilg(pdiff(last, first) as i32);
     loop {
-        if (last.offset_from(first) as i32) <= SS_INSERTIONSORT_THRESHOLD {
-            if 1 < last.offset_from(first) as i32 {
+        if (pdiff(last, first) as i32) <= SS_INSERTIONSORT_THRESHOLD {
+            if 1 < pdiff(last, first) as i32 {
                 ss_insertionsort(T, PA, first, last, depth);
             }
             stack_pop!(first, last, depth, limit);
             continue;
         }
 
-        let Td = T.offset(depth as isize);
+        let Td = T.wrapping_offset(depth as isize);
         let prev_limit = limit;
         limit -= 1;
         if prev_limit == 0 {
-            ss_heapsort(Td, PA, first, last.offset_from(first) as i32);
+            ss_heapsort(Td, PA, first, pdiff(last, first) as i32);
         }
         if limit < 0 {
-            a = first.offset(1);
-            v = *Td.offset(*PA.offset(*first as isize) as isize) as i32;
+            a = first.wrapping_offset(1);
+            v = *Td.wrapping_offset(*PA.wrapping_offset(*first as isize) as isize) as i32;
             while a < last {
-                x = *Td.offset(*PA.offset(*a as isize) as isize) as i32;
+                x = *Td.wrapping_offset(*PA.wrapping_offset(*a as isize) as isize) as i32;
                 if x != v {
-                    if 1 < a.offset_from(first) as i32 {
+                    if 1 < pdiff(a, first) as i32 {
                         break;
                     }
                     v = x;
                     first = a;
                 }
-                a = a.offset(1);
+                a = a.wrapping_offset(1);
             }
-            if (*Td.offset((*PA.offset(*first as isize) - 1) as isize) as i32) < v {
+            if (*Td.wrapping_offset((*PA.wrapping_offset(*first as isize) - 1) as isize) as i32) < v {
                 first = ss_partition(PA, first, a, depth);
             }
-            if (a.offset_from(first) as i32) <= (last.offset_from(a) as i32) {
-                if 1 < a.offset_from(first) as i32 {
+            if (pdiff(a, first) as i32) <= (pdiff(last, a) as i32) {
+                if 1 < pdiff(a, first) as i32 {
                     stack_push!(a, last, depth, -1);
                     last = a;
                     depth += 1;
-                    limit = ss_ilg(a.offset_from(first) as i32);
+                    limit = ss_ilg(pdiff(a, first) as i32);
                 } else {
                     first = a;
                     limit = -1;
                 }
-            } else if 1 < last.offset_from(a) as i32 {
-                stack_push!(first, a, depth + 1, ss_ilg(a.offset_from(first) as i32));
+            } else if 1 < pdiff(last, a) as i32 {
+                stack_push!(first, a, depth + 1, ss_ilg(pdiff(a, first) as i32));
                 first = a;
                 limit = -1;
             } else {
                 last = a;
                 depth += 1;
-                limit = ss_ilg(a.offset_from(first) as i32);
+                limit = ss_ilg(pdiff(a, first) as i32);
             }
             continue;
         }
 
         /* choose pivot */
         a = ss_pivot(Td, PA, first, last);
-        v = *Td.offset(*PA.offset(*a as isize) as isize) as i32;
+        v = *Td.wrapping_offset(*PA.wrapping_offset(*a as isize) as isize) as i32;
         core::ptr::swap(first, a);
 
         /* partition */
         b = first;
         loop {
-            b = b.offset(1);
+            b = b.wrapping_offset(1);
             if !(b < last) {
                 break;
             }
-            x = *Td.offset(*PA.offset(*b as isize) as isize) as i32;
+            x = *Td.wrapping_offset(*PA.wrapping_offset(*b as isize) as isize) as i32;
             if x != v {
                 break;
             }
@@ -572,27 +585,27 @@ unsafe fn ss_mintrosort(
         a = b;
         if (a < last) && (x < v) {
             loop {
-                b = b.offset(1);
+                b = b.wrapping_offset(1);
                 if !(b < last) {
                     break;
                 }
-                x = *Td.offset(*PA.offset(*b as isize) as isize) as i32;
+                x = *Td.wrapping_offset(*PA.wrapping_offset(*b as isize) as isize) as i32;
                 if x > v {
                     break;
                 }
                 if x == v {
                     core::ptr::swap(b, a);
-                    a = a.offset(1);
+                    a = a.wrapping_offset(1);
                 }
             }
         }
         c = last;
         loop {
-            c = c.offset(-1);
+            c = c.wrapping_offset(-1);
             if !(b < c) {
                 break;
             }
-            x = *Td.offset(*PA.offset(*c as isize) as isize) as i32;
+            x = *Td.wrapping_offset(*PA.wrapping_offset(*c as isize) as isize) as i32;
             if x != v {
                 break;
             }
@@ -600,98 +613,98 @@ unsafe fn ss_mintrosort(
         d = c;
         if (b < d) && (x > v) {
             loop {
-                c = c.offset(-1);
+                c = c.wrapping_offset(-1);
                 if !(b < c) {
                     break;
                 }
-                x = *Td.offset(*PA.offset(*c as isize) as isize) as i32;
+                x = *Td.wrapping_offset(*PA.wrapping_offset(*c as isize) as isize) as i32;
                 if x < v {
                     break;
                 }
                 if x == v {
                     core::ptr::swap(c, d);
-                    d = d.offset(-1);
+                    d = d.wrapping_offset(-1);
                 }
             }
         }
         while b < c {
             core::ptr::swap(b, c);
             loop {
-                b = b.offset(1);
+                b = b.wrapping_offset(1);
                 if !(b < c) {
                     break;
                 }
-                x = *Td.offset(*PA.offset(*b as isize) as isize) as i32;
+                x = *Td.wrapping_offset(*PA.wrapping_offset(*b as isize) as isize) as i32;
                 if x > v {
                     break;
                 }
                 if x == v {
                     core::ptr::swap(b, a);
-                    a = a.offset(1);
+                    a = a.wrapping_offset(1);
                 }
             }
             loop {
-                c = c.offset(-1);
+                c = c.wrapping_offset(-1);
                 if !(b < c) {
                     break;
                 }
-                x = *Td.offset(*PA.offset(*c as isize) as isize) as i32;
+                x = *Td.wrapping_offset(*PA.wrapping_offset(*c as isize) as isize) as i32;
                 if x < v {
                     break;
                 }
                 if x == v {
                     core::ptr::swap(c, d);
-                    d = d.offset(-1);
+                    d = d.wrapping_offset(-1);
                 }
             }
         }
 
         if a <= d {
-            c = b.offset(-1);
+            c = b.wrapping_offset(-1);
 
-            s = a.offset_from(first) as i32;
-            t = b.offset_from(a) as i32;
+            s = pdiff(a, first) as i32;
+            t = pdiff(b, a) as i32;
             if s > t {
                 s = t;
             }
             e = first;
-            f = b.offset(-(s as isize));
+            f = b.wrapping_offset(-(s as isize));
             while 0 < s {
                 core::ptr::swap(e, f);
                 s -= 1;
-                e = e.offset(1);
-                f = f.offset(1);
+                e = e.wrapping_offset(1);
+                f = f.wrapping_offset(1);
             }
-            s = d.offset_from(c) as i32;
-            t = last.offset_from(d).wrapping_sub(1) as i32;
+            s = pdiff(d, c) as i32;
+            t = pdiff(last, d).wrapping_sub(1) as i32;
             if s > t {
                 s = t;
             }
             e = b;
-            f = last.offset(-(s as isize));
+            f = last.wrapping_offset(-(s as isize));
             while 0 < s {
                 core::ptr::swap(e, f);
                 s -= 1;
-                e = e.offset(1);
-                f = f.offset(1);
+                e = e.wrapping_offset(1);
+                f = f.wrapping_offset(1);
             }
 
-            a = first.offset(b.offset_from(a));
-            c = last.offset(-(d.offset_from(c)));
-            b = if v <= (*Td.offset((*PA.offset(*a as isize) - 1) as isize) as i32) {
+            a = first.wrapping_offset(pdiff(b, a));
+            c = last.wrapping_offset(-(pdiff(d, c)));
+            b = if v <= (*Td.wrapping_offset((*PA.wrapping_offset(*a as isize) - 1) as isize) as i32) {
                 a
             } else {
                 ss_partition(PA, a, c, depth)
             };
 
-            if (a.offset_from(first) as i32) <= (last.offset_from(c) as i32) {
-                if (last.offset_from(c) as i32) <= (c.offset_from(b) as i32) {
-                    stack_push!(b, c, depth + 1, ss_ilg(c.offset_from(b) as i32));
+            if (pdiff(a, first) as i32) <= (pdiff(last, c) as i32) {
+                if (pdiff(last, c) as i32) <= (pdiff(c, b) as i32) {
+                    stack_push!(b, c, depth + 1, ss_ilg(pdiff(c, b) as i32));
                     stack_push!(c, last, depth, limit);
                     last = a;
-                } else if (a.offset_from(first) as i32) <= (c.offset_from(b) as i32) {
+                } else if (pdiff(a, first) as i32) <= (pdiff(c, b) as i32) {
                     stack_push!(c, last, depth, limit);
-                    stack_push!(b, c, depth + 1, ss_ilg(c.offset_from(b) as i32));
+                    stack_push!(b, c, depth + 1, ss_ilg(pdiff(c, b) as i32));
                     last = a;
                 } else {
                     stack_push!(c, last, depth, limit);
@@ -699,15 +712,15 @@ unsafe fn ss_mintrosort(
                     first = b;
                     last = c;
                     depth += 1;
-                    limit = ss_ilg(c.offset_from(b) as i32);
+                    limit = ss_ilg(pdiff(c, b) as i32);
                 }
-            } else if (a.offset_from(first) as i32) <= (c.offset_from(b) as i32) {
-                stack_push!(b, c, depth + 1, ss_ilg(c.offset_from(b) as i32));
+            } else if (pdiff(a, first) as i32) <= (pdiff(c, b) as i32) {
+                stack_push!(b, c, depth + 1, ss_ilg(pdiff(c, b) as i32));
                 stack_push!(first, a, depth, limit);
                 first = c;
-            } else if (last.offset_from(c) as i32) <= (c.offset_from(b) as i32) {
+            } else if (pdiff(last, c) as i32) <= (pdiff(c, b) as i32) {
                 stack_push!(first, a, depth, limit);
-                stack_push!(b, c, depth + 1, ss_ilg(c.offset_from(b) as i32));
+                stack_push!(b, c, depth + 1, ss_ilg(pdiff(c, b) as i32));
                 first = c;
             } else {
                 stack_push!(first, a, depth, limit);
@@ -715,13 +728,13 @@ unsafe fn ss_mintrosort(
                 first = b;
                 last = c;
                 depth += 1;
-                limit = ss_ilg(c.offset_from(b) as i32);
+                limit = ss_ilg(pdiff(c, b) as i32);
             }
         } else {
             limit += 1;
-            if (*Td.offset((*PA.offset(*first as isize) - 1) as isize) as i32) < v {
+            if (*Td.wrapping_offset((*PA.wrapping_offset(*first as isize) - 1) as isize) as i32) < v {
                 first = ss_partition(PA, first, last, depth);
-                limit = ss_ilg(last.offset_from(first) as i32);
+                limit = ss_ilg(pdiff(last, first) as i32);
             }
             depth += 1;
         }
@@ -739,8 +752,8 @@ unsafe fn ss_blockswap(mut a: *mut i32, mut b: *mut i32, mut n: i32) {
         *a = *b;
         *b = t;
         n -= 1;
-        a = a.offset(1);
-        b = b.offset(1);
+        a = a.wrapping_offset(1);
+        b = b.wrapping_offset(1);
     }
 }
 
@@ -752,23 +765,23 @@ unsafe fn ss_rotate(mut first: *mut i32, middle: *mut i32, mut last: *mut i32) {
     let mut t: i32;
     let mut l: i32;
     let mut r: i32;
-    l = middle.offset_from(first) as i32;
-    r = last.offset_from(middle) as i32;
+    l = pdiff(middle, first) as i32;
+    r = pdiff(last, middle) as i32;
     while (0 < l) && (0 < r) {
         if l == r {
             ss_blockswap(first, middle, l);
             break;
         }
         if l < r {
-            a = last.offset(-1);
-            b = middle.offset(-1);
+            a = last.wrapping_offset(-1);
+            b = middle.wrapping_offset(-1);
             t = *a;
             loop {
                 // *a-- = *b, *b-- = *a;
                 *a = *b;
-                a = a.offset(-1);
+                a = a.wrapping_offset(-1);
                 *b = *a;
-                b = b.offset(-1);
+                b = b.wrapping_offset(-1);
                 if b < first {
                     *a = t;
                     last = a;
@@ -776,8 +789,8 @@ unsafe fn ss_rotate(mut first: *mut i32, middle: *mut i32, mut last: *mut i32) {
                     if r <= l {
                         break;
                     }
-                    a = a.offset(-1);
-                    b = middle.offset(-1);
+                    a = a.wrapping_offset(-1);
+                    b = middle.wrapping_offset(-1);
                     t = *a;
                 }
             }
@@ -788,17 +801,17 @@ unsafe fn ss_rotate(mut first: *mut i32, middle: *mut i32, mut last: *mut i32) {
             loop {
                 // *a++ = *b, *b++ = *a;
                 *a = *b;
-                a = a.offset(1);
+                a = a.wrapping_offset(1);
                 *b = *a;
-                b = b.offset(1);
+                b = b.wrapping_offset(1);
                 if last <= b {
                     *a = t;
-                    first = a.offset(1);
+                    first = a.wrapping_offset(1);
                     l -= r + 1;
                     if l <= r {
                         break;
                     }
-                    a = a.offset(1);
+                    a = a.wrapping_offset(1);
                     b = middle;
                     t = *a;
                 }
@@ -828,27 +841,27 @@ unsafe fn ss_inplacemerge(
     let mut x: i32;
 
     loop {
-        if *last.offset(-1) < 0 {
+        if *last.wrapping_offset(-1) < 0 {
             x = 1;
-            p = PA.offset((!*last.offset(-1)) as isize);
+            p = PA.wrapping_offset((!*last.wrapping_offset(-1)) as isize);
         } else {
             x = 0;
-            p = PA.offset((*last.offset(-1)) as isize);
+            p = PA.wrapping_offset((*last.wrapping_offset(-1)) as isize);
         }
         a = first;
-        len = middle.offset_from(first) as i32;
+        len = pdiff(middle, first) as i32;
         half = len >> 1;
         r = -1;
         while 0 < len {
-            b = a.offset(half as isize);
+            b = a.wrapping_offset(half as isize);
             q = ss_compare(
                 T,
-                PA.offset(if 0 <= *b { *b } else { !*b } as isize),
+                PA.wrapping_offset(if 0 <= *b { *b } else { !*b } as isize),
                 p,
                 depth,
             );
             if q < 0 {
-                a = b.offset(1);
+                a = b.wrapping_offset(1);
                 half -= (len & 1) ^ 1;
             } else {
                 r = q;
@@ -861,16 +874,16 @@ unsafe fn ss_inplacemerge(
                 *a = !*a;
             }
             ss_rotate(a, middle, last);
-            last = last.offset(-(middle.offset_from(a)));
+            last = last.wrapping_offset(-(pdiff(middle, a)));
             middle = a;
             if first == middle {
                 break;
             }
         }
-        last = last.offset(-1);
+        last = last.wrapping_offset(-1);
         if x != 0 {
             loop {
-                last = last.offset(-1);
+                last = last.wrapping_offset(-1);
                 if !(*last < 0) {
                     break;
                 }
@@ -901,25 +914,25 @@ unsafe fn ss_mergeforward(
     let t: i32;
     let mut r: i32;
 
-    bufend = buf.offset(middle.offset_from(first)).offset(-1);
-    ss_blockswap(buf, first, middle.offset_from(first) as i32);
+    bufend = buf.wrapping_offset(pdiff(middle, first)).wrapping_offset(-1);
+    ss_blockswap(buf, first, pdiff(middle, first) as i32);
 
     a = first;
     t = *a;
     b = buf;
     c = middle;
     loop {
-        r = ss_compare(T, PA.offset(*b as isize), PA.offset(*c as isize), depth);
+        r = ss_compare(T, PA.wrapping_offset(*b as isize), PA.wrapping_offset(*c as isize), depth);
         if r < 0 {
             loop {
                 *a = *b;
-                a = a.offset(1);
+                a = a.wrapping_offset(1);
                 if bufend <= b {
                     *bufend = t;
                     return;
                 }
                 *b = *a;
-                b = b.offset(1);
+                b = b.wrapping_offset(1);
                 if !(*b < 0) {
                     break;
                 }
@@ -927,15 +940,15 @@ unsafe fn ss_mergeforward(
         } else if r > 0 {
             loop {
                 *a = *c;
-                a = a.offset(1);
+                a = a.wrapping_offset(1);
                 *c = *a;
-                c = c.offset(1);
+                c = c.wrapping_offset(1);
                 if last <= c {
                     while b < bufend {
                         *a = *b;
-                        a = a.offset(1);
+                        a = a.wrapping_offset(1);
                         *b = *a;
-                        b = b.offset(1);
+                        b = b.wrapping_offset(1);
                     }
                     *a = *b;
                     *b = t;
@@ -949,28 +962,28 @@ unsafe fn ss_mergeforward(
             *c = !*c;
             loop {
                 *a = *b;
-                a = a.offset(1);
+                a = a.wrapping_offset(1);
                 if bufend <= b {
                     *bufend = t;
                     return;
                 }
                 *b = *a;
-                b = b.offset(1);
+                b = b.wrapping_offset(1);
                 if !(*b < 0) {
                     break;
                 }
             }
             loop {
                 *a = *c;
-                a = a.offset(1);
+                a = a.wrapping_offset(1);
                 *c = *a;
-                c = c.offset(1);
+                c = c.wrapping_offset(1);
                 if last <= c {
                     while b < bufend {
                         *a = *b;
-                        a = a.offset(1);
+                        a = a.wrapping_offset(1);
                         *b = *a;
-                        b = b.offset(1);
+                        b = b.wrapping_offset(1);
                     }
                     *a = *b;
                     *b = t;
@@ -1004,35 +1017,35 @@ unsafe fn ss_mergebackward(
     let mut r: i32;
     let mut x: i32;
 
-    bufend = buf.offset(last.offset_from(middle)).offset(-1);
-    ss_blockswap(buf, middle, last.offset_from(middle) as i32);
+    bufend = buf.wrapping_offset(pdiff(last, middle)).wrapping_offset(-1);
+    ss_blockswap(buf, middle, pdiff(last, middle) as i32);
 
     x = 0;
     if *bufend < 0 {
-        p1 = PA.offset((!*bufend) as isize);
+        p1 = PA.wrapping_offset((!*bufend) as isize);
         x |= 1;
     } else {
-        p1 = PA.offset((*bufend) as isize);
+        p1 = PA.wrapping_offset((*bufend) as isize);
     }
-    if *middle.offset(-1) < 0 {
-        p2 = PA.offset((!*middle.offset(-1)) as isize);
+    if *middle.wrapping_offset(-1) < 0 {
+        p2 = PA.wrapping_offset((!*middle.wrapping_offset(-1)) as isize);
         x |= 2;
     } else {
-        p2 = PA.offset((*middle.offset(-1)) as isize);
+        p2 = PA.wrapping_offset((*middle.wrapping_offset(-1)) as isize);
     }
-    a = last.offset(-1);
+    a = last.wrapping_offset(-1);
     t = *a;
     b = bufend;
-    c = middle.offset(-1);
+    c = middle.wrapping_offset(-1);
     loop {
         r = ss_compare(T, p1, p2, depth);
         if 0 < r {
             if (x & 1) != 0 {
                 loop {
                     *a = *b;
-                    a = a.offset(-1);
+                    a = a.wrapping_offset(-1);
                     *b = *a;
-                    b = b.offset(-1);
+                    b = b.wrapping_offset(-1);
                     if !(*b < 0) {
                         break;
                     }
@@ -1040,26 +1053,26 @@ unsafe fn ss_mergebackward(
                 x ^= 1;
             }
             *a = *b;
-            a = a.offset(-1);
+            a = a.wrapping_offset(-1);
             if b <= buf {
                 *buf = t;
                 break;
             }
             *b = *a;
-            b = b.offset(-1);
+            b = b.wrapping_offset(-1);
             if *b < 0 {
-                p1 = PA.offset((!*b) as isize);
+                p1 = PA.wrapping_offset((!*b) as isize);
                 x |= 1;
             } else {
-                p1 = PA.offset((*b) as isize);
+                p1 = PA.wrapping_offset((*b) as isize);
             }
         } else if r < 0 {
             if (x & 2) != 0 {
                 loop {
                     *a = *c;
-                    a = a.offset(-1);
+                    a = a.wrapping_offset(-1);
                     *c = *a;
-                    c = c.offset(-1);
+                    c = c.wrapping_offset(-1);
                     if !(*c < 0) {
                         break;
                     }
@@ -1067,33 +1080,33 @@ unsafe fn ss_mergebackward(
                 x ^= 2;
             }
             *a = *c;
-            a = a.offset(-1);
+            a = a.wrapping_offset(-1);
             *c = *a;
-            c = c.offset(-1);
+            c = c.wrapping_offset(-1);
             if c < first {
                 while buf < b {
                     *a = *b;
-                    a = a.offset(-1);
+                    a = a.wrapping_offset(-1);
                     *b = *a;
-                    b = b.offset(-1);
+                    b = b.wrapping_offset(-1);
                 }
                 *a = *b;
                 *b = t;
                 break;
             }
             if *c < 0 {
-                p2 = PA.offset((!*c) as isize);
+                p2 = PA.wrapping_offset((!*c) as isize);
                 x |= 2;
             } else {
-                p2 = PA.offset((*c) as isize);
+                p2 = PA.wrapping_offset((*c) as isize);
             }
         } else {
             if (x & 1) != 0 {
                 loop {
                     *a = *b;
-                    a = a.offset(-1);
+                    a = a.wrapping_offset(-1);
                     *b = *a;
-                    b = b.offset(-1);
+                    b = b.wrapping_offset(-1);
                     if !(*b < 0) {
                         break;
                     }
@@ -1101,19 +1114,19 @@ unsafe fn ss_mergebackward(
                 x ^= 1;
             }
             *a = !*b;
-            a = a.offset(-1);
+            a = a.wrapping_offset(-1);
             if b <= buf {
                 *buf = t;
                 break;
             }
             *b = *a;
-            b = b.offset(-1);
+            b = b.wrapping_offset(-1);
             if (x & 2) != 0 {
                 loop {
                     *a = *c;
-                    a = a.offset(-1);
+                    a = a.wrapping_offset(-1);
                     *c = *a;
-                    c = c.offset(-1);
+                    c = c.wrapping_offset(-1);
                     if !(*c < 0) {
                         break;
                     }
@@ -1121,31 +1134,31 @@ unsafe fn ss_mergebackward(
                 x ^= 2;
             }
             *a = *c;
-            a = a.offset(-1);
+            a = a.wrapping_offset(-1);
             *c = *a;
-            c = c.offset(-1);
+            c = c.wrapping_offset(-1);
             if c < first {
                 while buf < b {
                     *a = *b;
-                    a = a.offset(-1);
+                    a = a.wrapping_offset(-1);
                     *b = *a;
-                    b = b.offset(-1);
+                    b = b.wrapping_offset(-1);
                 }
                 *a = *b;
                 *b = t;
                 break;
             }
             if *b < 0 {
-                p1 = PA.offset((!*b) as isize);
+                p1 = PA.wrapping_offset((!*b) as isize);
                 x |= 1;
             } else {
-                p1 = PA.offset((*b) as isize);
+                p1 = PA.wrapping_offset((*b) as isize);
             }
             if *c < 0 {
-                p2 = PA.offset((!*c) as isize);
+                p2 = PA.wrapping_offset((!*c) as isize);
                 x |= 2;
             } else {
-                p2 = PA.offset((*c) as isize);
+                p2 = PA.wrapping_offset((*c) as isize);
             }
         }
     }
@@ -1206,8 +1219,8 @@ unsafe fn ss_swapmerge(
                 || (((cc & 2) != 0)
                     && (ss_compare(
                         T,
-                        PA.offset(getidx(*aa.offset(-1)) as isize),
-                        PA.offset(*aa as isize),
+                        PA.wrapping_offset(getidx(*aa.wrapping_offset(-1)) as isize),
+                        PA.wrapping_offset(*aa as isize),
                         depth,
                     ) == 0))
             {
@@ -1216,8 +1229,8 @@ unsafe fn ss_swapmerge(
             if ((cc & 4) != 0)
                 && (ss_compare(
                     T,
-                    PA.offset(getidx(*bb.offset(-1)) as isize),
-                    PA.offset(*bb as isize),
+                    PA.wrapping_offset(getidx(*bb.wrapping_offset(-1)) as isize),
+                    PA.wrapping_offset(*bb as isize),
                     depth,
                 ) == 0)
             {
@@ -1251,7 +1264,7 @@ unsafe fn ss_swapmerge(
 
     check = 0;
     loop {
-        if (last.offset_from(middle) as i32) <= bufsize {
+        if (pdiff(last, middle) as i32) <= bufsize {
             if (first < middle) && (middle < last) {
                 ss_mergebackward(T, PA, first, middle, last, buf, depth);
             }
@@ -1260,7 +1273,7 @@ unsafe fn ss_swapmerge(
             continue;
         }
 
-        if (middle.offset_from(first) as i32) <= bufsize {
+        if (pdiff(middle, first) as i32) <= bufsize {
             if first < middle {
                 ss_mergeforward(T, PA, first, middle, last, buf, depth);
             }
@@ -1271,15 +1284,15 @@ unsafe fn ss_swapmerge(
 
         m = 0;
         len = core::cmp::min(
-            middle.offset_from(first) as i32,
-            last.offset_from(middle) as i32,
+            pdiff(middle, first) as i32,
+            pdiff(last, middle) as i32,
         );
         half = len >> 1;
         while 0 < len {
             if ss_compare(
                 T,
-                PA.offset(getidx(*middle.offset((m + half) as isize)) as isize),
-                PA.offset(getidx(*middle.offset((-m - half - 1) as isize)) as isize),
+                PA.wrapping_offset(getidx(*middle.wrapping_offset((m + half) as isize)) as isize),
+                PA.wrapping_offset(getidx(*middle.wrapping_offset((-m - half - 1) as isize)) as isize),
                 depth,
             ) < 0
             {
@@ -1291,8 +1304,8 @@ unsafe fn ss_swapmerge(
         }
 
         if 0 < m {
-            lm = middle.offset(-(m as isize));
-            rm = middle.offset(m as isize);
+            lm = middle.wrapping_offset(-(m as isize));
+            rm = middle.wrapping_offset(m as isize);
             ss_blockswap(lm, middle, m);
             l = middle;
             r = middle;
@@ -1302,7 +1315,7 @@ unsafe fn ss_swapmerge(
                     *rm = !*rm;
                     if first < lm {
                         loop {
-                            l = l.offset(-1);
+                            l = l.wrapping_offset(-1);
                             if !(*l < 0) {
                                 break;
                             }
@@ -1312,13 +1325,13 @@ unsafe fn ss_swapmerge(
                     next |= 1;
                 } else if first < lm {
                     while *r < 0 {
-                        r = r.offset(1);
+                        r = r.wrapping_offset(1);
                     }
                     next |= 2;
                 }
             }
 
-            if (l.offset_from(first) as i32) <= (last.offset_from(r) as i32) {
+            if (pdiff(l, first) as i32) <= (pdiff(last, r) as i32) {
                 stack_push!(r, rm, last, (next & 3) | (check & 4));
                 middle = lm;
                 last = l;
@@ -1335,8 +1348,8 @@ unsafe fn ss_swapmerge(
         } else {
             if ss_compare(
                 T,
-                PA.offset(getidx(*middle.offset(-1)) as isize),
-                PA.offset(*middle as isize),
+                PA.wrapping_offset(getidx(*middle.wrapping_offset(-1)) as isize),
+                PA.wrapping_offset(*middle as isize),
                 depth,
             ) == 0
             {
@@ -1374,17 +1387,17 @@ unsafe fn sssort(
     let mut i: i32;
 
     if lastsuffix != 0 {
-        first = first.offset(1);
+        first = first.wrapping_offset(1);
     }
 
-    if (bufsize < SS_BLOCKSIZE) && (bufsize < (last.offset_from(first) as i32)) && {
-        limit = ss_isqrt(last.offset_from(first) as i32);
+    if (bufsize < SS_BLOCKSIZE) && (bufsize < (pdiff(last, first) as i32)) && {
+        limit = ss_isqrt(pdiff(last, first) as i32);
         bufsize < limit
     } {
         if SS_BLOCKSIZE < limit {
             limit = SS_BLOCKSIZE;
         }
-        middle = last.offset(-(limit as isize));
+        middle = last.wrapping_offset(-(limit as isize));
         buf = middle;
         bufsize = limit;
     } else {
@@ -1393,10 +1406,10 @@ unsafe fn sssort(
     }
     a = first;
     i = 0;
-    while SS_BLOCKSIZE < (middle.offset_from(a) as i32) {
-        ss_mintrosort(T, PA, a, a.offset(SS_BLOCKSIZE as isize), depth);
-        curbufsize = last.offset_from(a.offset(SS_BLOCKSIZE as isize)) as i32;
-        curbuf = a.offset(SS_BLOCKSIZE as isize);
+    while SS_BLOCKSIZE < (pdiff(middle, a) as i32) {
+        ss_mintrosort(T, PA, a, a.wrapping_offset(SS_BLOCKSIZE as isize), depth);
+        curbufsize = pdiff(last, a.wrapping_offset(SS_BLOCKSIZE as isize)) as i32;
+        curbuf = a.wrapping_offset(SS_BLOCKSIZE as isize);
         if curbufsize <= bufsize {
             curbufsize = bufsize;
             curbuf = buf;
@@ -1408,18 +1421,18 @@ unsafe fn sssort(
             ss_swapmerge(
                 T,
                 PA,
-                b.offset(-(k as isize)),
+                b.wrapping_offset(-(k as isize)),
                 b,
-                b.offset(k as isize),
+                b.wrapping_offset(k as isize),
                 curbuf,
                 curbufsize,
                 depth,
             );
-            b = b.offset(-(k as isize));
+            b = b.wrapping_offset(-(k as isize));
             k <<= 1;
             j >>= 1;
         }
-        a = a.offset(SS_BLOCKSIZE as isize);
+        a = a.wrapping_offset(SS_BLOCKSIZE as isize);
         i += 1;
     }
     ss_mintrosort(T, PA, a, middle, depth);
@@ -1429,14 +1442,14 @@ unsafe fn sssort(
             ss_swapmerge(
                 T,
                 PA,
-                a.offset(-(k as isize)),
+                a.wrapping_offset(-(k as isize)),
                 a,
                 middle,
                 buf,
                 bufsize,
                 depth,
             );
-            a = a.offset(-(k as isize));
+            a = a.wrapping_offset(-(k as isize));
         }
         k <<= 1;
         i >>= 1;
@@ -1448,16 +1461,16 @@ unsafe fn sssort(
 
     if lastsuffix != 0 {
         /* Insert last type B* suffix. */
-        let PAi: [i32; 2] = [*PA.offset(*first.offset(-1) as isize), n - 2];
+        let PAi: [i32; 2] = [*PA.wrapping_offset(*first.wrapping_offset(-1) as isize), n - 2];
         a = first;
-        i = *first.offset(-1);
+        i = *first.wrapping_offset(-1);
         while (a < last)
-            && ((*a < 0) || (0 < ss_compare(T, PAi.as_ptr(), PA.offset(*a as isize), depth)))
+            && ((*a < 0) || (0 < ss_compare(T, PAi.as_ptr(), PA.wrapping_offset(*a as isize), depth)))
         {
-            *a.offset(-1) = *a;
-            a = a.offset(1);
+            *a.wrapping_offset(-1) = *a;
+            a = a.wrapping_offset(1);
         }
-        *a.offset(-1) = i;
+        *a.wrapping_offset(-1) = i;
     }
 }
 
@@ -1488,18 +1501,18 @@ unsafe fn tr_insertionsort(ISAd: *const i32, first: *mut i32, last: *mut i32) {
     let mut t: i32;
     let mut r: i32;
 
-    a = first.offset(1);
+    a = first.wrapping_offset(1);
     while a < last {
         t = *a;
-        b = a.offset(-1);
+        b = a.wrapping_offset(-1);
         loop {
-            r = *ISAd.offset(t as isize) - *ISAd.offset(*b as isize);
+            r = *ISAd.wrapping_offset(t as isize) - *ISAd.wrapping_offset(*b as isize);
             if !(0 > r) {
                 break;
             }
             loop {
-                *b.offset(1) = *b;
-                b = b.offset(-1);
+                *b.wrapping_offset(1) = *b;
+                b = b.wrapping_offset(-1);
                 if !((first <= b) && (*b < 0)) {
                     break;
                 }
@@ -1511,8 +1524,8 @@ unsafe fn tr_insertionsort(ISAd: *const i32, first: *mut i32, last: *mut i32) {
         if r == 0 {
             *b = !*b;
         }
-        *b.offset(1) = t;
-        a = a.offset(1);
+        *b.wrapping_offset(1) = t;
+        a = a.wrapping_offset(1);
     }
 }
 
@@ -1527,8 +1540,8 @@ unsafe fn tr_fixdown(ISAd: *const i32, SA: *mut i32, mut i: i32, size: i32) {
     let c: i32;
     let mut d: i32;
 
-    v = *SA.offset(i as isize);
-    c = *ISAd.offset(v as isize);
+    v = *SA.wrapping_offset(i as isize);
+    c = *ISAd.wrapping_offset(v as isize);
     loop {
         j = 2 * i + 1;
         if !(j < size) {
@@ -1536,8 +1549,8 @@ unsafe fn tr_fixdown(ISAd: *const i32, SA: *mut i32, mut i: i32, size: i32) {
         }
         k = j;
         j += 1;
-        d = *ISAd.offset(*SA.offset(k as isize) as isize);
-        let e = *ISAd.offset(*SA.offset(j as isize) as isize);
+        d = *ISAd.wrapping_offset(*SA.wrapping_offset(k as isize) as isize);
+        let e = *ISAd.wrapping_offset(*SA.wrapping_offset(j as isize) as isize);
         if d < e {
             k = j;
             d = e;
@@ -1545,10 +1558,10 @@ unsafe fn tr_fixdown(ISAd: *const i32, SA: *mut i32, mut i: i32, size: i32) {
         if d <= c {
             break;
         }
-        *SA.offset(i as isize) = *SA.offset(k as isize);
+        *SA.wrapping_offset(i as isize) = *SA.wrapping_offset(k as isize);
         i = k;
     }
-    *SA.offset(i as isize) = v;
+    *SA.wrapping_offset(i as isize) = v;
 }
 
 /// Port of `tr_heapsort`. Simple top-down heapsort.
@@ -1560,12 +1573,12 @@ unsafe fn tr_heapsort(ISAd: *const i32, SA: *mut i32, size: i32) {
     m = size;
     if (size % 2) == 0 {
         m -= 1;
-        if (*ISAd.offset(*SA.offset((m / 2) as isize) as isize))
-            < (*ISAd.offset(*SA.offset(m as isize) as isize))
+        if (*ISAd.wrapping_offset(*SA.wrapping_offset((m / 2) as isize) as isize))
+            < (*ISAd.wrapping_offset(*SA.wrapping_offset(m as isize) as isize))
         {
-            t = *SA.offset(m as isize);
-            *SA.offset(m as isize) = *SA.offset((m / 2) as isize);
-            *SA.offset((m / 2) as isize) = t;
+            t = *SA.wrapping_offset(m as isize);
+            *SA.wrapping_offset(m as isize) = *SA.wrapping_offset((m / 2) as isize);
+            *SA.wrapping_offset((m / 2) as isize) = t;
         }
     }
 
@@ -1575,17 +1588,17 @@ unsafe fn tr_heapsort(ISAd: *const i32, SA: *mut i32, size: i32) {
         i -= 1;
     }
     if (size % 2) == 0 {
-        t = *SA.offset(0);
-        *SA.offset(0) = *SA.offset(m as isize);
-        *SA.offset(m as isize) = t;
+        t = *SA.wrapping_offset(0);
+        *SA.wrapping_offset(0) = *SA.wrapping_offset(m as isize);
+        *SA.wrapping_offset(m as isize) = t;
         tr_fixdown(ISAd, SA, 0, m);
     }
     i = m - 1;
     while 0 < i {
-        t = *SA.offset(0);
-        *SA.offset(0) = *SA.offset(i as isize);
+        t = *SA.wrapping_offset(0);
+        *SA.wrapping_offset(0) = *SA.wrapping_offset(i as isize);
         tr_fixdown(ISAd, SA, 0, i);
-        *SA.offset(i as isize) = t;
+        *SA.wrapping_offset(i as isize) = t;
         i -= 1;
     }
 }
@@ -1600,11 +1613,11 @@ unsafe fn tr_median3(
     mut v2: *mut i32,
     v3: *mut i32,
 ) -> *mut i32 {
-    if *ISAd.offset(*v1 as isize) > *ISAd.offset(*v2 as isize) {
+    if *ISAd.wrapping_offset(*v1 as isize) > *ISAd.wrapping_offset(*v2 as isize) {
         core::mem::swap(&mut v1, &mut v2);
     }
-    if *ISAd.offset(*v2 as isize) > *ISAd.offset(*v3 as isize) {
-        if *ISAd.offset(*v1 as isize) > *ISAd.offset(*v3 as isize) {
+    if *ISAd.wrapping_offset(*v2 as isize) > *ISAd.wrapping_offset(*v3 as isize) {
+        if *ISAd.wrapping_offset(*v1 as isize) > *ISAd.wrapping_offset(*v3 as isize) {
             return v1;
         } else {
             return v3;
@@ -1623,24 +1636,24 @@ unsafe fn tr_median5(
     mut v4: *mut i32,
     mut v5: *mut i32,
 ) -> *mut i32 {
-    if *ISAd.offset(*v2 as isize) > *ISAd.offset(*v3 as isize) {
+    if *ISAd.wrapping_offset(*v2 as isize) > *ISAd.wrapping_offset(*v3 as isize) {
         core::mem::swap(&mut v2, &mut v3);
     }
-    if *ISAd.offset(*v4 as isize) > *ISAd.offset(*v5 as isize) {
+    if *ISAd.wrapping_offset(*v4 as isize) > *ISAd.wrapping_offset(*v5 as isize) {
         core::mem::swap(&mut v4, &mut v5);
     }
-    if *ISAd.offset(*v2 as isize) > *ISAd.offset(*v4 as isize) {
+    if *ISAd.wrapping_offset(*v2 as isize) > *ISAd.wrapping_offset(*v4 as isize) {
         core::mem::swap(&mut v2, &mut v4);
         core::mem::swap(&mut v3, &mut v5);
     }
-    if *ISAd.offset(*v1 as isize) > *ISAd.offset(*v3 as isize) {
+    if *ISAd.wrapping_offset(*v1 as isize) > *ISAd.wrapping_offset(*v3 as isize) {
         core::mem::swap(&mut v1, &mut v3);
     }
-    if *ISAd.offset(*v1 as isize) > *ISAd.offset(*v4 as isize) {
+    if *ISAd.wrapping_offset(*v1 as isize) > *ISAd.wrapping_offset(*v4 as isize) {
         core::mem::swap(&mut v1, &mut v4);
         core::mem::swap(&mut v3, &mut v5);
     }
-    if *ISAd.offset(*v3 as isize) > *ISAd.offset(*v4 as isize) {
+    if *ISAd.wrapping_offset(*v3 as isize) > *ISAd.wrapping_offset(*v4 as isize) {
         return v4;
     }
     v3
@@ -1652,21 +1665,21 @@ unsafe fn tr_pivot(ISAd: *const i32, mut first: *mut i32, mut last: *mut i32) ->
     let mut middle: *mut i32;
     let mut t: i32;
 
-    t = last.offset_from(first) as i32;
-    middle = first.offset((t / 2) as isize);
+    t = pdiff(last, first) as i32;
+    middle = first.wrapping_offset((t / 2) as isize);
 
     if t <= 512 {
         if t <= 32 {
-            return tr_median3(ISAd, first, middle, last.offset(-1));
+            return tr_median3(ISAd, first, middle, last.wrapping_offset(-1));
         } else {
             t >>= 2;
             return tr_median5(
                 ISAd,
                 first,
-                first.offset(t as isize),
+                first.wrapping_offset(t as isize),
                 middle,
-                last.offset(-1 - t as isize),
-                last.offset(-1),
+                last.wrapping_offset(-1 - t as isize),
+                last.wrapping_offset(-1),
             );
         }
     }
@@ -1674,20 +1687,20 @@ unsafe fn tr_pivot(ISAd: *const i32, mut first: *mut i32, mut last: *mut i32) ->
     first = tr_median3(
         ISAd,
         first,
-        first.offset(t as isize),
-        first.offset((t << 1) as isize),
+        first.wrapping_offset(t as isize),
+        first.wrapping_offset((t << 1) as isize),
     );
     middle = tr_median3(
         ISAd,
-        middle.offset(-(t as isize)),
+        middle.wrapping_offset(-(t as isize)),
         middle,
-        middle.offset(t as isize),
+        middle.wrapping_offset(t as isize),
     );
     last = tr_median3(
         ISAd,
-        last.offset(-1 - (t << 1) as isize),
-        last.offset(-1 - t as isize),
-        last.offset(-1),
+        last.wrapping_offset(-1 - (t << 1) as isize),
+        last.wrapping_offset(-1 - t as isize),
+        last.wrapping_offset(-1),
     );
     tr_median3(ISAd, first, middle, last)
 }
@@ -1747,13 +1760,13 @@ unsafe fn tr_partition(
     let mut s: i32;
     let mut x: i32 = 0;
 
-    b = middle.offset(-1);
+    b = middle.wrapping_offset(-1);
     loop {
-        b = b.offset(1);
+        b = b.wrapping_offset(1);
         if !(b < last) {
             break;
         }
-        x = *ISAd.offset(*b as isize);
+        x = *ISAd.wrapping_offset(*b as isize);
         if x != v {
             break;
         }
@@ -1761,27 +1774,27 @@ unsafe fn tr_partition(
     a = b;
     if (a < last) && (x < v) {
         loop {
-            b = b.offset(1);
+            b = b.wrapping_offset(1);
             if !(b < last) {
                 break;
             }
-            x = *ISAd.offset(*b as isize);
+            x = *ISAd.wrapping_offset(*b as isize);
             if x > v {
                 break;
             }
             if x == v {
                 core::ptr::swap(b, a);
-                a = a.offset(1);
+                a = a.wrapping_offset(1);
             }
         }
     }
     c = last;
     loop {
-        c = c.offset(-1);
+        c = c.wrapping_offset(-1);
         if !(b < c) {
             break;
         }
-        x = *ISAd.offset(*c as isize);
+        x = *ISAd.wrapping_offset(*c as isize);
         if x != v {
             break;
         }
@@ -1789,82 +1802,82 @@ unsafe fn tr_partition(
     d = c;
     if (b < d) && (x > v) {
         loop {
-            c = c.offset(-1);
+            c = c.wrapping_offset(-1);
             if !(b < c) {
                 break;
             }
-            x = *ISAd.offset(*c as isize);
+            x = *ISAd.wrapping_offset(*c as isize);
             if x < v {
                 break;
             }
             if x == v {
                 core::ptr::swap(c, d);
-                d = d.offset(-1);
+                d = d.wrapping_offset(-1);
             }
         }
     }
     while b < c {
         core::ptr::swap(b, c);
         loop {
-            b = b.offset(1);
+            b = b.wrapping_offset(1);
             if !(b < c) {
                 break;
             }
-            x = *ISAd.offset(*b as isize);
+            x = *ISAd.wrapping_offset(*b as isize);
             if x > v {
                 break;
             }
             if x == v {
                 core::ptr::swap(b, a);
-                a = a.offset(1);
+                a = a.wrapping_offset(1);
             }
         }
         loop {
-            c = c.offset(-1);
+            c = c.wrapping_offset(-1);
             if !(b < c) {
                 break;
             }
-            x = *ISAd.offset(*c as isize);
+            x = *ISAd.wrapping_offset(*c as isize);
             if x < v {
                 break;
             }
             if x == v {
                 core::ptr::swap(c, d);
-                d = d.offset(-1);
+                d = d.wrapping_offset(-1);
             }
         }
     }
 
     if a <= d {
-        c = b.offset(-1);
-        s = a.offset_from(first) as i32;
-        t = b.offset_from(a) as i32;
+        c = b.wrapping_offset(-1);
+        s = pdiff(a, first) as i32;
+        t = pdiff(b, a) as i32;
         if s > t {
             s = t;
         }
         e = first;
-        f = b.offset(-(s as isize));
+        f = b.wrapping_offset(-(s as isize));
         while 0 < s {
             core::ptr::swap(e, f);
             s -= 1;
-            e = e.offset(1);
-            f = f.offset(1);
+            e = e.wrapping_offset(1);
+            f = f.wrapping_offset(1);
         }
-        s = d.offset_from(c) as i32;
-        t = (last.offset_from(d) - 1) as i32;
+        s = pdiff(d, c) as i32;
+        t = (pdiff(last, d) - 1) as i32;
         if s > t {
             s = t;
         }
         e = b;
-        f = last.offset(-(s as isize));
+        f = last.wrapping_offset(-(s as isize));
         while 0 < s {
             core::ptr::swap(e, f);
             s -= 1;
-            e = e.offset(1);
-            f = f.offset(1);
+            e = e.wrapping_offset(1);
+            f = f.wrapping_offset(1);
         }
-        first = first.offset(b.offset_from(a));
-        last = last.offset(-(d.offset_from(c)));
+        first = first.wrapping_offset(pdiff(b, a));
+        last = last.wrapping_offset(-(pdiff(d, c)));
     }
     (first, last)
 }
@@ -1885,29 +1898,29 @@ unsafe fn tr_copy(
     let mut s: i32;
     let v: i32;
 
-    v = (b.offset_from(SA) - 1) as i32;
+    v = (pdiff(b, SA) - 1) as i32;
     c = first;
-    d = a.offset(-1);
+    d = a.wrapping_offset(-1);
     while c <= d {
         s = *c - depth;
-        if (0 <= s) && (*ISA.offset(s as isize) == v) {
-            d = d.offset(1);
+        if (0 <= s) && (*ISA.wrapping_offset(s as isize) == v) {
+            d = d.wrapping_offset(1);
             *d = s;
-            *ISA.offset(s as isize) = d.offset_from(SA) as i32;
+            *ISA.wrapping_offset(s as isize) = pdiff(d, SA) as i32;
         }
-        c = c.offset(1);
+        c = c.wrapping_offset(1);
     }
-    c = last.offset(-1);
-    e = d.offset(1);
+    c = last.wrapping_offset(-1);
+    e = d.wrapping_offset(1);
     d = b;
     while e < d {
         s = *c - depth;
-        if (0 <= s) && (*ISA.offset(s as isize) == v) {
-            d = d.offset(-1);
+        if (0 <= s) && (*ISA.wrapping_offset(s as isize) == v) {
+            d = d.wrapping_offset(-1);
             *d = s;
-            *ISA.offset(s as isize) = d.offset_from(SA) as i32;
+            *ISA.wrapping_offset(s as isize) = pdiff(d, SA) as i32;
         }
-        c = c.offset(-1);
+        c = c.wrapping_offset(-1);
     }
 }
 
@@ -1930,56 +1943,56 @@ unsafe fn tr_partialcopy(
     let mut lastrank: i32;
     let mut newrank: i32 = -1;
 
-    v = (b.offset_from(SA) - 1) as i32;
+    v = (pdiff(b, SA) - 1) as i32;
     lastrank = -1;
     c = first;
-    d = a.offset(-1);
+    d = a.wrapping_offset(-1);
     while c <= d {
         s = *c - depth;
-        if (0 <= s) && (*ISA.offset(s as isize) == v) {
-            d = d.offset(1);
+        if (0 <= s) && (*ISA.wrapping_offset(s as isize) == v) {
+            d = d.wrapping_offset(1);
             *d = s;
-            rank = *ISA.offset((s + depth) as isize);
+            rank = *ISA.wrapping_offset((s + depth) as isize);
             if lastrank != rank {
                 lastrank = rank;
-                newrank = d.offset_from(SA) as i32;
+                newrank = pdiff(d, SA) as i32;
             }
-            *ISA.offset(s as isize) = newrank;
+            *ISA.wrapping_offset(s as isize) = newrank;
         }
-        c = c.offset(1);
+        c = c.wrapping_offset(1);
     }
 
     lastrank = -1;
     e = d;
     while first <= e {
-        rank = *ISA.offset(*e as isize);
+        rank = *ISA.wrapping_offset(*e as isize);
         if lastrank != rank {
             lastrank = rank;
-            newrank = e.offset_from(SA) as i32;
+            newrank = pdiff(e, SA) as i32;
         }
         if newrank != rank {
-            *ISA.offset(*e as isize) = newrank;
+            *ISA.wrapping_offset(*e as isize) = newrank;
         }
-        e = e.offset(-1);
+        e = e.wrapping_offset(-1);
     }
 
     lastrank = -1;
-    c = last.offset(-1);
-    e = d.offset(1);
+    c = last.wrapping_offset(-1);
+    e = d.wrapping_offset(1);
     d = b;
     while e < d {
         s = *c - depth;
-        if (0 <= s) && (*ISA.offset(s as isize) == v) {
-            d = d.offset(-1);
+        if (0 <= s) && (*ISA.wrapping_offset(s as isize) == v) {
+            d = d.wrapping_offset(-1);
             *d = s;
-            rank = *ISA.offset((s + depth) as isize);
+            rank = *ISA.wrapping_offset((s + depth) as isize);
             if lastrank != rank {
                 lastrank = rank;
-                newrank = d.offset_from(SA) as i32;
+                newrank = pdiff(d, SA) as i32;
             }
-            *ISA.offset(s as isize) = newrank;
+            *ISA.wrapping_offset(s as isize) = newrank;
         }
-        c = c.offset(-1);
+        c = c.wrapping_offset(-1);
     }
 }
 
@@ -2014,7 +2027,7 @@ unsafe fn tr_introsort(
     let mut c: *mut i32;
     let mut v: i32;
     let mut x: i32;
-    let incr: i32 = ISAd.offset_from(ISA as *const i32) as i32;
+    let incr: i32 = pdiff(ISAd, ISA as *const i32) as i32;
     let mut limit: i32;
     let mut next: i32;
     let mut trlink: i32 = -1;
@@ -2045,17 +2058,17 @@ unsafe fn tr_introsort(
         }};
     }
 
-    limit = tr_ilg(last.offset_from(first) as i32);
+    limit = tr_ilg(pdiff(last, first) as i32);
     loop {
         if limit < 0 {
             if limit == -1 {
                 /* tandem repeat partition */
                 let (na, nb) = tr_partition(
-                    ISAd.offset(-(incr as isize)),
+                    ISAd.wrapping_offset(-(incr as isize)),
                     first,
                     first,
                     last,
-                    (last.offset_from(SA) - 1) as i32,
+                    (pdiff(last, SA) - 1) as i32,
                 );
                 a = na;
                 b = nb;
@@ -2063,45 +2076,45 @@ unsafe fn tr_introsort(
                 /* update ranks */
                 if a < last {
                     c = first;
-                    v = (a.offset_from(SA) - 1) as i32;
+                    v = (pdiff(a, SA) - 1) as i32;
                     while c < a {
-                        *ISA.offset(*c as isize) = v;
-                        c = c.offset(1);
+                        *ISA.wrapping_offset(*c as isize) = v;
+                        c = c.wrapping_offset(1);
                     }
                 }
                 if b < last {
                     c = a;
-                    v = (b.offset_from(SA) - 1) as i32;
+                    v = (pdiff(b, SA) - 1) as i32;
                     while c < b {
-                        *ISA.offset(*c as isize) = v;
-                        c = c.offset(1);
+                        *ISA.wrapping_offset(*c as isize) = v;
+                        c = c.wrapping_offset(1);
                     }
                 }
 
                 /* push */
-                if 1 < b.offset_from(a) as i32 {
+                if 1 < pdiff(b, a) as i32 {
                     stack_push5!(core::ptr::null(), a, b, 0, 0);
-                    stack_push5!(ISAd.offset(-(incr as isize)), first, last, -2, trlink);
+                    stack_push5!(ISAd.wrapping_offset(-(incr as isize)), first, last, -2, trlink);
                     trlink = ssize as i32 - 2;
                 }
-                if (a.offset_from(first) as i32) <= (last.offset_from(b) as i32) {
-                    if 1 < a.offset_from(first) as i32 {
-                        stack_push5!(ISAd, b, last, tr_ilg(last.offset_from(b) as i32), trlink);
+                if (pdiff(a, first) as i32) <= (pdiff(last, b) as i32) {
+                    if 1 < pdiff(a, first) as i32 {
+                        stack_push5!(ISAd, b, last, tr_ilg(pdiff(last, b) as i32), trlink);
                         last = a;
-                        limit = tr_ilg(a.offset_from(first) as i32);
-                    } else if 1 < last.offset_from(b) as i32 {
+                        limit = tr_ilg(pdiff(a, first) as i32);
+                    } else if 1 < pdiff(last, b) as i32 {
                         first = b;
-                        limit = tr_ilg(last.offset_from(b) as i32);
+                        limit = tr_ilg(pdiff(last, b) as i32);
                     } else {
                         stack_pop5!(ISAd, first, last, limit, trlink);
                     }
-                } else if 1 < last.offset_from(b) as i32 {
-                    stack_push5!(ISAd, first, a, tr_ilg(a.offset_from(first) as i32), trlink);
+                } else if 1 < pdiff(last, b) as i32 {
+                    stack_push5!(ISAd, first, a, tr_ilg(pdiff(a, first) as i32), trlink);
                     first = b;
-                    limit = tr_ilg(last.offset_from(b) as i32);
-                } else if 1 < a.offset_from(first) as i32 {
+                    limit = tr_ilg(pdiff(last, b) as i32);
+                } else if 1 < pdiff(a, first) as i32 {
                     last = a;
-                    limit = tr_ilg(a.offset_from(first) as i32);
+                    limit = tr_ilg(pdiff(a, first) as i32);
                 } else {
                     stack_pop5!(ISAd, first, last, limit, trlink);
                 }
@@ -2118,7 +2131,7 @@ unsafe fn tr_introsort(
                         a,
                         b,
                         last,
-                        ISAd.offset_from(ISA as *const i32) as i32,
+                        pdiff(ISAd, ISA as *const i32) as i32,
                     );
                 } else {
                     if 0 <= trlink {
@@ -2131,7 +2144,7 @@ unsafe fn tr_introsort(
                         a,
                         b,
                         last,
-                        ISAd.offset_from(ISA as *const i32) as i32,
+                        pdiff(ISAd, ISA as *const i32) as i32,
                     );
                 }
                 stack_pop5!(ISAd, first, last, limit, trlink);
@@ -2140,8 +2153,8 @@ unsafe fn tr_introsort(
                 if 0 <= *first {
                     a = first;
                     loop {
-                        *ISA.offset(*a as isize) = a.offset_from(SA) as i32;
-                        a = a.offset(1);
+                        *ISA.wrapping_offset(*a as isize) = pdiff(a, SA) as i32;
+                        a = a.wrapping_offset(1);
                         if !((a < last) && (0 <= *a)) {
                             break;
                         }
@@ -2152,39 +2165,39 @@ unsafe fn tr_introsort(
                     a = first;
                     loop {
                         *a = !*a;
-                        a = a.offset(1);
+                        a = a.wrapping_offset(1);
                         if !(*a < 0) {
                             break;
                         }
                     }
-                    next = if *ISA.offset(*a as isize) != *ISAd.offset(*a as isize) {
-                        tr_ilg((a.offset_from(first) + 1) as i32)
+                    next = if *ISA.wrapping_offset(*a as isize) != *ISAd.wrapping_offset(*a as isize) {
+                        tr_ilg((pdiff(a, first) + 1) as i32)
                     } else {
                         -1
                     };
-                    a = a.offset(1);
+                    a = a.wrapping_offset(1);
                     if a < last {
                         b = first;
-                        v = (a.offset_from(SA) - 1) as i32;
+                        v = (pdiff(a, SA) - 1) as i32;
                         while b < a {
-                            *ISA.offset(*b as isize) = v;
-                            b = b.offset(1);
+                            *ISA.wrapping_offset(*b as isize) = v;
+                            b = b.wrapping_offset(1);
                         }
                     }
 
                     /* push */
-                    if trbudget_check(budget, a.offset_from(first) as i32) != 0 {
-                        if (a.offset_from(first) as i32) <= (last.offset_from(a) as i32) {
+                    if trbudget_check(budget, pdiff(a, first) as i32) != 0 {
+                        if (pdiff(a, first) as i32) <= (pdiff(last, a) as i32) {
                             stack_push5!(ISAd, a, last, -3, trlink);
-                            ISAd = ISAd.offset(incr as isize);
+                            ISAd = ISAd.wrapping_offset(incr as isize);
                             last = a;
                             limit = next;
-                        } else if 1 < last.offset_from(a) as i32 {
-                            stack_push5!(ISAd.offset(incr as isize), first, a, next, trlink);
+                        } else if 1 < pdiff(last, a) as i32 {
+                            stack_push5!(ISAd.wrapping_offset(incr as isize), first, a, next, trlink);
                             first = a;
                             limit = -3;
                         } else {
-                            ISAd = ISAd.offset(incr as isize);
+                            ISAd = ISAd.wrapping_offset(incr as isize);
                             last = a;
                             limit = next;
                         }
@@ -2192,7 +2205,7 @@ unsafe fn tr_introsort(
                         if 0 <= trlink {
                             stack[trlink as usize].d = -1;
                         }
-                        if 1 < last.offset_from(a) as i32 {
+                        if 1 < pdiff(last, a) as i32 {
                             first = a;
                             limit = -3;
                         } else {
@@ -2206,7 +2219,7 @@ unsafe fn tr_introsort(
             continue;
         }
 
-        if (last.offset_from(first) as i32) <= TR_INSERTIONSORT_THRESHOLD {
+        if (pdiff(last, first) as i32) <= TR_INSERTIONSORT_THRESHOLD {
             tr_insertionsort(ISAd, first, last);
             limit = -3;
             continue;
@@ -2215,14 +2228,14 @@ unsafe fn tr_introsort(
         let prev_limit = limit;
         limit -= 1;
         if prev_limit == 0 {
-            tr_heapsort(ISAd, first, last.offset_from(first) as i32);
-            a = last.offset(-1);
+            tr_heapsort(ISAd, first, pdiff(last, first) as i32);
+            a = last.wrapping_offset(-1);
             while first < a {
-                x = *ISAd.offset(*a as isize);
-                b = a.offset(-1);
-                while (first <= b) && (*ISAd.offset(*b as isize) == x) {
+                x = *ISAd.wrapping_offset(*a as isize);
+                b = a.wrapping_offset(-1);
+                while (first <= b) && (*ISAd.wrapping_offset(*b as isize) == x) {
                     *b = !*b;
-                    b = b.offset(-1);
+                    b = b.wrapping_offset(-1);
                 }
                 a = b;
             }
@@ -2233,62 +2246,62 @@ unsafe fn tr_introsort(
         /* choose pivot */
         a = tr_pivot(ISAd, first, last);
         core::ptr::swap(first, a);
-        v = *ISAd.offset(*first as isize);
+        v = *ISAd.wrapping_offset(*first as isize);
 
         /* partition */
-        let (na, nb) = tr_partition(ISAd, first, first.offset(1), last, v);
+        let (na, nb) = tr_partition(ISAd, first, first.wrapping_offset(1), last, v);
         a = na;
         b = nb;
-        if (last.offset_from(first) as i32) != (b.offset_from(a) as i32) {
-            next = if *ISA.offset(*a as isize) != v {
-                tr_ilg(b.offset_from(a) as i32)
+        if (pdiff(last, first) as i32) != (pdiff(b, a) as i32) {
+            next = if *ISA.wrapping_offset(*a as isize) != v {
+                tr_ilg(pdiff(b, a) as i32)
             } else {
                 -1
             };
 
             /* update ranks */
             c = first;
-            v = (a.offset_from(SA) - 1) as i32;
+            v = (pdiff(a, SA) - 1) as i32;
             while c < a {
-                *ISA.offset(*c as isize) = v;
-                c = c.offset(1);
+                *ISA.wrapping_offset(*c as isize) = v;
+                c = c.wrapping_offset(1);
             }
             if b < last {
                 c = a;
-                v = (b.offset_from(SA) - 1) as i32;
+                v = (pdiff(b, SA) - 1) as i32;
                 while c < b {
-                    *ISA.offset(*c as isize) = v;
-                    c = c.offset(1);
+                    *ISA.wrapping_offset(*c as isize) = v;
+                    c = c.wrapping_offset(1);
                 }
             }
 
             /* push */
-            if (1 < b.offset_from(a) as i32)
-                && (trbudget_check(budget, b.offset_from(a) as i32) != 0)
+            if (1 < pdiff(b, a) as i32)
+                && (trbudget_check(budget, pdiff(b, a) as i32) != 0)
             {
-                if (a.offset_from(first) as i32) <= (last.offset_from(b) as i32) {
-                    if (last.offset_from(b) as i32) <= (b.offset_from(a) as i32) {
-                        if 1 < a.offset_from(first) as i32 {
-                            stack_push5!(ISAd.offset(incr as isize), a, b, next, trlink);
+                if (pdiff(a, first) as i32) <= (pdiff(last, b) as i32) {
+                    if (pdiff(last, b) as i32) <= (pdiff(b, a) as i32) {
+                        if 1 < pdiff(a, first) as i32 {
+                            stack_push5!(ISAd.wrapping_offset(incr as isize), a, b, next, trlink);
                             stack_push5!(ISAd, b, last, limit, trlink);
                             last = a;
-                        } else if 1 < last.offset_from(b) as i32 {
-                            stack_push5!(ISAd.offset(incr as isize), a, b, next, trlink);
+                        } else if 1 < pdiff(last, b) as i32 {
+                            stack_push5!(ISAd.wrapping_offset(incr as isize), a, b, next, trlink);
                             first = b;
                         } else {
-                            ISAd = ISAd.offset(incr as isize);
+                            ISAd = ISAd.wrapping_offset(incr as isize);
                             first = a;
                             last = b;
                             limit = next;
                         }
-                    } else if (a.offset_from(first) as i32) <= (b.offset_from(a) as i32) {
-                        if 1 < a.offset_from(first) as i32 {
+                    } else if (pdiff(a, first) as i32) <= (pdiff(b, a) as i32) {
+                        if 1 < pdiff(a, first) as i32 {
                             stack_push5!(ISAd, b, last, limit, trlink);
-                            stack_push5!(ISAd.offset(incr as isize), a, b, next, trlink);
+                            stack_push5!(ISAd.wrapping_offset(incr as isize), a, b, next, trlink);
                             last = a;
                         } else {
                             stack_push5!(ISAd, b, last, limit, trlink);
-                            ISAd = ISAd.offset(incr as isize);
+                            ISAd = ISAd.wrapping_offset(incr as isize);
                             first = a;
                             last = b;
                             limit = next;
@@ -2296,33 +2309,33 @@ unsafe fn tr_introsort(
                     } else {
                         stack_push5!(ISAd, b, last, limit, trlink);
                         stack_push5!(ISAd, first, a, limit, trlink);
-                        ISAd = ISAd.offset(incr as isize);
+                        ISAd = ISAd.wrapping_offset(incr as isize);
                         first = a;
                         last = b;
                         limit = next;
                     }
-                } else if (a.offset_from(first) as i32) <= (b.offset_from(a) as i32) {
-                    if 1 < last.offset_from(b) as i32 {
-                        stack_push5!(ISAd.offset(incr as isize), a, b, next, trlink);
+                } else if (pdiff(a, first) as i32) <= (pdiff(b, a) as i32) {
+                    if 1 < pdiff(last, b) as i32 {
+                        stack_push5!(ISAd.wrapping_offset(incr as isize), a, b, next, trlink);
                         stack_push5!(ISAd, first, a, limit, trlink);
                         first = b;
-                    } else if 1 < a.offset_from(first) as i32 {
-                        stack_push5!(ISAd.offset(incr as isize), a, b, next, trlink);
+                    } else if 1 < pdiff(a, first) as i32 {
+                        stack_push5!(ISAd.wrapping_offset(incr as isize), a, b, next, trlink);
                         last = a;
                     } else {
-                        ISAd = ISAd.offset(incr as isize);
+                        ISAd = ISAd.wrapping_offset(incr as isize);
                         first = a;
                         last = b;
                         limit = next;
                     }
-                } else if (last.offset_from(b) as i32) <= (b.offset_from(a) as i32) {
-                    if 1 < last.offset_from(b) as i32 {
+                } else if (pdiff(last, b) as i32) <= (pdiff(b, a) as i32) {
+                    if 1 < pdiff(last, b) as i32 {
                         stack_push5!(ISAd, first, a, limit, trlink);
-                        stack_push5!(ISAd.offset(incr as isize), a, b, next, trlink);
+                        stack_push5!(ISAd.wrapping_offset(incr as isize), a, b, next, trlink);
                         first = b;
                     } else {
                         stack_push5!(ISAd, first, a, limit, trlink);
-                        ISAd = ISAd.offset(incr as isize);
+                        ISAd = ISAd.wrapping_offset(incr as isize);
                         first = a;
                         last = b;
                         limit = next;
@@ -2330,36 +2343,36 @@ unsafe fn tr_introsort(
                 } else {
                     stack_push5!(ISAd, first, a, limit, trlink);
                     stack_push5!(ISAd, b, last, limit, trlink);
-                    ISAd = ISAd.offset(incr as isize);
+                    ISAd = ISAd.wrapping_offset(incr as isize);
                     first = a;
                     last = b;
                     limit = next;
                 }
             } else {
-                if (1 < b.offset_from(a) as i32) && (0 <= trlink) {
+                if (1 < pdiff(b, a) as i32) && (0 <= trlink) {
                     stack[trlink as usize].d = -1;
                 }
-                if (a.offset_from(first) as i32) <= (last.offset_from(b) as i32) {
-                    if 1 < a.offset_from(first) as i32 {
+                if (pdiff(a, first) as i32) <= (pdiff(last, b) as i32) {
+                    if 1 < pdiff(a, first) as i32 {
                         stack_push5!(ISAd, b, last, limit, trlink);
                         last = a;
-                    } else if 1 < last.offset_from(b) as i32 {
+                    } else if 1 < pdiff(last, b) as i32 {
                         first = b;
                     } else {
                         stack_pop5!(ISAd, first, last, limit, trlink);
                     }
-                } else if 1 < last.offset_from(b) as i32 {
+                } else if 1 < pdiff(last, b) as i32 {
                     stack_push5!(ISAd, first, a, limit, trlink);
                     first = b;
-                } else if 1 < a.offset_from(first) as i32 {
+                } else if 1 < pdiff(a, first) as i32 {
                     last = a;
                 } else {
                     stack_pop5!(ISAd, first, last, limit, trlink);
                 }
             }
-        } else if trbudget_check(budget, last.offset_from(first) as i32) != 0 {
-            limit = tr_ilg(last.offset_from(first) as i32);
-            ISAd = ISAd.offset(incr as isize);
+        } else if trbudget_check(budget, pdiff(last, first) as i32) != 0 {
+            limit = tr_ilg(pdiff(last, first) as i32);
+            ISAd = ISAd.wrapping_offset(incr as isize);
         } else {
             if 0 <= trlink {
                 stack[trlink as usize].d = -1;
@@ -2387,7 +2400,7 @@ unsafe fn trsort(ISA: *mut i32, SA: *mut i32, n: i32, depth: i32) {
     let mut unsorted: i32;
 
     trbudget_init(&mut budget, tr_ilg(n) * 2 / 3, n);
-    ISAd = ISA.offset(depth as isize);
+    ISAd = ISA.wrapping_offset(depth as isize);
     // `*SA` is rewritten through raw pointers inside the loop; clippy
     // cannot see that.
     #[allow(clippy::while_immutable_condition)]
@@ -2398,39 +2411,39 @@ unsafe fn trsort(ISA: *mut i32, SA: *mut i32, n: i32, depth: i32) {
         loop {
             t = *first;
             if t < 0 {
-                first = first.offset(-(t as isize));
+                first = first.wrapping_offset(-(t as isize));
                 skip += t;
             } else {
                 if skip != 0 {
-                    *first.offset(skip as isize) = skip;
+                    *first.wrapping_offset(skip as isize) = skip;
                     skip = 0;
                 }
-                last = SA.offset((*ISA.offset(t as isize) + 1) as isize);
-                if 1 < last.offset_from(first) as i32 {
+                last = SA.wrapping_offset((*ISA.wrapping_offset(t as isize) + 1) as isize);
+                if 1 < pdiff(last, first) as i32 {
                     budget.count = 0;
                     tr_introsort(ISA, ISAd as *const i32, SA, first, last, &mut budget);
                     if budget.count != 0 {
                         unsorted += budget.count;
                     } else {
-                        skip = first.offset_from(last) as i32;
+                        skip = pdiff(first, last) as i32;
                     }
-                } else if (last.offset_from(first) as i32) == 1 {
+                } else if (pdiff(last, first) as i32) == 1 {
                     skip = -1;
                 }
                 first = last;
             }
-            if !(first < SA.offset(n as isize)) {
+            if !(first < SA.wrapping_offset(n as isize)) {
                 break;
             }
         }
         if skip != 0 {
-            *first.offset(skip as isize) = skip;
+            *first.wrapping_offset(skip as isize) = skip;
         }
         if unsorted == 0 {
             break;
         }
         // ISAd += ISAd - ISA
-        ISAd = ISAd.offset(ISAd.offset_from(ISA as *const i32));
+        ISAd = ISAd.wrapping_offset(pdiff(ISAd, ISA as *const i32));
     }
 }
 
@@ -2459,34 +2472,34 @@ unsafe fn sort_typeBstar(
     let mut c0: i32;
     let mut c1: i32;
 
-    // BUCKET_A(c0)        -> *bucket_A.offset(c0)
-    // BUCKET_B(c0, c1)    -> *bucket_B.offset((c1 << 8) | c0)
-    // BUCKET_BSTAR(c0,c1) -> *bucket_B.offset((c0 << 8) | c1)
+    // BUCKET_A(c0)        -> *bucket_A.wrapping_offset(c0)
+    // BUCKET_B(c0, c1)    -> *bucket_B.wrapping_offset((c1 << 8) | c0)
+    // BUCKET_BSTAR(c0,c1) -> *bucket_B.wrapping_offset((c0 << 8) | c1)
     macro_rules! BUCKET_A {
         ($c0:expr) => {
-            *bucket_A.offset(($c0) as isize)
+            *bucket_A.wrapping_offset(($c0) as isize)
         };
     }
     macro_rules! BUCKET_B {
         ($c0:expr, $c1:expr) => {
-            *bucket_B.offset(bucket_b_idx($c0, $c1) as isize)
+            *bucket_B.wrapping_offset(bucket_b_idx($c0, $c1) as isize)
         };
     }
     macro_rules! BUCKET_BSTAR {
         ($c0:expr, $c1:expr) => {
-            *bucket_B.offset(bucket_bstar_idx($c0, $c1) as isize)
+            *bucket_B.wrapping_offset(bucket_bstar_idx($c0, $c1) as isize)
         };
     }
 
     /* Initialize bucket arrays. */
     i = 0;
     while i < BUCKET_A_SIZE as i32 {
-        *bucket_A.offset(i as isize) = 0;
+        *bucket_A.wrapping_offset(i as isize) = 0;
         i += 1;
     }
     i = 0;
     while i < BUCKET_B_SIZE as i32 {
-        *bucket_B.offset(i as isize) = 0;
+        *bucket_B.wrapping_offset(i as isize) = 0;
         i += 1;
     }
 
@@ -2494,7 +2507,7 @@ unsafe fn sort_typeBstar(
     each type A, B and B* suffix. */
     i = n - 1;
     m = n;
-    c0 = *T.offset((n - 1) as isize) as i32;
+    c0 = *T.wrapping_offset((n - 1) as isize) as i32;
     while 0 <= i {
         /* type A suffix. */
         loop {
@@ -2502,7 +2515,7 @@ unsafe fn sort_typeBstar(
             BUCKET_A!(c1) += 1;
             i -= 1;
             if !((0 <= i) && {
-                c0 = *T.offset(i as isize) as i32;
+                c0 = *T.wrapping_offset(i as isize) as i32;
                 c0 >= c1
             }) {
                 break;
@@ -2512,12 +2525,12 @@ unsafe fn sort_typeBstar(
             /* type B* suffix. */
             BUCKET_BSTAR!(c0, c1) += 1;
             m -= 1;
-            *SA.offset(m as isize) = i;
+            *SA.wrapping_offset(m as isize) = i;
             /* type B suffix. */
             i -= 1;
             c1 = c0;
             while (0 <= i) && {
-                c0 = *T.offset(i as isize) as i32;
+                c0 = *T.wrapping_offset(i as isize) as i32;
                 c0 <= c1
             } {
                 BUCKET_B!(c0, c1) += 1;
@@ -2548,25 +2561,25 @@ unsafe fn sort_typeBstar(
 
     if 0 < m {
         /* Sort the type B* suffixes by their first two characters. */
-        PAb = SA.offset((n - m) as isize);
-        ISAb = SA.offset(m as isize);
+        PAb = SA.wrapping_offset((n - m) as isize);
+        ISAb = SA.wrapping_offset(m as isize);
         i = m - 2;
         while 0 <= i {
-            t = *PAb.offset(i as isize);
-            c0 = *T.offset(t as isize) as i32;
-            c1 = *T.offset((t + 1) as isize) as i32;
+            t = *PAb.wrapping_offset(i as isize);
+            c0 = *T.wrapping_offset(t as isize) as i32;
+            c1 = *T.wrapping_offset((t + 1) as isize) as i32;
             BUCKET_BSTAR!(c0, c1) -= 1;
-            *SA.offset(BUCKET_BSTAR!(c0, c1) as isize) = i;
+            *SA.wrapping_offset(BUCKET_BSTAR!(c0, c1) as isize) = i;
             i -= 1;
         }
-        t = *PAb.offset((m - 1) as isize);
-        c0 = *T.offset(t as isize) as i32;
-        c1 = *T.offset((t + 1) as isize) as i32;
+        t = *PAb.wrapping_offset((m - 1) as isize);
+        c0 = *T.wrapping_offset(t as isize) as i32;
+        c1 = *T.wrapping_offset((t + 1) as isize) as i32;
         BUCKET_BSTAR!(c0, c1) -= 1;
-        *SA.offset(BUCKET_BSTAR!(c0, c1) as isize) = m - 1;
+        *SA.wrapping_offset(BUCKET_BSTAR!(c0, c1) as isize) = m - 1;
 
         /* Sort the type B* substrings using sssort. */
-        buf = SA.offset(m as isize);
+        buf = SA.wrapping_offset(m as isize);
         bufsize = n - (2 * m);
         c0 = ALPHABET_SIZE - 2;
         j = m;
@@ -2578,13 +2591,13 @@ unsafe fn sort_typeBstar(
                     sssort(
                         T,
                         PAb,
-                        SA.offset(i as isize),
-                        SA.offset(j as isize),
+                        SA.wrapping_offset(i as isize),
+                        SA.wrapping_offset(j as isize),
                         buf,
                         bufsize,
                         2,
                         n,
-                        (*SA.offset(i as isize) == (m - 1)) as i32,
+                        (*SA.wrapping_offset(i as isize) == (m - 1)) as i32,
                     );
                 }
                 j = i;
@@ -2596,30 +2609,30 @@ unsafe fn sort_typeBstar(
         /* Compute ranks of type B* substrings. */
         i = m - 1;
         while 0 <= i {
-            if 0 <= *SA.offset(i as isize) {
+            if 0 <= *SA.wrapping_offset(i as isize) {
                 j = i;
                 loop {
-                    *ISAb.offset(*SA.offset(i as isize) as isize) = i;
+                    *ISAb.wrapping_offset(*SA.wrapping_offset(i as isize) as isize) = i;
                     i -= 1;
-                    if !((0 <= i) && (0 <= *SA.offset(i as isize))) {
+                    if !((0 <= i) && (0 <= *SA.wrapping_offset(i as isize))) {
                         break;
                     }
                 }
-                *SA.offset((i + 1) as isize) = i - j;
+                *SA.wrapping_offset((i + 1) as isize) = i - j;
                 if i <= 0 {
                     break;
                 }
             }
             j = i;
             loop {
-                *SA.offset(i as isize) = !*SA.offset(i as isize);
-                *ISAb.offset(*SA.offset(i as isize) as isize) = j;
+                *SA.wrapping_offset(i as isize) = !*SA.wrapping_offset(i as isize);
+                *ISAb.wrapping_offset(*SA.wrapping_offset(i as isize) as isize) = j;
                 i -= 1;
-                if !(*SA.offset(i as isize) < 0) {
+                if !(*SA.wrapping_offset(i as isize) < 0) {
                     break;
                 }
             }
-            *ISAb.offset(*SA.offset(i as isize) as isize) = j;
+            *ISAb.wrapping_offset(*SA.wrapping_offset(i as isize) as isize) = j;
             i -= 1; /* the `--i` of upstream's for loop */
         }
 
@@ -2629,12 +2642,12 @@ unsafe fn sort_typeBstar(
         /* Set the sorted order of type B* suffixes. */
         i = n - 1;
         j = m;
-        c0 = *T.offset((n - 1) as isize) as i32;
+        c0 = *T.wrapping_offset((n - 1) as isize) as i32;
         while 0 <= i {
             i -= 1;
             c1 = c0;
             while (0 <= i) && {
-                c0 = *T.offset(i as isize) as i32;
+                c0 = *T.wrapping_offset(i as isize) as i32;
                 c0 >= c1
             } {
                 i -= 1;
@@ -2645,14 +2658,14 @@ unsafe fn sort_typeBstar(
                 i -= 1;
                 c1 = c0;
                 while (0 <= i) && {
-                    c0 = *T.offset(i as isize) as i32;
+                    c0 = *T.wrapping_offset(i as isize) as i32;
                     c0 <= c1
                 } {
                     i -= 1;
                     c1 = c0;
                 }
                 j -= 1;
-                *SA.offset(*ISAb.offset(j as isize) as isize) =
+                *SA.wrapping_offset(*ISAb.wrapping_offset(j as isize) as isize) =
                     if (t == 0) || (1 < (t - i)) { t } else { !t };
             }
         }
@@ -2672,7 +2685,7 @@ unsafe fn sort_typeBstar(
                 i = t;
                 j = BUCKET_BSTAR!(c0, c1);
                 while j <= k {
-                    *SA.offset(i as isize) = *SA.offset(k as isize);
+                    *SA.wrapping_offset(i as isize) = *SA.wrapping_offset(k as isize);
                     i -= 1;
                     k -= 1;
                 }
@@ -2707,17 +2720,17 @@ unsafe fn construct_SA(
 
     macro_rules! BUCKET_A {
         ($c0:expr) => {
-            *bucket_A.offset(($c0) as isize)
+            *bucket_A.wrapping_offset(($c0) as isize)
         };
     }
     macro_rules! BUCKET_B {
         ($c0:expr, $c1:expr) => {
-            *bucket_B.offset(bucket_b_idx($c0, $c1) as isize)
+            *bucket_B.wrapping_offset(bucket_b_idx($c0, $c1) as isize)
         };
     }
     macro_rules! BUCKET_BSTAR {
         ($c0:expr, $c1:expr) => {
-            *bucket_B.offset(bucket_bstar_idx($c0, $c1) as isize)
+            *bucket_B.wrapping_offset(bucket_bstar_idx($c0, $c1) as isize)
         };
     }
 
@@ -2726,8 +2739,8 @@ unsafe fn construct_SA(
         c1 = ALPHABET_SIZE - 2;
         while 0 <= c1 {
             /* Scan the suffix array from right to left. */
-            i = SA.offset(BUCKET_BSTAR!(c1, c1 + 1) as isize);
-            j = SA.offset((BUCKET_A!(c1 + 1) - 1) as isize);
+            i = SA.wrapping_offset(BUCKET_BSTAR!(c1, c1 + 1) as isize);
+            j = SA.wrapping_offset((BUCKET_A!(c1 + 1) - 1) as isize);
             k = core::ptr::null_mut();
             c2 = -1;
             while i <= j {
@@ -2735,60 +2748,60 @@ unsafe fn construct_SA(
                 if 0 < s {
                     *j = !s;
                     s -= 1;
-                    c0 = *T.offset(s as isize) as i32;
-                    if (0 < s) && ((*T.offset((s - 1) as isize) as i32) > c0) {
+                    c0 = *T.wrapping_offset(s as isize) as i32;
+                    if (0 < s) && ((*T.wrapping_offset((s - 1) as isize) as i32) > c0) {
                         s = !s;
                     }
                     if c0 != c2 {
                         if 0 <= c2 {
-                            BUCKET_B!(c2, c1) = k.offset_from(SA) as i32;
+                            BUCKET_B!(c2, c1) = pdiff(k, SA) as i32;
                         }
                         c2 = c0;
-                        k = SA.offset(BUCKET_B!(c2, c1) as isize);
+                        k = SA.wrapping_offset(BUCKET_B!(c2, c1) as isize);
                     }
                     *k = s;
-                    k = k.offset(-1);
+                    k = k.wrapping_offset(-1);
                 } else {
                     *j = !s;
                 }
-                j = j.offset(-1);
+                j = j.wrapping_offset(-1);
             }
             c1 -= 1;
         }
     }
 
     /* Construct the suffix array by using the sorted order of type B suffixes. */
-    c2 = *T.offset((n - 1) as isize) as i32;
-    k = SA.offset(BUCKET_A!(c2) as isize);
-    *k = if (*T.offset((n - 2) as isize) as i32) < c2 {
+    c2 = *T.wrapping_offset((n - 1) as isize) as i32;
+    k = SA.wrapping_offset(BUCKET_A!(c2) as isize);
+    *k = if (*T.wrapping_offset((n - 2) as isize) as i32) < c2 {
         !(n - 1)
     } else {
         n - 1
     };
-    k = k.offset(1);
+    k = k.wrapping_offset(1);
     /* Scan the suffix array from left to right. */
     i = SA;
-    j = SA.offset(n as isize);
+    j = SA.wrapping_offset(n as isize);
     while i < j {
         s = *i;
         if 0 < s {
             // c0 = T[--s];
             s -= 1;
-            c0 = *T.offset(s as isize) as i32;
-            if (s == 0) || ((*T.offset((s - 1) as isize) as i32) < c0) {
+            c0 = *T.wrapping_offset(s as isize) as i32;
+            if (s == 0) || ((*T.wrapping_offset((s - 1) as isize) as i32) < c0) {
                 s = !s;
             }
             if c0 != c2 {
-                BUCKET_A!(c2) = k.offset_from(SA) as i32;
+                BUCKET_A!(c2) = pdiff(k, SA) as i32;
                 c2 = c0;
-                k = SA.offset(BUCKET_A!(c2) as isize);
+                k = SA.wrapping_offset(BUCKET_A!(c2) as isize);
             }
             *k = s;
-            k = k.offset(1);
+            k = k.wrapping_offset(1);
         } else {
             *i = !s;
         }
-        i = i.offset(1);
+        i = i.wrapping_offset(1);
     }
 }
 
@@ -2812,90 +2825,90 @@ unsafe fn construct_BWT(
 
     macro_rules! BUCKET_A {
         ($c0:expr) => {
-            *bucket_A.offset(($c0) as isize)
+            *bucket_A.wrapping_offset(($c0) as isize)
         };
     }
     macro_rules! BUCKET_B {
         ($c0:expr, $c1:expr) => {
-            *bucket_B.offset(bucket_b_idx($c0, $c1) as isize)
+            *bucket_B.wrapping_offset(bucket_b_idx($c0, $c1) as isize)
         };
     }
     macro_rules! BUCKET_BSTAR {
         ($c0:expr, $c1:expr) => {
-            *bucket_B.offset(bucket_bstar_idx($c0, $c1) as isize)
+            *bucket_B.wrapping_offset(bucket_bstar_idx($c0, $c1) as isize)
         };
     }
 
     if 0 < m {
         c1 = ALPHABET_SIZE - 2;
         while 0 <= c1 {
-            i = SA.offset(BUCKET_BSTAR!(c1, c1 + 1) as isize);
-            j = SA.offset((BUCKET_A!(c1 + 1) - 1) as isize);
+            i = SA.wrapping_offset(BUCKET_BSTAR!(c1, c1 + 1) as isize);
+            j = SA.wrapping_offset((BUCKET_A!(c1 + 1) - 1) as isize);
             k = core::ptr::null_mut();
             c2 = -1;
             while i <= j {
                 s = *j;
                 if 0 < s {
                     s -= 1;
-                    c0 = *T.offset(s as isize) as i32;
+                    c0 = *T.wrapping_offset(s as isize) as i32;
                     *j = !c0;
-                    if (0 < s) && ((*T.offset((s - 1) as isize) as i32) > c0) {
+                    if (0 < s) && ((*T.wrapping_offset((s - 1) as isize) as i32) > c0) {
                         s = !s;
                     }
                     if c0 != c2 {
                         if 0 <= c2 {
-                            BUCKET_B!(c2, c1) = k.offset_from(SA) as i32;
+                            BUCKET_B!(c2, c1) = pdiff(k, SA) as i32;
                         }
                         c2 = c0;
-                        k = SA.offset(BUCKET_B!(c2, c1) as isize);
+                        k = SA.wrapping_offset(BUCKET_B!(c2, c1) as isize);
                     }
                     *k = s;
-                    k = k.offset(-1);
+                    k = k.wrapping_offset(-1);
                 } else if s != 0 {
                     *j = !s;
                 }
-                j = j.offset(-1);
+                j = j.wrapping_offset(-1);
             }
             c1 -= 1;
         }
     }
 
-    c2 = *T.offset((n - 1) as isize) as i32;
-    k = SA.offset(BUCKET_A!(c2) as isize);
-    *k = if (*T.offset((n - 2) as isize) as i32) < c2 {
-        !(*T.offset((n - 2) as isize) as i32)
+    c2 = *T.wrapping_offset((n - 1) as isize) as i32;
+    k = SA.wrapping_offset(BUCKET_A!(c2) as isize);
+    *k = if (*T.wrapping_offset((n - 2) as isize) as i32) < c2 {
+        !(*T.wrapping_offset((n - 2) as isize) as i32)
     } else {
         n - 1
     };
-    k = k.offset(1);
+    k = k.wrapping_offset(1);
     i = SA;
-    j = SA.offset(n as isize);
+    j = SA.wrapping_offset(n as isize);
     orig = SA;
     while i < j {
         s = *i;
         if 0 < s {
             s -= 1;
-            c0 = *T.offset(s as isize) as i32;
+            c0 = *T.wrapping_offset(s as isize) as i32;
             *i = c0;
-            if (0 < s) && ((*T.offset((s - 1) as isize) as i32) < c0) {
-                s = !(*T.offset((s - 1) as isize) as i32);
+            if (0 < s) && ((*T.wrapping_offset((s - 1) as isize) as i32) < c0) {
+                s = !(*T.wrapping_offset((s - 1) as isize) as i32);
             }
             if c0 != c2 {
-                BUCKET_A!(c2) = k.offset_from(SA) as i32;
+                BUCKET_A!(c2) = pdiff(k, SA) as i32;
                 c2 = c0;
-                k = SA.offset(BUCKET_A!(c2) as isize);
+                k = SA.wrapping_offset(BUCKET_A!(c2) as isize);
             }
             *k = s;
-            k = k.offset(1);
+            k = k.wrapping_offset(1);
         } else if s != 0 {
             *i = !s;
         } else {
             orig = i;
         }
-        i = i.offset(1);
+        i = i.wrapping_offset(1);
     }
 
-    orig.offset_from(SA) as i32
+    pdiff(orig, SA) as i32
 }
 
 /// Port of `construct_BWT_indexes`.
@@ -2921,17 +2934,17 @@ unsafe fn construct_BWT_indexes(
 
     macro_rules! BUCKET_A {
         ($c0:expr) => {
-            *bucket_A.offset(($c0) as isize)
+            *bucket_A.wrapping_offset(($c0) as isize)
         };
     }
     macro_rules! BUCKET_B {
         ($c0:expr, $c1:expr) => {
-            *bucket_B.offset(bucket_b_idx($c0, $c1) as isize)
+            *bucket_B.wrapping_offset(bucket_b_idx($c0, $c1) as isize)
         };
     }
     macro_rules! BUCKET_BSTAR {
         ($c0:expr, $c1:expr) => {
-            *bucket_B.offset(bucket_bstar_idx($c0, $c1) as isize)
+            *bucket_B.wrapping_offset(bucket_bstar_idx($c0, $c1) as isize)
         };
     }
 
@@ -2949,89 +2962,89 @@ unsafe fn construct_BWT_indexes(
     if 0 < m {
         c1 = ALPHABET_SIZE - 2;
         while 0 <= c1 {
-            i = SA.offset(BUCKET_BSTAR!(c1, c1 + 1) as isize);
-            j = SA.offset((BUCKET_A!(c1 + 1) - 1) as isize);
+            i = SA.wrapping_offset(BUCKET_BSTAR!(c1, c1 + 1) as isize);
+            j = SA.wrapping_offset((BUCKET_A!(c1 + 1) - 1) as isize);
             k = core::ptr::null_mut();
             c2 = -1;
             while i <= j {
                 s = *j;
                 if 0 < s {
                     if (s & mod_) == 0 {
-                        *indexes.offset((s / (mod_ + 1) - 1) as isize) = j.offset_from(SA) as i32;
+                        *indexes.wrapping_offset((s / (mod_ + 1) - 1) as isize) = pdiff(j, SA) as i32;
                     }
                     s -= 1;
-                    c0 = *T.offset(s as isize) as i32;
+                    c0 = *T.wrapping_offset(s as isize) as i32;
                     *j = !c0;
-                    if (0 < s) && ((*T.offset((s - 1) as isize) as i32) > c0) {
+                    if (0 < s) && ((*T.wrapping_offset((s - 1) as isize) as i32) > c0) {
                         s = !s;
                     }
                     if c0 != c2 {
                         if 0 <= c2 {
-                            BUCKET_B!(c2, c1) = k.offset_from(SA) as i32;
+                            BUCKET_B!(c2, c1) = pdiff(k, SA) as i32;
                         }
                         c2 = c0;
-                        k = SA.offset(BUCKET_B!(c2, c1) as isize);
+                        k = SA.wrapping_offset(BUCKET_B!(c2, c1) as isize);
                     }
                     *k = s;
-                    k = k.offset(-1);
+                    k = k.wrapping_offset(-1);
                 } else if s != 0 {
                     *j = !s;
                 }
-                j = j.offset(-1);
+                j = j.wrapping_offset(-1);
             }
             c1 -= 1;
         }
     }
 
-    c2 = *T.offset((n - 1) as isize) as i32;
-    k = SA.offset(BUCKET_A!(c2) as isize);
-    if (*T.offset((n - 2) as isize) as i32) < c2 {
+    c2 = *T.wrapping_offset((n - 1) as isize) as i32;
+    k = SA.wrapping_offset(BUCKET_A!(c2) as isize);
+    if (*T.wrapping_offset((n - 2) as isize) as i32) < c2 {
         if ((n - 1) & mod_) == 0 {
-            *indexes.offset(((n - 1) / (mod_ + 1) - 1) as isize) = k.offset_from(SA) as i32;
+            *indexes.wrapping_offset(((n - 1) / (mod_ + 1) - 1) as isize) = pdiff(k, SA) as i32;
         }
-        *k = !(*T.offset((n - 2) as isize) as i32);
-        k = k.offset(1);
+        *k = !(*T.wrapping_offset((n - 2) as isize) as i32);
+        k = k.wrapping_offset(1);
     } else {
         *k = n - 1;
-        k = k.offset(1);
+        k = k.wrapping_offset(1);
     }
 
     i = SA;
-    j = SA.offset(n as isize);
+    j = SA.wrapping_offset(n as isize);
     orig = SA;
     while i < j {
         s = *i;
         if 0 < s {
             if (s & mod_) == 0 {
-                *indexes.offset((s / (mod_ + 1) - 1) as isize) = i.offset_from(SA) as i32;
+                *indexes.wrapping_offset((s / (mod_ + 1) - 1) as isize) = pdiff(i, SA) as i32;
             }
             s -= 1;
-            c0 = *T.offset(s as isize) as i32;
+            c0 = *T.wrapping_offset(s as isize) as i32;
             *i = c0;
             if c0 != c2 {
-                BUCKET_A!(c2) = k.offset_from(SA) as i32;
+                BUCKET_A!(c2) = pdiff(k, SA) as i32;
                 c2 = c0;
-                k = SA.offset(BUCKET_A!(c2) as isize);
+                k = SA.wrapping_offset(BUCKET_A!(c2) as isize);
             }
-            if (0 < s) && ((*T.offset((s - 1) as isize) as i32) < c0) {
+            if (0 < s) && ((*T.wrapping_offset((s - 1) as isize) as i32) < c0) {
                 if (s & mod_) == 0 {
-                    *indexes.offset((s / (mod_ + 1) - 1) as isize) = k.offset_from(SA) as i32;
+                    *indexes.wrapping_offset((s / (mod_ + 1) - 1) as isize) = pdiff(k, SA) as i32;
                 }
-                *k = !(*T.offset((s - 1) as isize) as i32);
-                k = k.offset(1);
+                *k = !(*T.wrapping_offset((s - 1) as isize) as i32);
+                k = k.wrapping_offset(1);
             } else {
                 *k = s;
-                k = k.offset(1);
+                k = k.wrapping_offset(1);
             }
         } else if s != 0 {
             *i = !s;
         } else {
             orig = i;
         }
-        i = i.offset(1);
+        i = i.wrapping_offset(1);
     }
 
-    orig.offset_from(SA) as i32
+    pdiff(orig, SA) as i32
 }
 
 /* ------------------------------------------------------------------------ */
@@ -3127,15 +3140,15 @@ pub unsafe fn divbwt(
         }
 
         /* Copy to output string. */
-        *U = *T.offset((n - 1) as isize);
+        *U = *T.wrapping_offset((n - 1) as isize);
         i = 0;
         while i < pidx {
-            *U.offset((i + 1) as isize) = *B.offset(i as isize) as u8;
+            *U.wrapping_offset((i + 1) as isize) = *B.wrapping_offset(i as isize) as u8;
             i += 1;
         }
         i += 1;
         while i < n {
-            *U.offset(i as isize) = *B.offset(i as isize) as u8;
+            *U.wrapping_offset(i as isize) = *B.wrapping_offset(i as isize) as u8;
             i += 1;
         }
         pidx += 1;

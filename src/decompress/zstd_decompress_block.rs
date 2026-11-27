@@ -1642,18 +1642,19 @@ fn alloc_seq_table(table_log: u32) -> Vec<ZSTD_seqSymbol> {
     vec![ZSTD_seqSymbol::default(); SEQSYMBOL_TABLE_SIZE(table_log)]
 }
 
+/// Upstream `ZSTD_HUFFDTABLE_CAPACITY_LOG` (`zstd_decompress_internal.h`):
+/// the log of the Huffman DTable the context and DDict allocate.
+pub const ZSTD_HUFFDTABLE_CAPACITY_LOG: u32 = 12;
+
 impl Default for ZSTD_DCtx {
     fn default() -> Self {
-        // Initialize the HUF DTable's DTableDesc header exactly like
-        // upstream's `HUF_CREATE_STATIC_DTABLEX1` macro:
-        //   first_u32 = (maxTableLog - 1) * 0x01000001
-        // which lays `maxTableLog-1` into byte 0 (the maxTableLog
-        // field) and byte 3 (the reserved field). Without this the
-        // header reads `maxTableLog=0` and `HUF_readDTableX1` rejects
-        // every input as TableLogTooLarge.
+        // Initialize the HUF DTable's DTableDesc header like upstream's
+        // `ZSTD_decompressBegin` / `ZSTD_createDDict`:
+        //   first_u32 = ZSTD_HUFFDTABLE_CAPACITY_LOG * 0x01000001
+        // which lays the capacity log into byte 0 (maxTableLog) and
+        // byte 3 (reserved), covering both endiannesses.
         let mut hufTable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
-        let mtl_minus_1 = HUF_TABLELOG_MAX - 1;
-        hufTable[0] = mtl_minus_1 * 0x01_00_00_01;
+        hufTable[0] = ZSTD_HUFFDTABLE_CAPACITY_LOG * 0x01_00_00_01;
         Self {
             hufTable,
             workspace: vec![

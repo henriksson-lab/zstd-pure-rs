@@ -1563,11 +1563,16 @@ pub fn ZSTD_resetCCtx_internal(
         buffOutSize,
         pledgedSrcSize,
     );
+    // Rust: `appliedParams` was already overwritten above, so a failed
+    // reset leaves it out of step with the tables; mark the context
+    // uninitialized so no compression runs on it until a successful reset.
     if ERR_isError(neededSpace) {
+        zc.stage = ZSTD_compressionStage_e::ZSTDcs_created;
         return neededSpace;
     }
     if zc.staticSize != 0 && zc.staticSize < neededSpace {
         // static cctx : no resize
+        zc.stage = ZSTD_compressionStage_e::ZSTDcs_created;
         return ERROR(ErrorCode::MemoryAllocation);
     }
     // Rust: tables are `Vec`s; a table whose size changes is reallocated,
@@ -5036,9 +5041,9 @@ pub fn ZSTD_CCtx_refRayonThreadPool(
 
 
 /// Port of `ZSTD_minCLevel`. Returns the minimum valid (most
-/// negative) level supported. Upstream: 1 - (1 << 17) = -131071.
+/// negative) level supported. Upstream: `-ZSTD_TARGETLENGTH_MAX` = -131072.
 pub fn ZSTD_minCLevel() -> i32 {
-    1 - (1 << 17)
+    -(ZSTD_TARGETLENGTH_MAX as i32)
 }
 
 /// Port of `ZSTD_maxCLevel`. Returns `ZSTD_MAX_CLEVEL = 22`.
@@ -5233,7 +5238,8 @@ pub fn ZSTD_getCParams_internal(
         strategy: strat,
     };
     if compressionLevel < 0 {
-        cp.targetLength = (-compressionLevel) as u32;
+        let clampedCompressionLevel = ZSTD_minCLevel().max(compressionLevel);
+        cp.targetLength = (-clampedCompressionLevel) as u32;
     }
     ZSTD_adjustCParams_internal(
         cp,
@@ -6517,7 +6523,10 @@ pub fn ZSTD_copyCCtx_internal(
         params.ldmEnable = srcCCtx.appliedParams.ldmEnable;
         params.fParams = fParams;
         params.maxBlockSize = srcCCtx.appliedParams.maxBlockSize;
-        let _ = ZSTD_resetCCtx_internal(
+        // Soundness divergence: upstream ignores this result. A static
+        // destination too small for the source's parameters keeps its old,
+        // smaller tables, which the copy below would then mismatch.
+        let rc = ZSTD_resetCCtx_internal(
             dstCCtx,
             &params,
             pledgedSrcSize,
@@ -6525,6 +6534,9 @@ pub fn ZSTD_copyCCtx_internal(
             ZSTD_compResetPolicy_e::ZSTDcrp_leaveDirty,
             zbuff,
         );
+        if ERR_isError(rc) {
+            return rc;
+        }
     }
 
     let (Some(dms), Some(sms)) = (dstCCtx.ms.as_mut(), srcCCtx.ms.as_ref()) else {
@@ -6645,7 +6657,15 @@ pub fn ZSTD_initCDict_internal(
     use crate::compress::match_state::ZSTD_winMem;
     use crate::compress::zstd_fast::{ZSTD_dictTableLoadMethod_e, ZSTD_tableFillPurpose_e};
 
-    debug_assert!(!ERR_isError(ZSTD_checkCParams(params.cParams)));
+    // Soundness divergence: upstream only asserts. The matchers index the
+    // CDict's tables (and, once copied, the CCtx's) by these parameters,
+    // so out-of-range values must not get this far.
+    {
+        let rc = ZSTD_checkCParams(params.cParams);
+        if ERR_isError(rc) {
+            return rc;
+        }
+    }
     // One copy-on-write access up front, so the field borrows below are disjoint.
     let cdict: &mut ZSTD_CDict_s = cdict;
     cdict.cParams = params.cParams;
@@ -11022,6 +11042,11 @@ pub fn ZSTD_initStaticCDict<'a>(
         return None;
     }
     if workspace.len() < size_of::<ZSTD_CDict>() {
+        return None;
+    }
+    // Rust: reject before leaking the allocation (upstream only asserts,
+    // in `ZSTD_initCDict_internal`).
+    if ERR_isError(ZSTD_checkCParams(cParams)) {
         return None;
     }
 

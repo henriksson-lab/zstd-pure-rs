@@ -2012,7 +2012,13 @@ pub fn ZSTD_compressBlock_lazy_generic(
     }
 
     ms.lazySkipping = 0;
-    if searchMethod == searchMethod_e::search_rowHash {
+    // Upstream's `ilimit = iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE` lies before
+    // the window when it is shorter than that, so its fill prefetches
+    // nothing; `saturating_sub` clamps to 0 instead, which would hash
+    // position 0 past the end of a < 8-byte window.
+    if searchMethod == searchMethod_e::search_rowHash
+        && iend >= 8 + ZSTD_ROW_HASH_CACHE_SIZE
+    {
         // `fillHashCache` expects an absolute index now (matches
         // upstream's `ms->nextToUpdate` convention); the conversion to
         // the current slice frame happens inside `ZSTD_row_fillHashCache`.

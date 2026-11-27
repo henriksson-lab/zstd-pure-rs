@@ -81,6 +81,14 @@ where upstream would keep referencing caller memory after a call:
 - `ZSTD_CCtx_refThreadPool` / `refRayonThreadPool` keep shared ownership of
   the pool (the rayon variant takes `&Arc<ThreadPool>`) instead of a raw
   pointer the caller must keep alive.
+- CDict creation (`ZSTD_initStaticCDict`, `ZSTD_initCDict_internal`)
+  rejects compression parameters that fail `ZSTD_checkCParams`; upstream
+  only asserts, and a CDict with e.g. `hashLog = 0` made the matchers index
+  past their tables once copied into a context.
+- `ZSTD_copyCCtx` returns the error of its context reset (upstream ignores
+  it and copies tables into a static context too small for them), and a
+  failed reset leaves the context in the `created` stage so it cannot
+  compress with tables that no longer match its parameters.
 
 ## Block-level decoding
 

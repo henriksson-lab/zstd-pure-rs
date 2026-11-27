@@ -572,8 +572,11 @@ fn ZDICT_tryMerge(
             let addedLength = table[u as usize].pos - elt.pos;
             table[u as usize].length += addedLength;
             table[u as usize].pos = elt.pos;
-            table[u as usize].savings += elt.savings * addedLength / elt.length; /* rough */
-            table[u as usize].savings += elt.length / 8; /* bonus */
+            // U32 arithmetic, wrapping as upstream's.
+            table[u as usize].savings = table[u as usize]
+                .savings
+                .wrapping_add(elt.savings.wrapping_mul(addedLength) / elt.length); /* rough */
+            table[u as usize].savings = table[u as usize].savings.wrapping_add(elt.length / 8); /* bonus */
             elt = table[u as usize];
             /* sort : improve rank */
             while (u > 1) && (table[(u - 1) as usize].savings < elt.savings) {
@@ -599,10 +602,12 @@ fn ZDICT_tryMerge(
             /* overlap, existing < new : append */
             let addedLength =
                 eltEnd as i32 - (table[u as usize].pos + table[u as usize].length) as i32;
-            table[u as usize].savings += elt.length / 8; /* bonus */
+            table[u as usize].savings = table[u as usize].savings.wrapping_add(elt.length / 8); /* bonus */
             if addedLength > 0 {
                 table[u as usize].length += addedLength as u32;
-                table[u as usize].savings += elt.savings * addedLength as u32 / elt.length;
+                table[u as usize].savings = table[u as usize]
+                    .savings
+                    .wrapping_add(elt.savings.wrapping_mul(addedLength as u32) / elt.length);
             }
             elt = table[u as usize];
             while (u > 1) && (table[(u - 1) as usize].savings < elt.savings) {
@@ -623,9 +628,14 @@ fn ZDICT_tryMerge(
                 table[u as usize].length as usize,
             ) != 0
             {
-                let addedLength = core::cmp::max(elt.length - table[u as usize].length, 1);
+                // Upstream: `size_t addedLength = MAX(elt.length - table[u].length, 1)`:
+                // the U32 difference wraps, and the savings product is a size_t.
+                let addedLength =
+                    core::cmp::max(elt.length.wrapping_sub(table[u as usize].length), 1) as u64;
                 table[u as usize].pos = elt.pos;
-                table[u as usize].savings += elt.savings * addedLength / elt.length;
+                table[u as usize].savings = table[u as usize]
+                    .savings
+                    .wrapping_add((elt.savings as u64 * addedLength / elt.length as u64) as u32);
                 table[u as usize].length = core::cmp::min(elt.length, table[u as usize].length + 1);
                 return u;
             }
@@ -706,6 +716,12 @@ fn ZDICT_analyzePos(
     use crate::common::mem::MEM_read16;
     // suffix[i] (C) == suffix0[i+1]
     let sfx = |i: u32| -> usize { suffix0[(i + 1) as usize] as usize };
+    // Rust: upstream's scans below assume the noise guard band ends every
+    // match, so they read past the buffer on samples that repeat the noise.
+    // Reads beyond the end yield a value unique to that position (never
+    // equal to a byte or to each other), which ends those scans; in-bounds
+    // results are unchanged.
+    let at = |i: usize| -> usize { if i < buffer.len() { buffer[i] as usize } else { 256 + i } };
 
     let mut lengthList = [0u32; LLIMIT];
     let mut cumulLength = [0u32; LLIMIT];
@@ -727,13 +743,13 @@ fn ZDICT_analyzePos(
         /* skip and mark segment */
         let pattern16 = MEM_read16(&b[pos + 4..]);
         let mut patternEnd = 6usize;
-        while MEM_read16(&b[pos + patternEnd..]) == pattern16 {
+        while pos + patternEnd + 2 <= b.len() && MEM_read16(&b[pos + patternEnd..]) == pattern16 {
             patternEnd += 2;
         }
-        if b[pos + patternEnd] == b[pos + patternEnd - 1] {
+        if at(pos + patternEnd) == at(pos + patternEnd - 1) {
             patternEnd += 1;
         }
-        for u in 1..patternEnd {
+        for u in 1..patternEnd.min(doneMarks.len().saturating_sub(pos)) {
             doneMarks[pos + u] = 1;
         }
         return solution;
@@ -744,6 +760,12 @@ fn ZDICT_analyzePos(
         let mut length;
         loop {
             end += 1;
+            // Rust: the sentinel normally ends the run; samples that
+            // repeat the guard noise run past it (upstream reads out of
+            // bounds), so stop at the end of the suffix array.
+            if end as usize + 1 >= suffix0.len() {
+                break;
+            }
             length = ZDICT_count(b, pos, sfx(end));
             if length < MINMATCHLENGTH {
                 break;
@@ -757,6 +779,10 @@ fn ZDICT_analyzePos(
         loop {
             length = ZDICT_count(b, pos, suffix0[start as usize] as usize);
             if length >= MINMATCHLENGTH {
+                // Rust: as above, at the start sentinel.
+                if start == 0 {
+                    break;
+                }
                 start -= 1;
             }
             if length < MINMATCHLENGTH {
@@ -779,19 +805,19 @@ fn ZDICT_analyzePos(
 
         let mut mml = MINMATCHLENGTH as u32;
         loop {
-            let mut currentChar: u8 = 0;
+            let mut currentChar: usize = 0;
             let mut currentCount: u32 = 0;
             let mut currentID = refinedStart;
             let mut selectedCount: u32 = 0;
             let mut selectedID = currentID;
             for id in refinedStart..refinedEnd {
-                if b[sfx(id) + mml as usize] != currentChar {
+                if at(sfx(id) + mml as usize) != currentChar {
                     if currentCount > selectedCount {
                         selectedCount = currentCount;
                         selectedID = currentID;
                     }
                     currentID = id;
-                    currentChar = b[sfx(id) + mml as usize];
+                    currentChar = at(sfx(id) + mml as usize);
                     currentCount = 0;
                 }
                 currentCount += 1;
@@ -823,6 +849,9 @@ fn ZDICT_analyzePos(
             let mut length;
             loop {
                 end += 1;
+                if end as usize + 1 >= suffix0.len() {
+                    break;
+                }
                 length = ZDICT_count(b, pos, sfx(end));
                 if length >= LLIMIT {
                     length = LLIMIT - 1;
@@ -872,8 +901,8 @@ fn ZDICT_analyzePos(
         /* reduce maxLength in case of final into repetitive data */
         {
             let mut l = maxLength as u32;
-            let c = b[pos + maxLength - 1];
-            while b[pos + l as usize - 2] == c {
+            let c = at(pos + maxLength - 1);
+            while l > 2 && at(pos + l as usize - 2) == c {
                 l -= 1;
             }
             maxLength = l as usize;
@@ -906,7 +935,7 @@ fn ZDICT_analyzePos(
                     length
                 };
                 let pEnd = testedPos + length;
-                for p in testedPos..pEnd {
+                for p in testedPos..pEnd.min(doneMarks.len() as u32) {
                     doneMarks[p as usize] = 1;
                 }
             }
@@ -1359,3 +1388,4 @@ fn ZDICT_addEntropyTablesFromBuffer_advanced(
     }
     core::cmp::min(dictBufferCapacity, hSize + dictContentSize)
 }
+

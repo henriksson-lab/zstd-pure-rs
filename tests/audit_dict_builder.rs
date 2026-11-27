@@ -35,7 +35,7 @@ fn legacy_trainer_on_noise_periodic_samples_stays_in_bounds() {
     }
     let samples = noise.repeat(20);
     let mut dict = [0u8; 1024];
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ZDICT_trainFromBuffer_legacy(&mut dict, 1024, &samples, &[64; 10], 10, Default::default())
-    }));
+    // No panic either (upstream reads out of bounds while scanning the
+    // suffix array past its sentinels).
+    let _ = ZDICT_trainFromBuffer_legacy(&mut dict, 1024, &samples, &[64; 10], 10, Default::default());
 }

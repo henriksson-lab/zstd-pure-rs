@@ -2620,6 +2620,7 @@ unsafe fn sort_typeBstar(
                 }
             }
             *ISAb.offset(*SA.offset(i as isize) as isize) = j;
+            i -= 1; /* the `--i` of upstream's for loop */
         }
 
         /* Construct the inverse suffix array of type B* suffixes using trsort. */
@@ -3142,4 +3143,45 @@ pub unsafe fn divbwt(
 
     let _ = &mut owned_B; // dropped here (frees B when A was null)
     pidx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::divsufsort;
+
+    fn naive(b: &[u8]) -> Vec<i32> {
+        let mut sa: Vec<i32> = (0..b.len() as i32).collect();
+        sa.sort_by(|&p, &q| b[p as usize..].cmp(&b[q as usize..]));
+        sa
+    }
+
+    #[test]
+    fn tandem_repeat_ranks() {
+        // Smallest input that exposed a missing loop decrement in the
+        // B* rank computation.
+        let b = b"aababab";
+        let mut sa = vec![0i32; b.len()];
+        assert_eq!(divsufsort(b, &mut sa, b.len() as i32), 0);
+        assert_eq!(sa, naive(b));
+    }
+
+    #[test]
+    fn matches_naive_suffix_sort() {
+        let mut x: u64 = 0x9E3779B97F4A7C15;
+        for iter in 0..20_000usize {
+            let n = 1 + iter % 200;
+            let alpha = [2u64, 3, 4, 256][(iter / 200) % 4];
+            let b: Vec<u8> = (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % alpha) as u8
+                })
+                .collect();
+            let mut sa = vec![0i32; n];
+            assert_eq!(divsufsort(&b, &mut sa, n as i32), 0);
+            assert_eq!(sa, naive(&b), "input {b:?}");
+        }
+    }
 }

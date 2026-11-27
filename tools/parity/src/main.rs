@@ -694,6 +694,139 @@ fn rs_decode_cfg(frame: &[u8], cfg: &DecCfg, inc: usize, outc: usize) -> Trace {
     (trace, result)
 }
 
+/// `dicttrain`: dictionary trainers on both sides, byte compare.
+fn dictlegacy() -> usize {
+    let mut failures = 0;
+    let corpora = [
+        ("lib-c", cat_dir("zstd/lib/compress", "c")),
+        ("lib-h", cat_dir("zstd/lib/common", "h")),
+        ("rs", cat_dir("src/compress", "rs")),
+    ];
+    for (name, data) in &corpora {
+        for chunk in [500usize, 2000, 9000] {
+            let sizes: Vec<usize> = data.chunks(chunk).map(|c| c.len()).collect();
+            for (cap, sel) in [(4096usize, 0u32), (16384, 0), (65536, 9)] {
+                let mut cd = vec![0u8; cap];
+                let mut rd = vec![0u8; cap];
+                let cn = unsafe {
+                    c::ZDICT_trainFromBuffer_legacy(
+                        cd.as_mut_ptr().cast(), cap, data.as_ptr().cast(), sizes.as_ptr(),
+                        sizes.len() as u32,
+                        c::ZDICT_legacy_params_t {
+                            selectivityLevel: sel,
+                            zParams: c::ZDICT_params_t { compressionLevel: 0, notificationLevel: 0, dictID: 0 },
+                        },
+                    )
+                };
+                let rn = ZDICT_trainFromBuffer_legacy(
+                    &mut rd, cap, data, &sizes, sizes.len() as u32,
+                    ZDICT_legacy_params_t { selectivityLevel: sel, zParams: Default::default() },
+                );
+                let ok = cn == rn && (c::is_error(cn) || cd[..cn] == rd[..rn]);
+                if !ok {
+                    failures += 1;
+                }
+                let first = cd.iter().zip(rd.iter()).position(|(a, b)| a != b);
+                if let Some(dir) = std::env::var_os("PARITY_DUMP") {
+                    let dir = std::path::PathBuf::from(dir);
+                    std::fs::write(dir.join(format!("c-{name}-{chunk}-{cap}.dict")), &cd[..cn.min(cap)]).unwrap();
+                    std::fs::write(dir.join(format!("rs-{name}-{chunk}-{cap}.dict")), &rd[..rn.min(cap)]).unwrap();
+                }
+                println!("{} {name} chunk{chunk} cap{cap} sel{sel}: C {cn} Rust {rn} first diff {first:?}",
+                    if ok { "ok " } else { "DIFF" });
+            }
+        }
+    }
+    failures += dictcover();
+    println!("dict trainers: {failures} failures");
+    failures
+}
+
+/// COVER / fastCover trainers (fixed and optimizing) and the default
+/// trainer, byte compare against upstream.
+fn dictcover() -> usize {
+    let mut failures = 0;
+    let corpora = [
+        ("lib-h", cat_dir("zstd/lib/common", "h")),
+        ("lib-c", cat_dir("zstd/lib/compress", "c")),
+    ];
+    let zc = || c::ZDICT_params_t { compressionLevel: 0, notificationLevel: 0, dictID: 0 };
+    for (name, data) in &corpora {
+        for chunk in [700usize, 3000] {
+            let sizes: Vec<usize> = data.chunks(chunk).map(|c| c.len()).collect();
+            let nb = sizes.len() as u32;
+            let cap = 16384usize;
+            let mut report = |what: String, cd: &[u8], cn: usize, rd: &[u8], rn: usize| {
+                let ok = cn == rn && (c::is_error(cn) || cd[..cn] == rd[..rn]);
+                if !ok {
+                    failures += 1;
+                }
+                let first = cd.iter().zip(rd.iter()).position(|(a, b)| a != b);
+                println!("{} {name} chunk{chunk} {what}: C {cn} Rust {rn} first diff {first:?}",
+                    if ok { "ok " } else { "DIFF" });
+            };
+            for (k, d) in [(200u32, 8u32), (1024, 6)] {
+                let (mut cd, mut rd) = (vec![0u8; cap], vec![0u8; cap]);
+                let cn = unsafe {
+                    c::ZDICT_trainFromBuffer_cover(cd.as_mut_ptr().cast(), cap, data.as_ptr().cast(),
+                        sizes.as_ptr(), nb, c::ZDICT_cover_params_t { k, d, steps: 0, nbThreads: 1,
+                        splitPoint: 0.0, shrinkDict: 0, shrinkDictMaxRegression: 0, zParams: zc() })
+                };
+                let rn = ZDICT_trainFromBuffer_cover(&mut rd, cap, data, &sizes, nb,
+                    ZDICT_cover_params_t { k, d, nbThreads: 1, ..Default::default() });
+                report(format!("cover k{k} d{d}"), &cd, cn, &rd, rn);
+            }
+            for (k, d, f, accel) in [(200u32, 8u32, 20u32, 1u32), (1024, 6, 15, 3)] {
+                let (mut cd, mut rd) = (vec![0u8; cap], vec![0u8; cap]);
+                let cn = unsafe {
+                    c::ZDICT_trainFromBuffer_fastCover(cd.as_mut_ptr().cast(), cap, data.as_ptr().cast(),
+                        sizes.as_ptr(), nb, c::ZDICT_fastCover_params_t { k, d, f, steps: 0, nbThreads: 1,
+                        splitPoint: 0.0, accel, shrinkDict: 0, shrinkDictMaxRegression: 0, zParams: zc() })
+                };
+                let rn = ZDICT_trainFromBuffer_fastCover(&mut rd, cap, data, &sizes, nb,
+                    ZDICT_fastCover_params_t { k, d, f, accel, nbThreads: 1, ..Default::default() });
+                report(format!("fastCover k{k} d{d} f{f} a{accel}"), &cd, cn, &rd, rn);
+            }
+            {
+                let (mut cd, mut rd) = (vec![0u8; cap], vec![0u8; cap]);
+                let mut cp = c::ZDICT_cover_params_t { k: 0, d: 0, steps: 4, nbThreads: 1,
+                    splitPoint: 0.0, shrinkDict: 0, shrinkDictMaxRegression: 0, zParams: zc() };
+                let cn = unsafe {
+                    c::ZDICT_optimizeTrainFromBuffer_cover(cd.as_mut_ptr().cast(), cap,
+                        data.as_ptr().cast(), sizes.as_ptr(), nb, &mut cp)
+                };
+                let mut rp = ZDICT_cover_params_t { steps: 4, nbThreads: 1, ..Default::default() };
+                let rn = ZDICT_optimizeTrainFromBuffer_cover(&mut rd, cap, data, &sizes, nb, &mut rp);
+                report(format!("optimize cover -> C k{} d{} / Rust k{} d{}", cp.k, cp.d, rp.k, rp.d),
+                    &cd, cn, &rd, rn);
+            }
+            {
+                let (mut cd, mut rd) = (vec![0u8; cap], vec![0u8; cap]);
+                let mut cp = c::ZDICT_fastCover_params_t { k: 0, d: 0, f: 0, steps: 4, nbThreads: 1,
+                    splitPoint: 0.0, accel: 0, shrinkDict: 0, shrinkDictMaxRegression: 0, zParams: zc() };
+                let cn = unsafe {
+                    c::ZDICT_optimizeTrainFromBuffer_fastCover(cd.as_mut_ptr().cast(), cap,
+                        data.as_ptr().cast(), sizes.as_ptr(), nb, &mut cp)
+                };
+                let mut rp = ZDICT_fastCover_params_t { steps: 4, nbThreads: 1, ..Default::default() };
+                let rn = ZDICT_optimizeTrainFromBuffer_fastCover(&mut rd, cap, data, &sizes, nb, &mut rp);
+                report(format!("optimize fastCover -> C k{} d{} / Rust k{} d{}", cp.k, cp.d, rp.k, rp.d),
+                    &cd, cn, &rd, rn);
+            }
+            {
+                let (mut cd, mut rd) = (vec![0u8; cap], vec![0u8; cap]);
+                let cn = unsafe {
+                    c::ZDICT_trainFromBuffer(cd.as_mut_ptr().cast(), cap, data.as_ptr().cast(),
+                        sizes.as_ptr(), nb)
+                };
+                let rn = ZDICT_trainFromBuffer(&mut rd, cap, data, &sizes, nb);
+                report("default trainer".into(), &cd, cn, &rd, rn);
+            }
+        }
+    }
+    failures
+}
+
 fn c_finalize_dict(content: &[u8], samples: &[&[u8]], dict_id: u32) -> Vec<u8> {
     let joined: Vec<u8> = samples.concat();
     let sizes: Vec<usize> = samples.iter().map(|s| s.len()).collect();
@@ -1173,6 +1306,7 @@ fn main() {
             );
         }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
+        Some("dicttrain") => std::process::exit(if dictlegacy() == 0 { 0 } else { 1 }),
         Some("blkdiff") => {
             let rest: Vec<String> = args.collect();
             blkdiff(&rest);

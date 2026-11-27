@@ -9,16 +9,17 @@ port of the compression orchestration (`docs/COMPRESS_PORT_PLAN.md`).
 
 | check | result |
 |---|---|
-| corrupt frames (Rust output upstream cannot decode) | 0 of 2931 cases |
+| corrupt frames (Rust output upstream cannot decode) | 0 of 3507 cases |
 | panics / errors where upstream succeeds | 0 |
 | decoder call traces on identical frames | identical in all cases |
 | decoder parameters (stable output, multiple DDicts, max block size) | 26/26 identical traces |
 | `ZDICT_finalizeDictionary` | byte-identical |
-| compressed bytes identical | 2931 of 2931 cases |
+| dictionary trainers (legacy, COVER, fastCover, optimizers, default; `zstd-parity dicttrain`) | 55/55 byte-identical |
+| compressed bytes identical | 3507 of 3507 cases |
 
 History of the byte-identical count: 2550 of 2913 before the port, 2858
 after steps 1-2, 2895 after step 4, 2913 of 2913 after the fixes listed
-below; the grid then gained the multi-threaded dictionary cases (2931).
+below; the grid then gained the multi-threaded dictionary cases (2931) and dedicated dictionary search (3507).
 
 ## Gaps closed in the last round
 
@@ -99,17 +100,6 @@ both upstream and our decoder (an error is accepted only where upstream
 errors too).
 
 ## Other open items
-
-- Dedicated dictionary search (`ZSTD_c_enableDedicatedDictSearch` with a
-  loaded dictionary, levels 5-9): small inputs are byte-identical, larger
-  ones (the `csrc` and `mixed` inputs) differ from about 10 KB in, where
-  Rust finds a dictionary match one byte longer than upstream's. Both the
-  row and hash-chain searches diverge at the same position, so the
-  difference is likely in table construction
-  (`ZSTD_dedicatedDictSearch_lazy_loadDictionary`). Frames decode correctly.
-  Reproduce with `zstd-parity parity +dds` or
-  `zstd-parity seqdiff 5 csrc load - 1005=1`. Before 2026-11-27 this mode
-  also panicked with `minMatch` 5-6 (window index used as a slice position).
 
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.

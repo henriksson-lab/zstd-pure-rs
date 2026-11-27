@@ -100,7 +100,67 @@ pub struct ZDICT_params_t {
     pub dictID: c_uint,
 }
 
+#[repr(C)]
+pub struct ZDICT_legacy_params_t {
+    pub selectivityLevel: c_uint,
+    pub zParams: ZDICT_params_t,
+}
+
+#[repr(C)]
+pub struct ZDICT_cover_params_t {
+    pub k: c_uint,
+    pub d: c_uint,
+    pub steps: c_uint,
+    pub nbThreads: c_uint,
+    pub splitPoint: f64,
+    pub shrinkDict: c_uint,
+    pub shrinkDictMaxRegression: c_uint,
+    pub zParams: ZDICT_params_t,
+}
+
+#[repr(C)]
+pub struct ZDICT_fastCover_params_t {
+    pub k: c_uint,
+    pub d: c_uint,
+    pub f: c_uint,
+    pub steps: c_uint,
+    pub nbThreads: c_uint,
+    pub splitPoint: f64,
+    pub accel: c_uint,
+    pub shrinkDict: c_uint,
+    pub shrinkDictMaxRegression: c_uint,
+    pub zParams: ZDICT_params_t,
+}
+
 extern "C" {
+    pub fn ZDICT_trainFromBuffer(
+        dst: *mut c_void, cap: usize, samples: *const c_void,
+        sampleSizes: *const usize, nbSamples: c_uint,
+    ) -> usize;
+    pub fn ZDICT_trainFromBuffer_cover(
+        dst: *mut c_void, cap: usize, samples: *const c_void,
+        sampleSizes: *const usize, nbSamples: c_uint, params: ZDICT_cover_params_t,
+    ) -> usize;
+    pub fn ZDICT_optimizeTrainFromBuffer_cover(
+        dst: *mut c_void, cap: usize, samples: *const c_void,
+        sampleSizes: *const usize, nbSamples: c_uint, params: *mut ZDICT_cover_params_t,
+    ) -> usize;
+    pub fn ZDICT_trainFromBuffer_fastCover(
+        dst: *mut c_void, cap: usize, samples: *const c_void,
+        sampleSizes: *const usize, nbSamples: c_uint, params: ZDICT_fastCover_params_t,
+    ) -> usize;
+    pub fn ZDICT_optimizeTrainFromBuffer_fastCover(
+        dst: *mut c_void, cap: usize, samples: *const c_void,
+        sampleSizes: *const usize, nbSamples: c_uint, params: *mut ZDICT_fastCover_params_t,
+    ) -> usize;
+    pub fn ZDICT_trainFromBuffer_legacy(
+        dst: *mut c_void,
+        cap: usize,
+        samples: *const c_void,
+        sampleSizes: *const usize,
+        nbSamples: c_uint,
+        params: ZDICT_legacy_params_t,
+    ) -> usize;
     pub fn ZDICT_finalizeDictionary(
         dst: *mut c_void,
         cap: usize,

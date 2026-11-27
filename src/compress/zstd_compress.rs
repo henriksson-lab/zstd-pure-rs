@@ -4386,7 +4386,8 @@ pub fn ZSTD_dedicatedDictSearch_getCParams(
     dictSize: usize,
 ) -> crate::compress::match_state::ZSTD_compressionParameters {
     use crate::compress::zstd_compress_sequences::{ZSTD_greedy, ZSTD_lazy, ZSTD_lazy2};
-    let mut cParams = ZSTD_getCParams(compressionLevel, 0, dictSize);
+    let mut cParams =
+        ZSTD_getCParams_internal(compressionLevel, 0, dictSize, ZSTD_CParamMode_e::ZSTD_cpm_createCDict);
     if cParams.strategy == ZSTD_greedy
         || cParams.strategy == ZSTD_lazy
         || cParams.strategy == ZSTD_lazy2

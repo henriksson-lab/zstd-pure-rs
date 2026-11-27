@@ -520,6 +520,9 @@ pub fn ZSTD_dedicatedDictSearch_lazy_loadDictionary(
     ip: usize,
 ) {
     let target = ip as u32;
+    // `base` starts at window index `base_offset`; `idx` and `target` are
+    // window indices.
+    let baseOff = ms.window.base_offset;
     let hashTable = &mut ms.hashTable;
     let chainTable = &mut ms.chainTable;
     let chainSize = 1u32 << ms.cParams.chainLog;
@@ -531,7 +534,9 @@ pub fn ZSTD_dedicatedDictSearch_lazy_loadDictionary(
     };
     let bucketSize = 1u32 << ZSTD_LAZY_DDSS_BUCKET_LOG;
     let cacheSize = bucketSize - 1;
-    let chainAttempts = (1u32 << ms.cParams.searchLog).saturating_sub(cacheSize);
+    // Unsigned wrap as upstream: below searchLog 3 this is huge, so
+    // `chainLimit` becomes 255.
+    let chainAttempts = (1u32 << ms.cParams.searchLog).wrapping_sub(cacheSize);
     let chainLimit = chainAttempts.min(255);
 
     let hashLog = ms.cParams.hashLog - ZSTD_LAZY_DDSS_BUCKET_LOG;
@@ -559,7 +564,7 @@ pub fn ZSTD_dedicatedDictSearch_lazy_loadDictionary(
         let (tmpHashTable, tmpChainTable) = hashTable.split_at_mut(tmpHashSize);
 
         while idx < target {
-            let h = ZSTD_hashPtr(&base[idx as usize..], hashLog, ms.cParams.minMatch) as usize;
+            let h = ZSTD_hashPtr(&base[idx.wrapping_sub(baseOff) as usize..], hashLog, ms.cParams.minMatch) as usize;
             if idx >= tmpMinChain {
                 tmpChainTable[(idx - tmpMinChain) as usize] = tmpHashTable[h];
             }
@@ -620,7 +625,7 @@ pub fn ZSTD_dedicatedDictSearch_lazy_loadDictionary(
     }
 
     for idx in ms.nextToUpdate..target {
-        let h = ((ZSTD_hashPtr(&base[idx as usize..], hashLog, ms.cParams.minMatch) as u32)
+        let h = ((ZSTD_hashPtr(&base[idx.wrapping_sub(baseOff) as usize..], hashLog, ms.cParams.minMatch) as u32)
             << ZSTD_LAZY_DDSS_BUCKET_LOG) as usize;
         for i in (1..cacheSize as usize).rev() {
             hashTable[h + i] = hashTable[h + i - 1];
@@ -629,6 +634,11 @@ pub fn ZSTD_dedicatedDictSearch_lazy_loadDictionary(
     }
 
     ms.nextToUpdate = target;
+}
+
+#[inline(always)]
+fn MEM_read32_slice(b: &[u8]) -> u32 {
+    u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
 }
 
 /// Port of `ZSTD_dedicatedDictSearch_lazy_search`.
@@ -648,7 +658,8 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
     ddsIdx: usize,
 ) -> usize {
     let ddsLowestIndex = dms.window.dictLimit;
-    let ddsSize = dict_buf.len() as u32;
+    // Upstream: ddsSize = ddsEnd - ddsBase, i.e. the dictionary's end index.
+    let ddsSize = dms.window.nextSrc;
     let ddsIndexDelta = dictLimit.wrapping_sub(ddsSize);
     let bucketSize = 1u32 << ZSTD_LAZY_DDSS_BUCKET_LOG;
     let bucketLimit = nbAttempts.min(bucketSize - 1);
@@ -659,11 +670,12 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
             return ml;
         }
         debug_assert!(matchIndex >= ddsLowestIndex);
-        let matchPos = matchIndex as usize;
+        let matchPos = matchIndex.wrapping_sub(dms.window.base_offset) as usize;
         let mut currentMl = 0usize;
-        debug_assert!(matchPos + 4 <= dict_buf.len());
-        if unsafe { (dict_buf.as_ptr().wrapping_add(matchPos) as *const u32).read_unaligned() }
-            == unsafe { (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() }
+        // Checked read: DDS is a rarely used mode, not worth a proof that
+        // every stored index leaves 4 readable bytes.
+        if dict_buf.get(matchPos..matchPos.wrapping_add(4)).map(MEM_read32_slice)
+            == Some(unsafe { (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() })
         {
             currentMl = ZSTD_count_2segments(
                 input_buf,
@@ -692,12 +704,11 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
     let chainLimit = chainAttempts.min(chainLength);
     for _ in 0..chainLimit {
         let matchIndex = dms.chainTable[chainIndex];
-        let matchPos = matchIndex as usize;
+        let matchPos = matchIndex.wrapping_sub(dms.window.base_offset) as usize;
         let mut currentMl = 0usize;
         debug_assert!(matchIndex >= ddsLowestIndex);
-        debug_assert!(matchPos + 4 <= dict_buf.len());
-        if unsafe { (dict_buf.as_ptr().wrapping_add(matchPos) as *const u32).read_unaligned() }
-            == unsafe { (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() }
+        if dict_buf.get(matchPos..matchPos.wrapping_add(4)).map(MEM_read32_slice)
+            == Some(unsafe { (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() })
         {
             currentMl = ZSTD_count_2segments(
                 input_buf,

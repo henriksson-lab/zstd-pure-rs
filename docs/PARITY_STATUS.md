@@ -70,7 +70,16 @@ where upstream would keep referencing caller memory after a call:
   thread when a job is created (upstream: on the worker, in job order);
   output is the same.
 - `ZSTD_customMem` is stored but not invoked (soundness, see README).
-- Static (`ZSTD_initStatic*`) contexts still allocate their internal buffers.
+- Static (`ZSTD_initStatic*`) contexts still allocate their internal buffers,
+  and the context itself lives in a leaked allocation rather than in the
+  caller's workspace (a typed write there would leave padding bytes
+  uninitialized for safe code to read afterwards). The workspace still
+  gates creation and sets `staticSize`.
+- The dictionary trainers check caller-supplied lengths (`samplesSizes`,
+  `dictBufferCapacity`) against the slices they describe.
+- `ZSTD_CCtx_refThreadPool` / `refRayonThreadPool` keep shared ownership of
+  the pool (the rayon variant takes `&Arc<ThreadPool>`) instead of a raw
+  pointer the caller must keep alive.
 
 ## Block-level decoding
 
@@ -90,6 +99,17 @@ both upstream and our decoder (an error is accepted only where upstream
 errors too).
 
 ## Other open items
+
+- Dedicated dictionary search (`ZSTD_c_enableDedicatedDictSearch` with a
+  loaded dictionary, levels 5-9): small inputs are byte-identical, larger
+  ones (the `csrc` and `mixed` inputs) differ from about 10 KB in, where
+  Rust finds a dictionary match one byte longer than upstream's. Both the
+  row and hash-chain searches diverge at the same position, so the
+  difference is likely in table construction
+  (`ZSTD_dedicatedDictSearch_lazy_loadDictionary`). Frames decode correctly.
+  Reproduce with `zstd-parity parity +dds` or
+  `zstd-parity seqdiff 5 csrc load - 1005=1`. Before 2026-11-27 this mode
+  also panicked with `minMatch` 5-6 (window index used as a slice position).
 
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.

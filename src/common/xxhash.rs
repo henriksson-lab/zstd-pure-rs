@@ -138,6 +138,9 @@ pub struct XXH64_state_t {
 /// `XXH_OK` from upstream.
 pub const XXH_OK: u32 = 0;
 
+/// `XXH_ERROR` from upstream.
+pub const XXH_ERROR: u32 = 1;
+
 /// Port of `XXH64_createState`. Upstream allocates a state via
 /// `XXH_malloc`. Our Rust port's `XXH64_state_t` is a simple
 /// `Default`-constructible struct, so just box the default value.
@@ -179,8 +182,16 @@ pub fn XXH64_reset(state: &mut XXH64_state_t, seed: u64) -> u32 {
 
 /// Port of `XXH64_update`. Feeds another chunk of `input` into the
 /// streaming state, buffering any sub-32-byte remainder for the next
-/// call. Returns `XXH_OK`.
+/// call. Returns `XXH_OK`, or `XXH_ERROR` without changing the state if
+/// its public `memsize` field is outside the valid range `0..32`.
 pub fn XXH64_update(state: &mut XXH64_state_t, mut input: &[u8]) -> u32 {
+    // Callers can construct or modify this public state directly. A full
+    // stripe is always consumed during normal updates, so only 0..31
+    // buffered bytes are valid; reject larger counts before subtraction
+    // or slicing, including when the supplied input is empty.
+    if state.memsize as usize >= state.mem64.len() {
+        return XXH_ERROR;
+    }
     state.total_len = state.total_len.wrapping_add(input.len() as u64);
 
     if state.memsize as usize + input.len() < 32 {

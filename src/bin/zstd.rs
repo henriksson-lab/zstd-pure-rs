@@ -1326,13 +1326,10 @@ fn resolve_nb_workers(cli: &Cli, decompress: bool) -> Result<i32, String> {
 }
 
 fn read_exact_vec<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(len);
-    let spare = buf.spare_capacity_mut();
-    let dst = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr() as *mut u8, len) };
-    reader.read_exact(dst)?;
-    unsafe {
-        buf.set_len(len);
-    }
+    // `Read` implementations may read the buffer they are given, so it
+    // must be initialized.
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
     Ok(buf)
 }
 

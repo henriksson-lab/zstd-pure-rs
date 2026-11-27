@@ -899,10 +899,10 @@ fn compresscctx_roundtrip_with_nbworkers_and_attached_rayon_pool() {
     use crate::decompress::zstd_decompress::ZSTD_decompress;
 
     let mut cctx = ZSTD_createCCtx().unwrap();
-    let pool = rayon::ThreadPoolBuilder::new()
+    let pool = std::sync::Arc::new(rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
-        .expect("rayon thread pool");
+        .expect("rayon thread pool"));
     assert_eq!(ZSTD_CCtx_refRayonThreadPool(&mut cctx, Some(&pool)), 0);
     assert_eq!(
         ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_nbWorkers, 2),

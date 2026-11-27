@@ -90,3 +90,34 @@ fn miri_streaming_decode() {
     }
     assert_eq!(out, src);
 }
+
+fn roundtrip_with(cctx: &mut ZSTD_CCtx, src: &[u8]) {
+    let mut comp = vec![0u8; ZSTD_compressBound(src.len())];
+    let n = ZSTD_compressCCtx(cctx, &mut comp, src, 1);
+    assert!(!ZSTD_isError(n), "{}", ZSTD_getErrorName(n));
+    let mut out = vec![0u8; src.len()];
+    assert_eq!(ZSTD_decompress(&mut out, &comp[..n]), src.len());
+    assert_eq!(out, src);
+}
+
+#[test]
+fn miri_cloned_context_keeps_literal_slack() {
+    // A clone used to drop the literal buffer's wildcopy slack.
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    roundtrip_with(&mut cctx, &[b'a'; 1500]);
+    let mut clone = Box::new((*cctx).clone());
+    roundtrip_with(&mut clone, &data(1500, 5));
+}
+
+#[test]
+fn miri_sequences_and_literals_then_compress() {
+    // This entry point used to leave a zero-capacity literal buffer.
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_blockDelimiters, 1);
+    let lits = vec![b'x'; 1500];
+    let seqs = [ZSTD_Sequence { offset: 0, litLength: 1500, matchLength: 0, rep: 0 }];
+    let mut dst = vec![0u8; 4096];
+    let r = ZSTD_compressSequencesAndLiterals(&mut cctx, &mut dst, &seqs, &lits, lits.len(), 1500);
+    assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+    roundtrip_with(&mut cctx, &data(1500, 6));
+}

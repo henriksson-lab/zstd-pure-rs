@@ -113,8 +113,9 @@ pub struct ZSTD_CCtx {
     pub(crate) producedCSize: u64,
     pub(crate) xxhState: crate::common::xxhash::XXH64_state_t,
     pub(crate) customMem: ZSTD_customMem,
-    pub(crate) threadPoolRef: usize,
-    pub(crate) rayonThreadPoolRef: usize,
+    pub(crate) threadPoolRef: Option<crate::common::pool::POOL_ctx>,
+    #[cfg(feature = "mt")]
+    pub(crate) rayonThreadPoolRef: Option<std::sync::Arc<rayon::ThreadPool>>,
     pub(crate) staticSize: usize,
     pub(crate) isFirstBlock: i32,
     pub(crate) initialized: bool,
@@ -249,8 +250,9 @@ impl Clone for ZSTD_CCtx {
             producedCSize: self.producedCSize,
             xxhState: self.xxhState.clone(),
             customMem: self.customMem,
-            threadPoolRef: self.threadPoolRef,
-            rayonThreadPoolRef: self.rayonThreadPoolRef,
+            threadPoolRef: self.threadPoolRef.clone(),
+            #[cfg(feature = "mt")]
+            rayonThreadPoolRef: self.rayonThreadPoolRef.clone(),
             staticSize: self.staticSize,
             isFirstBlock: self.isFirstBlock,
             initialized: self.initialized,
@@ -322,8 +324,9 @@ impl Default for ZSTD_CCtx {
             producedCSize: 0,
             xxhState: crate::common::xxhash::XXH64_state_t::default(),
             customMem: ZSTD_customMem::default(),
-            threadPoolRef: 0,
-            rayonThreadPoolRef: 0,
+            threadPoolRef: None,
+            #[cfg(feature = "mt")]
+            rayonThreadPoolRef: None,
             staticSize: 0,
             isFirstBlock: 1,
             initialized: false,
@@ -1291,6 +1294,12 @@ pub(crate) fn ZSTD_compressBlock_deprecated(
         if src.len() > blockSizeMax {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
+    }
+    // Rust-only: the sequence store is sized for `cctx.blockSizeMax`, which
+    // a small pledged size shrinks below the limit checked above (upstream
+    // would overflow its literal buffer).
+    if cctx.stage != ZSTD_compressionStage_e::ZSTDcs_created && src.len() > cctx.blockSizeMax {
+        return ERROR(ErrorCode::SrcSizeWrong);
     }
     if cctx.stage == ZSTD_compressionStage_e::ZSTDcs_created {
         return ERROR(ErrorCode::StageWrong);
@@ -3315,15 +3324,9 @@ pub(crate) fn ZSTD_CCtx_init_compressStream2(
                 let Some(mut mtctx) = ZSTDMT_createCCtx(params.nbWorkers as u32) else {
                     return ERROR(ErrorCode::MemoryAllocation);
                 };
-                if cctx.rayonThreadPoolRef != 0 {
-                    // SAFETY: the caller of `ZSTD_CCtx_refRayonThreadPool`
-                    // keeps the pool alive while the context uses it.
-                    let pool = unsafe { &*(cctx.rayonThreadPoolRef as *const rayon::ThreadPool) };
+                if let Some(pool) = cctx.rayonThreadPoolRef.as_ref() {
                     ZSTDMT_setRayonThreadPool(&mut mtctx, Some(pool));
-                } else if cctx.threadPoolRef != 0 {
-                    // SAFETY: as above, for `ZSTD_CCtx_refThreadPool`.
-                    let pool =
-                        unsafe { &*(cctx.threadPoolRef as *const crate::common::pool::POOL_ctx) };
+                } else if let Some(pool) = cctx.threadPoolRef.as_ref() {
                     ZSTDMT_setThreadPool(&mut mtctx, Some(pool));
                 }
                 cctx.mtctx = Some(mtctx);
@@ -4968,7 +4971,7 @@ pub fn ZSTD_loadCEntropy(
 
 
 /// Port of `ZSTD_CCtx_refThreadPool`. Wires an external thread pool
-/// into the compressor.
+/// into the compressor. The context retains shared ownership of the workers.
 #[cfg(feature = "std")]
 #[inline]
 pub fn ZSTD_CCtx_refThreadPool(
@@ -4983,32 +4986,43 @@ pub fn ZSTD_CCtx_refThreadPool(
     if !cctx_is_in_init_stage(cctx) {
         return ERROR(ErrorCode::StageWrong);
     }
-    cctx.threadPoolRef = pool.map_or(0, |p| p as *const crate::common::pool::POOL_ctx as usize);
-    cctx.rayonThreadPoolRef = 0;
+    cctx.threadPoolRef = pool.cloned();
+    #[cfg(feature = "mt")]
+    {
+        cctx.rayonThreadPoolRef = None;
+        if let Some(mtctx) = cctx.mtctx.as_mut() {
+            crate::compress::zstdmt_compress::ZSTDMT_setRayonThreadPool(mtctx, None);
+            crate::compress::zstdmt_compress::ZSTDMT_setThreadPool(mtctx, pool);
+        }
+    }
     cctx.mtctxSizeHint = pool.map_or(0, crate::common::pool::POOL_sizeof);
     0
 }
 
 /// Attaches an external rayon thread pool for multi-threaded compression.
 ///
-/// The caller owns the rayon pool and must keep it alive while operations
-/// using this context run. Passing `None` clears the rayon pool reference.
+/// The context clones the shared handle so the pool remains alive for all jobs.
+/// Passing `None` clears the attachment. Unlike the old borrowed-pool interface,
+/// this safe API does not require the caller to enforce a hidden lifetime.
 #[cfg(feature = "mt")]
 #[inline]
 pub fn ZSTD_CCtx_refRayonThreadPool(
     cctx: &mut ZSTD_CCtx,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
 ) -> usize {
     if !cctx_is_in_init_stage(cctx) {
         return ERROR(ErrorCode::StageWrong);
     }
-    cctx.rayonThreadPoolRef = pool.map_or(0, |p| p as *const rayon::ThreadPool as usize);
+    cctx.rayonThreadPoolRef = pool.cloned();
     if pool.is_some() {
-        cctx.threadPoolRef = 0;
+        cctx.threadPoolRef = None;
+    }
+    if let Some(mtctx) = cctx.mtctx.as_mut() {
+        crate::compress::zstdmt_compress::ZSTDMT_setRayonThreadPool(mtctx, pool);
     }
     cctx.mtctxSizeHint = if pool.is_some() {
         core::mem::size_of::<rayon::ThreadPool>()
-    } else if cctx.threadPoolRef == 0 {
+    } else if cctx.threadPoolRef.is_none() {
         0
     } else {
         cctx.mtctxSizeHint
@@ -7403,6 +7417,25 @@ struct seqStoreSplits<'a> {
     idx: usize,
 }
 
+// Rust-only ownership adapter. Replacing with empty vectors preserves the
+// original store's reusable allocations without allocating temporary scratch.
+fn ZSTD_takeSplitSeqStore(store: &mut SeqStore_t) -> SeqStore_t {
+    core::mem::replace(
+        store,
+        SeqStore_t {
+            sequences: Vec::new(),
+            literals: Vec::new(),
+            llCode: Vec::new(),
+            mlCode: Vec::new(),
+            ofCode: Vec::new(),
+            maxNbSeq: 0,
+            maxNbLit: 0,
+            longLengthType: ZSTD_longLengthType_e::ZSTD_llt_none,
+            longLengthPos: 0,
+        },
+    )
+}
+
 /// Port of `ZSTD_deriveBlockSplitsHelper` (`zstd_compress.c:4218`).
 fn ZSTD_deriveBlockSplitsHelper(
     splits: &mut seqStoreSplits<'_>,
@@ -7419,36 +7452,32 @@ fn ZSTD_deriveBlockSplitsHelper(
 
     zc.blockSplitCtx
         .get_or_insert_with(ZSTD_blockSplitCtx::default);
-    let zc_ptr = zc as *mut ZSTD_CCtx;
-    let (estimatedOriginalSize, estimatedFirstHalfSize, estimatedSecondHalfSize) = unsafe {
-        let ctx = (*zc_ptr).blockSplitCtx.as_mut().unwrap();
-        let fullSeqStoreChunk = &mut ctx.fullSeqStoreChunk as *mut SeqStore_t;
-        let firstHalfSeqStore = &mut ctx.firstHalfSeqStore as *mut SeqStore_t;
-        let secondHalfSeqStore = &mut ctx.secondHalfSeqStore as *mut SeqStore_t;
-
-        ZSTD_deriveSeqStoreChunkInto(&mut *fullSeqStoreChunk, origSeqStore, startIdx, endIdx);
-        ZSTD_deriveSeqStoreChunkInto(&mut *firstHalfSeqStore, origSeqStore, startIdx, midIdx);
-        ZSTD_deriveSeqStoreChunkInto(&mut *secondHalfSeqStore, origSeqStore, midIdx, endIdx);
-
-        let estimatedOriginalSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
-            &mut *fullSeqStoreChunk,
-            &mut *zc_ptr,
-        );
-        let estimatedFirstHalfSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
-            &mut *firstHalfSeqStore,
-            &mut *zc_ptr,
-        );
-        let estimatedSecondHalfSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
-            &mut *secondHalfSeqStore,
-            &mut *zc_ptr,
-        );
-
+    // These stores normally live inside zc. Move them out while passing
+    // zc to the estimator: a mutable reference to the whole context must
+    // not coexist with references to its inline SeqStore_t fields.
+    let (mut fullSeqStoreChunk, mut firstHalfSeqStore, mut secondHalfSeqStore) = {
+        let ctx = zc.blockSplitCtx.as_mut().unwrap();
         (
-            estimatedOriginalSize,
-            estimatedFirstHalfSize,
-            estimatedSecondHalfSize,
+            ZSTD_takeSplitSeqStore(&mut ctx.fullSeqStoreChunk),
+            ZSTD_takeSplitSeqStore(&mut ctx.firstHalfSeqStore),
+            ZSTD_takeSplitSeqStore(&mut ctx.secondHalfSeqStore),
         )
     };
+    ZSTD_deriveSeqStoreChunkInto(&mut fullSeqStoreChunk, origSeqStore, startIdx, endIdx);
+    ZSTD_deriveSeqStoreChunkInto(&mut firstHalfSeqStore, origSeqStore, startIdx, midIdx);
+    ZSTD_deriveSeqStoreChunkInto(&mut secondHalfSeqStore, origSeqStore, midIdx, endIdx);
+    let estimatedOriginalSize =
+        ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(&mut fullSeqStoreChunk, zc);
+    let estimatedFirstHalfSize =
+        ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(&mut firstHalfSeqStore, zc);
+    let estimatedSecondHalfSize =
+        ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(&mut secondHalfSeqStore, zc);
+    {
+        let ctx = zc.blockSplitCtx.as_mut().unwrap();
+        ctx.fullSeqStoreChunk = fullSeqStoreChunk;
+        ctx.firstHalfSeqStore = firstHalfSeqStore;
+        ctx.secondHalfSeqStore = secondHalfSeqStore;
+    }
     if ERR_isError(estimatedOriginalSize)
         || ERR_isError(estimatedFirstHalfSize)
         || ERR_isError(estimatedSecondHalfSize)
@@ -7471,8 +7500,10 @@ pub fn ZSTD_deriveBlockSplits(zc: &mut ZSTD_CCtx, nbSeq: u32) -> usize {
     }
     zc.blockSplitCtx
         .get_or_insert_with(ZSTD_blockSplitCtx::default);
-    let origSeqStore = match zc.seqStore.as_ref() {
-        Some(seqStore) => seqStore as *const SeqStore_t,
+    // The recursion mutably borrows zc, so its source store must be
+    // independently owned rather than referenced through the same context.
+    let origSeqStore = match zc.seqStore.take() {
+        Some(seqStore) => seqStore,
         None => return 0,
     };
     let idx = {
@@ -7480,12 +7511,11 @@ pub fn ZSTD_deriveBlockSplits(zc: &mut ZSTD_CCtx, nbSeq: u32) -> usize {
             splitLocations: &mut partitions,
             idx: 0,
         };
-        unsafe {
-            ZSTD_deriveBlockSplitsHelper(&mut splits, 0, nbSeq as usize, zc, &*origSeqStore);
-        }
+        ZSTD_deriveBlockSplitsHelper(&mut splits, 0, nbSeq as usize, zc, &origSeqStore);
         splits.splitLocations[splits.idx] = nbSeq;
         splits.idx
     };
+    zc.seqStore = Some(origSeqStore);
     zc.blockSplitCtx
         .get_or_insert_with(ZSTD_blockSplitCtx::default)
         .partitions = partitions;
@@ -7596,99 +7626,92 @@ pub fn ZSTD_compressBlock_splitBlock_internal(
     let mut dRep = Repcodes_t { rep: zc.prev_rep };
     let mut cRep = Repcodes_t { rep: zc.prev_rep };
 
-    if numSplits == 0 {
-        let origSeqStore = match zc.seqStore.as_ref() {
-            Some(seqStore) => seqStore as *const SeqStore_t,
-            None => return ERROR(ErrorCode::Generic),
-        };
-        zc.blockSplitCtx
+    let origSeqStore = match zc.seqStore.take() {
+        Some(seqStore) => seqStore,
+        None => return ERROR(ErrorCode::Generic),
+    };
+    let (mut currSeqStore, mut nextSeqStore) = {
+        let ctx = zc
+            .blockSplitCtx
             .get_or_insert_with(ZSTD_blockSplitCtx::default);
-        let zc_ptr = zc as *mut ZSTD_CCtx;
-        return unsafe {
-            let ctx = (*zc_ptr).blockSplitCtx.as_mut().unwrap();
-            ZSTD_deriveSeqStoreChunkInto(&mut ctx.currSeqStore, &*origSeqStore, 0, nbSeq as usize);
-            ZSTD_compressSeqStore_singleBlock(
-                &mut *zc_ptr,
-                &mut ctx.currSeqStore,
+        (
+            ZSTD_takeSplitSeqStore(&mut ctx.currSeqStore),
+            ZSTD_takeSplitSeqStore(&mut ctx.nextSeqStore),
+        )
+    };
+    // Keep early errors inside this closure, then restore every moved
+    // store before returning. No raw pointers or overlapping borrows of
+    // zc and its fields are needed for partition compression.
+    let result = (|| {
+        if numSplits == 0 {
+            ZSTD_deriveSeqStoreChunkInto(&mut currSeqStore, &origSeqStore, 0, nbSeq as usize);
+            return ZSTD_compressSeqStore_singleBlock(
+                zc,
+                &mut currSeqStore,
                 &mut dRep,
                 &mut cRep,
                 dst,
                 src,
                 lastBlock,
                 0,
-            )
-        };
-    }
+            );
+        }
 
-    let origSeqStore = match zc.seqStore.as_ref() {
-        Some(seqStore) => seqStore as *const SeqStore_t,
-        None => return ERROR(ErrorCode::Generic),
-    };
-    zc.blockSplitCtx
-        .get_or_insert_with(ZSTD_blockSplitCtx::default);
-    let zc_ptr = zc as *mut ZSTD_CCtx;
-    let mut currSeqStore;
-    let mut nextSeqStore;
-    unsafe {
-        let ctx = (*zc_ptr).blockSplitCtx.as_mut().unwrap();
-        currSeqStore = &mut ctx.currSeqStore as *mut SeqStore_t;
-        nextSeqStore = &mut ctx.nextSeqStore as *mut SeqStore_t;
         ZSTD_deriveSeqStoreChunkInto(
-            &mut *currSeqStore,
-            &*origSeqStore,
+            &mut currSeqStore,
+            &origSeqStore,
             0,
             partitions[0] as usize,
         );
-    }
 
-    for i in 0..=numSplits {
-        let lastPartition = (i == numSplits) as u32;
-        let mut lastBlockEntireSrc = 0u32;
-        let mut srcBytes = unsafe {
-            ZSTD_countSeqStoreLiteralsBytes(&*currSeqStore)
-                + ZSTD_countSeqStoreMatchBytes(&*currSeqStore)
-        };
+        for i in 0..=numSplits {
+            let lastPartition = (i == numSplits) as u32;
+            let mut lastBlockEntireSrc = 0u32;
+            let mut srcBytes = ZSTD_countSeqStoreLiteralsBytes(&currSeqStore)
+                + ZSTD_countSeqStoreMatchBytes(&currSeqStore);
 
-        srcBytesTotal += srcBytes;
-        if lastPartition != 0 {
-            srcBytes += src.len().saturating_sub(srcBytesTotal);
-            lastBlockEntireSrc = lastBlock;
-        } else {
-            unsafe {
+            srcBytesTotal += srcBytes;
+            if lastPartition != 0 {
+                srcBytes += src.len().saturating_sub(srcBytesTotal);
+                lastBlockEntireSrc = lastBlock;
+            } else {
                 ZSTD_deriveSeqStoreChunkInto(
-                    &mut *nextSeqStore,
-                    &*origSeqStore,
+                    &mut nextSeqStore,
+                    &origSeqStore,
                     partitions[i] as usize,
                     partitions[i + 1] as usize,
                 );
             }
-        }
 
-        let cSizeChunk = unsafe {
-            ZSTD_compressSeqStore_singleBlock(
-                &mut *zc_ptr,
-                &mut *currSeqStore,
+            let cSizeChunk = ZSTD_compressSeqStore_singleBlock(
+                zc,
+                &mut currSeqStore,
                 &mut dRep,
                 &mut cRep,
                 &mut dst[op..],
                 &src[ip..ip + srcBytes],
                 lastBlockEntireSrc,
                 1,
-            )
-        };
-        if ERR_isError(cSizeChunk) {
-            return cSizeChunk;
+            );
+            if ERR_isError(cSizeChunk) {
+                return cSizeChunk;
+            }
+            ip += srcBytes;
+            op += cSizeChunk;
+            cSize += cSizeChunk;
+            if lastPartition == 0 {
+                core::mem::swap(&mut currSeqStore, &mut nextSeqStore);
+            }
         }
-        ip += srcBytes;
-        op += cSizeChunk;
-        cSize += cSizeChunk;
-        if lastPartition == 0 {
-            core::mem::swap(&mut currSeqStore, &mut nextSeqStore);
-        }
-    }
 
-    zc.prev_rep = dRep.rep;
-    cSize
+        zc.prev_rep = dRep.rep;
+        cSize
+    })();
+    zc.seqStore = Some(origSeqStore);
+    let ctx = zc.blockSplitCtx.as_mut().unwrap();
+    ctx.currSeqStore = currSeqStore;
+    ctx.nextSeqStore = nextSeqStore;
+    result
 }
 
 
@@ -10955,7 +10978,6 @@ pub fn ZSTD_createCStream_advanced(customMem: ZSTD_customMem) -> Option<Box<ZSTD
 /// the caller's workspace when alignment and size allow it.
 pub fn ZSTD_initStaticCCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_CCtx> {
     use core::mem::align_of;
-    use core::ptr;
 
     if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_CCtx>().max(align_of::<u64>()) - 1) != 0
     {
@@ -10965,13 +10987,12 @@ pub fn ZSTD_initStaticCCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_CCtx> {
         return None;
     }
 
-    let cctx_ptr = workspace.as_mut_ptr() as *mut ZSTD_CCtx;
-    // SAFETY: alignment and size of `workspace` were checked above;
-    // initialize through the raw pointer before creating a reference.
-    let cctx = unsafe {
-        ptr::write(cctx_ptr, ZSTD_CCtx::default());
-        &mut *cctx_ptr
-    };
+    // Soundness divergence: the context is not constructed inside the
+    // caller's bytes. A typed write there would leave padding bytes
+    // uninitialized for safe code to read as `u8` once the borrow ends.
+    // The workspace still gates creation and sizes the context; like
+    // upstream, a static context is never freed.
+    let cctx: &mut ZSTD_CCtx = Box::leak(Box::default());
     ZSTD_initCCtx(cctx, ZSTD_customMem::default());
     cctx.staticSize = workspace.len();
     Some(cctx)
@@ -10993,7 +11014,6 @@ pub fn ZSTD_initStaticCDict<'a>(
     use crate::compress::match_state::ZSTD_resolveRowMatchFinderMode;
     use crate::decompress::zstd_ddict::{ZSTD_dictContentType_e, ZSTD_dictLoadMethod_e};
     use core::mem::{align_of, size_of};
-    use core::ptr;
 
     if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_CDict>().max(align_of::<u64>()) - 1)
         != 0
@@ -11011,13 +11031,9 @@ pub fn ZSTD_initStaticCDict<'a>(
     params.useRowMatchFinder =
         ZSTD_resolveRowMatchFinderMode(params.useRowMatchFinder, &params.cParams);
 
-    let cdict_ptr = workspace.as_mut_ptr() as *mut ZSTD_CDict;
-    // SAFETY: alignment and size of `workspace` were checked above;
-    // initialize through the raw pointer before creating a reference.
-    let cdict = unsafe {
-        ptr::write(
-            cdict_ptr,
-            ZSTD_CDict::from(ZSTD_CDict_s {
+    // Soundness divergence, as in `ZSTD_initStaticCCtx`: the dictionary
+    // lives in a leaked allocation rather than in the caller's bytes.
+    let cdict: &mut ZSTD_CDict = Box::leak(Box::new(ZSTD_CDict::from(ZSTD_CDict_s {
                 dictContent: Vec::new(),
                 dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto,
                 compressionLevel: params.compressionLevel,
@@ -11034,10 +11050,7 @@ pub fn ZSTD_initStaticCDict<'a>(
                     std::sync::Arc::new(ms)
                 },
                 customMem: params.customMem,
-            }),
-        );
-        &mut *cdict_ptr
-    };
+            })));
     let rc = ZSTD_initCDict_internal(
         cdict,
         dict,
@@ -11301,8 +11314,9 @@ fn ZSTD_compressSequencesAndLiterals_internal(
         }
         let compressedSeqsSize = {
             let seqStore = cctx.seqStore.as_mut().unwrap();
-            let saved_literals = seqStore.literals.clone();
-            seqStore.literals.clear();
+            // Take rather than clone: a clone would not keep the capacity
+            // the literal wildcopy relies on.
+            let saved_literals = core::mem::take(&mut seqStore.literals);
             seqStore.literals.extend_from_slice(block_literals);
             let disableLiteralCompression = ZSTD_literalsCompressionIsDisabled(
                 cctx.appliedParams.literalCompressionMode,

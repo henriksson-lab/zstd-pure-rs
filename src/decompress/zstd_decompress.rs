@@ -7993,7 +7993,6 @@ pub fn ZSTD_createDStream_advanced(
 /// the caller's workspace when alignment and size allow it.
 pub fn ZSTD_initStaticDCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_DCtx> {
     use core::mem::{align_of, size_of};
-    use core::ptr;
 
     if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DCtx>().max(align_of::<u64>()) - 1) != 0
     {
@@ -8003,13 +8002,11 @@ pub fn ZSTD_initStaticDCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_DCtx> {
         return None;
     }
 
-    let dctx_ptr = workspace.as_mut_ptr() as *mut ZSTD_DCtx;
-    // SAFETY: alignment and size of `workspace` were checked above;
-    // initialize through the raw pointer before creating a reference.
-    let dctx = unsafe {
-        ptr::write(dctx_ptr, ZSTD_DCtx::default());
-        &mut *dctx_ptr
-    };
+    // Soundness divergence: the context is not constructed inside the
+    // caller's bytes, where a typed write would leave padding bytes
+    // uninitialized for safe code to read once the borrow ends. Like
+    // upstream, a static context is never freed.
+    let dctx: &mut ZSTD_DCtx = Box::leak(Box::default());
     ZSTD_initDCtx_internal(dctx);
     Some(dctx)
 }
@@ -8027,7 +8024,6 @@ pub fn ZSTD_initStaticDDict<'a>(
 ) -> Option<&'a mut crate::decompress::zstd_ddict::ZSTD_DDict> {
     use crate::decompress::zstd_ddict::{ZSTD_DDict, ZSTD_dictContentType_e};
     use core::mem::{align_of, size_of};
-    use core::ptr;
 
     if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DDict>().max(align_of::<u64>()) - 1)
         != 0
@@ -8038,13 +8034,8 @@ pub fn ZSTD_initStaticDDict<'a>(
         return None;
     }
 
-    let ddict_ptr = workspace.as_mut_ptr() as *mut ZSTD_DDict;
-    // SAFETY: alignment and size of `workspace` were checked above;
-    // initialize through the raw pointer before creating a reference.
-    let ddict = unsafe {
-        ptr::write(ddict_ptr, ZSTD_DDict::borrowed(dict));
-        &mut *ddict_ptr
-    };
+    // Soundness divergence, as in `ZSTD_initStaticDCtx`.
+    let ddict: &mut ZSTD_DDict = Box::leak(Box::new(ZSTD_DDict::borrowed(dict)));
     let rc = crate::decompress::zstd_ddict::ZSTD_loadEntropy_intoDDict(
         ddict,
         ZSTD_dictContentType_e::ZSTD_dct_auto,

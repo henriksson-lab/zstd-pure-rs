@@ -45,7 +45,7 @@ pub enum ZSTD_longLengthType_e {
 /// caller-provided buffers — we keep the buffers inline (owned
 /// `Vec`s) plus current-end indices that behave like the upstream
 /// `sequences` / `lit` cursors.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SeqStore_t {
     pub sequences: Vec<SeqDef>,
     pub literals: Vec<u8>,
@@ -56,6 +56,31 @@ pub struct SeqStore_t {
     pub maxNbLit: usize,
     pub longLengthType: ZSTD_longLengthType_e,
     pub longLengthPos: u32,
+}
+
+/// Manual `Clone`: a derived clone sizes `literals` to its length and
+/// drops the `WILDCOPY_OVERLENGTH` slack `ZSTD_storeSeq` uses.
+impl Clone for SeqStore_t {
+    fn clone(&self) -> Self {
+        let mut literals = Vec::with_capacity(
+            self.literals
+                .len()
+                .max(self.maxNbLit)
+                + crate::common::zstd_internal::WILDCOPY_OVERLENGTH,
+        );
+        literals.extend_from_slice(&self.literals);
+        Self {
+            sequences: self.sequences.clone(),
+            literals,
+            llCode: self.llCode.clone(),
+            mlCode: self.mlCode.clone(),
+            ofCode: self.ofCode.clone(),
+            maxNbSeq: self.maxNbSeq,
+            maxNbLit: self.maxNbLit,
+            longLengthType: self.longLengthType,
+            longLengthPos: self.longLengthPos,
+        }
+    }
 }
 
 impl SeqStore_t {
@@ -416,10 +441,15 @@ pub fn ZSTD_storeSeq(
     assert!(seqStore.literals.len() + litLength <= seqStore.maxNbLit);
     if litLength != 0 {
         let cur_len = seqStore.literals.len();
+        // Both buffers need slack: the source for the 16-byte reads and
+        // the destination for the writes. Destination capacity is not
+        // implied by `maxNbLit`: a cloned or replaced Vec loses it.
         let has_wildcopy_slack = litLength
             <= literals
                 .len()
-                .saturating_sub(crate::common::zstd_internal::WILDCOPY_OVERLENGTH);
+                .saturating_sub(crate::common::zstd_internal::WILDCOPY_OVERLENGTH)
+            && litLength + crate::common::zstd_internal::WILDCOPY_OVERLENGTH
+                <= seqStore.literals.capacity() - cur_len;
         if has_wildcopy_slack {
             // Match upstream's ZSTD_copy16 + ZSTD_wildcopy pattern:
             // always copy 16 bytes (single xmm load+store), then loop

@@ -211,7 +211,15 @@ fn ZSTDMT_copyToInputBuffer(mtctx: &mut ZSTDMT_CCtx, src: &[u8]) -> bool {
         };
         let dst_start = offset + filled;
         let dst_end = dst_start + src.len();
-        mtctx.roundBuff.buffer.data[dst_start..dst_end].copy_from_slice(src);
+        let data = &mut mtctx.roundBuff.buffer.data;
+        assert!(dst_start <= dst_end && dst_end <= data.len());
+        // SAFETY: the range is in bounds (checked above) and `src` is a
+        // caller slice, not part of the round buffer. Writing through
+        // `Vec::as_mut_ptr` avoids a `&mut [u8]` over the whole buffer,
+        // which would conflict with workers reading other parts of it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), data.as_mut_ptr().add(dst_start), src.len());
+        }
     } else {
         if mtctx.inBuff.buffer.data.len() < filled + src.len() {
             mtctx.inBuff.buffer.data.resize(filled + src.len(), 0);
@@ -225,8 +233,8 @@ pub struct ZSTDMT_CCtx {
     _priv: PhantomData<()>,
     pub jobs: Vec<ZSTDMT_jobDescription>,
     pub threadPool: Option<Box<POOL_ctx>>,
-    pub threadPoolRef: usize,
-    pub rayonThreadPoolRef: usize,
+    pub threadPoolRef: Option<POOL_ctx>,
+    pub rayonThreadPoolRef: Option<std::sync::Arc<rayon::ThreadPool>>,
     jobReceivers: Vec<Option<Receiver<ZSTDMT_completedJob>>>,
     pub bufPool: Option<Box<ZSTDMT_bufferPool>>,
     pub cctxPool: Option<Box<ZSTDMT_CCtxPool>>,
@@ -257,14 +265,22 @@ pub struct ZSTDMT_CCtx {
     prefixDict: Vec<u8>,
 }
 
+// Jobs borrow the round buffer. Join them before any fields are dropped, even
+// when callers use ordinary Drop instead of the C-style free function.
+impl Drop for ZSTDMT_CCtx {
+    fn drop(&mut self) {
+        ZSTDMT_waitForAllJobsCompleted(self);
+    }
+}
+
 impl Default for ZSTDMT_CCtx {
     fn default() -> Self {
         Self {
             _priv: PhantomData,
             jobs: Vec::new(),
             threadPool: None,
-            threadPoolRef: 0,
-            rayonThreadPoolRef: 0,
+            threadPoolRef: None,
+            rayonThreadPoolRef: None,
             jobReceivers: Vec::new(),
             bufPool: None,
             cctxPool: None,
@@ -683,6 +699,10 @@ pub fn ZSTDMT_createJobsTable(
 pub fn ZSTDMT_expandJobsTable(mtctx: &mut ZSTDMT_CCtx, nbWorkers: u32) -> usize {
     let mut nbJobs = nbWorkers + 2;
     if nbJobs > mtctx.jobIDMask + 1 {
+        // Running jobs read the round buffer and prefix through raw ranges;
+        // join them before their receivers are discarded, or nothing waits
+        // for them before those buffers are reused or freed.
+        ZSTDMT_waitForAllJobsCompleted(mtctx);
         mtctx.jobs = ZSTDMT_createJobsTable(&mut nbJobs, mtctx.cMem).unwrap_or_default();
         mtctx.jobReceivers.clear();
         mtctx.jobReceivers.resize_with(mtctx.jobs.len(), || None);
@@ -826,33 +846,33 @@ pub fn ZSTDMT_waitForAllJobsCompleted(mtctx: &mut ZSTDMT_CCtx) {
 }
 
 /// Port of the MT thread-pool attachment path. Binds an
-/// externally-owned `POOL_ctx` to the MT context, freeing any
+/// shared `POOL_ctx` to the MT context, freeing any
 /// previously-owned pool. Passing `None` falls back to lazily creating
 /// an internal pool sized to `params.nbWorkers`.
 pub fn ZSTDMT_setThreadPool(mtctx: &mut ZSTDMT_CCtx, pool: Option<&POOL_ctx>) {
     if let Some(pool) = pool {
         POOL_free(mtctx.threadPool.take());
-        mtctx.threadPoolRef = pool as *const POOL_ctx as usize;
-        mtctx.rayonThreadPoolRef = 0;
+        mtctx.threadPoolRef = Some(pool.clone());
+        mtctx.rayonThreadPoolRef = None;
     } else {
-        mtctx.threadPoolRef = 0;
+        mtctx.threadPoolRef = None;
         if mtctx.threadPool.is_none() && mtctx.params.nbWorkers > 0 {
             mtctx.threadPool = ZSTD_createThreadPool(mtctx.params.nbWorkers as usize);
         }
     }
 }
 
-/// Rust-only helper: routes MT job dispatch through a borrowed Rayon
+/// Rust-only helper: routes MT job dispatch through a shared Rayon
 /// thread pool instead of the in-house `POOL_ctx`. Mutually exclusive
 /// with `ZSTDMT_setThreadPool`.
-pub fn ZSTDMT_setRayonThreadPool(mtctx: &mut ZSTDMT_CCtx, pool: Option<&rayon::ThreadPool>) {
+pub fn ZSTDMT_setRayonThreadPool(mtctx: &mut ZSTDMT_CCtx, pool: Option<&std::sync::Arc<rayon::ThreadPool>>) {
     if let Some(pool) = pool {
         POOL_free(mtctx.threadPool.take());
-        mtctx.threadPoolRef = 0;
-        mtctx.rayonThreadPoolRef = pool as *const rayon::ThreadPool as usize;
+        mtctx.threadPoolRef = None;
+        mtctx.rayonThreadPoolRef = Some(pool.clone());
     } else {
-        mtctx.rayonThreadPoolRef = 0;
-        if mtctx.threadPool.is_none() && mtctx.threadPoolRef == 0 && mtctx.params.nbWorkers > 0 {
+        mtctx.rayonThreadPoolRef = None;
+        if mtctx.threadPool.is_none() && mtctx.threadPoolRef.is_none() && mtctx.params.nbWorkers > 0 {
             mtctx.threadPool = ZSTD_createThreadPool(mtctx.params.nbWorkers as usize);
         }
     }
@@ -1031,12 +1051,8 @@ fn ZSTDMT_spawnCompressionJob(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
     if mtctx.jobReceivers.len() <= wJobID {
         mtctx.jobReceivers.resize_with(wJobID + 1, || None);
     }
-    let pool_ptr = mtctx
-        .threadPool
-        .as_ref()
-        .map(|p| p.as_ref() as *const POOL_ctx as usize)
-        .unwrap_or(mtctx.threadPoolRef);
-    if pool_ptr == 0 && mtctx.rayonThreadPoolRef == 0 {
+    let pool = mtctx.threadPool.as_deref().or(mtctx.threadPoolRef.as_ref());
+    if pool.is_none() && mtctx.rayonThreadPoolRef.is_none() {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::Generic);
     }
     let cctx = if let Some(pool) = mtctx.cctxPool.as_mut() {
@@ -1047,17 +1063,20 @@ fn ZSTDMT_spawnCompressionJob(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
     let Some(cctx) = cctx else {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::MemoryAllocation);
     };
+    // A live receiver means a job may still be running on this slot.
+    assert!(
+        mtctx.jobReceivers[wJobID].is_none(),
+        "MT job slot reused before its job was joined"
+    );
     let (tx, rx) = mpsc::channel();
     let queued = Box::new(ZSTDMT_queuedJob { job, cctx, tx });
     mtctx.jobReceivers[wJobID] = Some(rx);
     let queued_ptr = Box::into_raw(queued) as *mut core::ffi::c_void;
-    if mtctx.rayonThreadPoolRef != 0 {
-        let pool = unsafe { &*(mtctx.rayonThreadPoolRef as *const rayon::ThreadPool) };
+    if let Some(pool) = mtctx.rayonThreadPoolRef.as_ref() {
         let queued_addr = queued_ptr as usize;
         pool.spawn(move || ZSTDMT_runQueuedJob(queued_addr as *mut core::ffi::c_void));
     } else {
-        let pool = unsafe { &*(pool_ptr as *const POOL_ctx) };
-        POOL_add(pool, ZSTDMT_runQueuedJob, queued_ptr);
+        POOL_add(pool.expect("pool checked above"), ZSTDMT_runQueuedJob, queued_ptr);
     }
     0
 }
@@ -1152,7 +1171,7 @@ pub fn ZSTDMT_resize(mtctx: &mut ZSTDMT_CCtx, nbWorkers: u32) -> usize {
     if mtctx.seqPool.is_none() {
         return ERROR(ErrorCode::MemoryAllocation);
     }
-    if mtctx.threadPool.is_none() && mtctx.threadPoolRef == 0 && mtctx.rayonThreadPoolRef == 0 {
+    if mtctx.threadPool.is_none() && mtctx.threadPoolRef.is_none() && mtctx.rayonThreadPoolRef.is_none() {
         mtctx.threadPool = ZSTD_createThreadPool(nbWorkers as usize);
         if mtctx.threadPool.is_none() {
             return ERROR(ErrorCode::MemoryAllocation);
@@ -1993,8 +2012,8 @@ pub fn ZSTDMT_freeCCtx(mtctx: Option<Box<ZSTDMT_CCtx>>) -> usize {
     ZSTDMT_freeCCtxPool(mtctx.cctxPool.take());
     ZSTDMT_freeSeqPool(mtctx.seqPool.take());
     POOL_free(mtctx.threadPool.take());
-    mtctx.threadPoolRef = 0;
-    mtctx.rayonThreadPoolRef = 0;
+    mtctx.threadPoolRef = None;
+    mtctx.rayonThreadPoolRef = None;
     ZSTDMT_serialState_free(&mut mtctx.serial);
     mtctx.roundBuff.buffer = Buffer::default();
     mtctx.roundBuff.capacity = 0;
@@ -2141,8 +2160,8 @@ pub fn ZSTDMT_sizeof_CCtx(mtctx: &ZSTDMT_CCtx) -> usize {
             .unwrap_or(0)
         + if let Some(pool) = mtctx.threadPool.as_ref() {
             POOL_sizeof(pool)
-        } else if mtctx.threadPoolRef != 0 {
-            POOL_sizeof(unsafe { &*(mtctx.threadPoolRef as *const POOL_ctx) })
+        } else if let Some(pool) = mtctx.threadPoolRef.as_ref() {
+            POOL_sizeof(pool)
         } else {
             0
         }
@@ -2474,15 +2493,13 @@ mod tests {
 
     #[test]
     fn zstdmt_try_get_input_range_wraps_prefix_into_round_buffer_start() {
-        let mut mt = ZSTDMT_CCtx {
-            targetSectionSize: 10,
-            targetPrefixSize: 4,
-            roundBuff: RoundBuff_t {
-                buffer: Buffer::from_vec(vec![0; 32]),
-                capacity: 32,
-                pos: 28,
-            },
-            ..ZSTDMT_CCtx::default()
+        let mut mt = ZSTDMT_CCtx::default();
+        mt.targetSectionSize = 10;
+        mt.targetPrefixSize = 4;
+        mt.roundBuff = RoundBuff_t {
+            buffer: Buffer::from_vec(vec![0; 32]),
+            capacity: 32,
+            pos: 28,
         };
         let round_start = mt.roundBuff.buffer.start();
         mt.roundBuff.buffer.data[24..28].copy_from_slice(b"pref");
@@ -2575,8 +2592,8 @@ mod tests {
         assert_eq!(mt.frameEnded, 0);
 
         POOL_free(mt.threadPool.take());
-        mt.threadPoolRef = 0;
-        mt.rayonThreadPoolRef = 0;
+        mt.threadPoolRef = None;
+        mt.rayonThreadPoolRef = None;
 
         let before_final = mt.nextJobID;
         let mut empty_pos = 0usize;
@@ -2920,18 +2937,16 @@ mod tests {
 
     #[test]
     fn zstdmt_get_input_data_in_use_skips_first_round_buffer_pass() {
-        let mut mt = ZSTDMT_CCtx {
-            targetSectionSize: 10,
-            roundBuff: RoundBuff_t {
-                capacity: 40,
-                ..RoundBuff_t::default()
-            },
-            doneJobID: 0,
-            nextJobID: 3,
-            jobIDMask: 3,
-            jobs: vec![ZSTDMT_jobDescription::default(); 4],
-            ..ZSTDMT_CCtx::default()
+        let mut mt = ZSTDMT_CCtx::default();
+        mt.targetSectionSize = 10;
+        mt.roundBuff = RoundBuff_t {
+            capacity: 40,
+            ..RoundBuff_t::default()
         };
+        mt.doneJobID = 0;
+        mt.nextJobID = 3;
+        mt.jobIDMask = 3;
+        mt.jobs = vec![ZSTDMT_jobDescription::default(); 4];
         mt.jobs[0] = ZSTDMT_jobDescription {
             src: Range {
                 start: 1000,

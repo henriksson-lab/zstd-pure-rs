@@ -104,6 +104,8 @@ const SRCSIZEHINT: c_int = 1004;
 const ROWMF: c_int = 1011;
 const MAXBLOCK: c_int = 1015;
 const BLOCKSPLITTER: c_int = 1017;
+const DDS: c_int = 1005;
+const MINMATCH: c_int = 105;
 
 fn cfg(name: impl Into<String>, params: &[(c_int, c_int)]) -> Config {
     Config { name: name.into(), params: params.to_vec(), big: false }
@@ -136,6 +138,11 @@ fn configs() -> Vec<Config> {
             v.push(cfg(format!("l{l}+rowmf{r}"), &[(LEVEL, l), (ROWMF, r)]));
         }
     }
+    // Dedicated dictionary search only acts with a dictionary.
+    for l in [5, 7, 9] {
+        v.push(cfg(format!("l{l}+dds"), &[(LEVEL, l), (DDS, 1)]));
+    }
+    v.push(cfg("l7+dds+mm6", &[(LEVEL, 7), (DDS, 1), (MINMATCH, 6)]));
     v.push(cfg("l3+magicless", &[(LEVEL, 3), (FORMAT, 1)]));
     v.push(cfg("l3+forceMaxWindow", &[(LEVEL, 3), (FORCEMAXWINDOW, 1)]));
     v.push(cfg("l3+srcSizeHint", &[(LEVEL, 3), (SRCSIZEHINT, 1000)]));
@@ -486,6 +493,7 @@ fn parity(filter: Option<String>) -> usize {
             if !matches!(dict, DictMode::None)
                 && !["level1", "level3", "level9", "level19", "l3+flags", "big:l3", "big:l3+mt2", "big:l3+mt2+ldm"]
                     .contains(&cfg.name.as_str())
+                && !cfg.name.contains("+dds")
             {
                 continue;
             }

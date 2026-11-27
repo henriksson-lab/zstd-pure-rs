@@ -28,12 +28,19 @@ struct Shared {
     idle: Condvar,
 }
 
+/// Shared ownership keeps attached pools alive after the caller drops its handle.
+#[derive(Clone)]
 pub struct POOL_ctx {
     shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Arc<PoolWorkers>,
 }
 
-impl Drop for POOL_ctx {
+struct PoolWorkers {
+    shared: Arc<Shared>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for PoolWorkers {
     fn drop(&mut self) {
         {
             let mut state = self.shared.state.lock().expect("pool mutex");
@@ -42,7 +49,7 @@ impl Drop for POOL_ctx {
             self.shared.queue_space.notify_all();
             self.shared.idle.notify_all();
         }
-        for handle in self.workers.drain(..) {
+        for handle in self.handles.get_mut().expect("pool workers mutex").drain(..) {
             let _ = handle.join();
         }
     }
@@ -83,7 +90,8 @@ fn pool_thread(shared: Arc<Shared>) {
 /// Rust-only helper: spawn `count` worker threads onto the pool and
 /// return how many thread handles were successfully installed.
 fn spawn_workers(ctx: &mut POOL_ctx, count: usize) -> Result<usize, ()> {
-    if ctx.workers.try_reserve_exact(count).is_err() {
+    let mut workers = ctx.workers.handles.lock().expect("pool workers mutex");
+    if workers.try_reserve_exact(count).is_err() {
         return Err(());
     }
     let mut spawned = 0usize;
@@ -91,7 +99,7 @@ fn spawn_workers(ctx: &mut POOL_ctx, count: usize) -> Result<usize, ()> {
         let shared = Arc::clone(&ctx.shared);
         match thread::Builder::new().spawn(move || pool_thread(shared)) {
             Ok(handle) => {
-                ctx.workers.push(handle);
+                workers.push(handle);
                 spawned += 1;
             }
             Err(_) => {
@@ -140,7 +148,13 @@ pub fn POOL_create_advanced(
         queue_space: Condvar::new(),
         idle: Condvar::new(),
     });
-    let mut ctx = Box::new(POOL_ctx { shared, workers });
+    let mut ctx = Box::new(POOL_ctx {
+        workers: Arc::new(PoolWorkers {
+            shared: Arc::clone(&shared),
+            handles: Mutex::new(workers),
+        }),
+        shared,
+    });
     match spawn_workers(&mut ctx, numThreads) {
         Ok(spawned) if spawned == numThreads => {
             let mut state = ctx.shared.state.lock().expect("pool mutex");
@@ -155,7 +169,7 @@ pub fn POOL_create_advanced(
         }
         Err(_) => {
             let mut state = ctx.shared.state.lock().expect("pool mutex");
-            state.live_workers = ctx.workers.len();
+            state.live_workers = ctx.workers.handles.lock().expect("pool workers mutex").len();
             drop(state);
             drop(ctx);
             return None;
@@ -173,7 +187,7 @@ fn pool_sizeof_ctx(ctx: &POOL_ctx) -> usize {
     let state = ctx.shared.state.lock().expect("pool mutex");
     core::mem::size_of::<POOL_ctx>()
         + core::mem::size_of::<Shared>()
-        + ctx.workers.len() * core::mem::size_of::<JoinHandle<()>>()
+        + ctx.workers.handles.lock().expect("pool workers mutex").len() * core::mem::size_of::<JoinHandle<()>>()
         + (state.queue_limit + 1) * core::mem::size_of::<Task>()
 }
 
@@ -286,7 +300,7 @@ pub fn POOL_resize(ctx: &mut POOL_ctx, numThreads: usize) -> usize {
         }
         Err(_) => {
             let mut state = ctx.shared.state.lock().expect("pool mutex");
-            state.live_workers += ctx.workers.len().saturating_sub(current);
+            state.live_workers += ctx.workers.handles.lock().expect("pool workers mutex").len().saturating_sub(current);
             1
         }
     };

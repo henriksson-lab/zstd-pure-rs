@@ -2462,7 +2462,7 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_noExt_rawLit(
 
     let mut op: usize = op_start;
     let mut litPtr: usize = 0;
-    let dst_ptr = dst.as_mut_ptr();
+    let mut dst_ptr = dst.as_mut_ptr();
     let dst_len = dst.len();
 
     if nbSeq > 0 {
@@ -2539,7 +2539,7 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_noExt_rawLit(
                 litPtr += litLength;
                 oneSeqSize
             } else {
-                ZSTD_execSequence_rawLit_fallback(
+                let r = ZSTD_execSequence_rawLit_fallback(
                     dst,
                     op,
                     seq_t {
@@ -2552,7 +2552,11 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_noExt_rawLit(
                     litSize,
                     litPtr,
                     &mut litPtr,
-                )
+                );
+                // The fallback reborrowed `dst`, which invalidates
+                // `dst_ptr` for any later fast-path sequence.
+                dst_ptr = dst.as_mut_ptr();
+                r
             };
             if crate::common::error::ERR_isError(oneSeqSize) {
                 return oneSeqSize;
@@ -2808,7 +2812,9 @@ fn ZSTD_prefetchMatch_rust(
 
         if let Some(ptr) = match_ptr {
             _mm_prefetch(ptr as *const i8, _MM_HINT_T0);
-            _mm_prefetch(ptr.add(64) as *const i8, _MM_HINT_T0);
+            // `wrapping_add`: the next cache line may lie past the end of
+            // the allocation; a prefetch never dereferences it.
+            _mm_prefetch(ptr.wrapping_add(64) as *const i8, _MM_HINT_T0);
         }
     }
 

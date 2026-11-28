@@ -871,7 +871,6 @@ pub fn ZSTD_compressBlock_fast_dictMatchState_generic(
     let prefixStartIndex = ms.window.dictLimit;
     debug_assert!(prefixStartIndex >= ms.window.base_offset);
     let prefixStart = prefixStartIndex.wrapping_sub(ms.window.base_offset) as usize;
-    let endIndex = ms.window.base_offset.wrapping_add(src.len() as u32);
     let dms_ref = ms
         .dictMatchState
         .clone()
@@ -888,8 +887,8 @@ pub fn ZSTD_compressBlock_fast_dictMatchState_generic(
         .saturating_sub(prefixStartIndex)
         .wrapping_add(dictEndIndex.saturating_sub(dictStartIndex));
     let dictHBits = dms.cParams.hashLog + ZSTD_SHORT_CACHE_TAG_BITS;
-    let maxDistance = 1u32 << cParams.windowLog;
-    debug_assert!(endIndex.wrapping_sub(prefixStartIndex) <= maxDistance);
+    // Upstream asserts `endIndex - prefixStartIndex <= 1 << windowLog`;
+    // block API input longer than the window after a CDict breaks it.
     if ZSTD_window_hasExtDict(&ms.window) {
         return ZSTD_compressBlock_fast_extDict_generic(ms, seqStore, rep, src, dictBase, istart);
     }

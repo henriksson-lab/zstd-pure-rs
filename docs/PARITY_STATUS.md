@@ -54,6 +54,16 @@ where upstream would keep referencing caller memory after a call:
 - a CDict keeps its dictionary twice (`dictContent` and its match state's
   window memory).
 
+Where upstream's result depends on where the caller's buffers sit in
+memory, the copies make Rust's output differ (it stays decodable):
+
+- a prefix (`ZSTD_CCtx_refPrefix`) or a `ZSTD_compressBegin_usingDict`
+  dictionary placed directly before the input in memory: upstream treats
+  them as one contiguous segment, Rust as dictionary plus input;
+- `ZSTD_compressContinue` / `ZSTD_compressBlock` input that overlaps or
+  reuses the memory of earlier input: upstream drops the overwritten
+  history, Rust keeps its copy (and compresses better).
+
 ## Behaviour that differs from upstream on purpose
 
 - Stable input buffer (`ZSTD_c_stableInBuffer`): `ZSTD_flushStream` /
@@ -142,6 +152,9 @@ where upstream would keep referencing caller memory after a call:
   frames decoded without a dictionary, and a session reset re-applies a
   persistent dictionary (upstream does both through
   `ZSTD_decompressBegin_usingDDict` at each frame).
+- The dictionary optimizers reject `k` larger than the dictionary capacity
+  (`parameter_outOfBound`) before searching; upstream loops forever for
+  `k = UINT_MAX` and returns other errors otherwise.
 - `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
   (upstream relies on the noise guard band and reads past it when the
   samples repeat that noise).
@@ -168,3 +181,14 @@ errors too).
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.
 - Speed vs upstream: `tools/parity/BENCH_BASELINE.txt`.
+- Shared with upstream (same bytes, wrong result): after
+  `ZSTD_compressBegin_usingCDict` with an attached dictionary, a first
+  `ZSTD_compressBlock` of 1-7 bytes (stored, not compressed) followed by
+  blocks from other memory leaves the dictionary attached with a stale
+  index delta, and the later blocks do not decode to their input.
+  Upstream only catches this with debug asserts. Dropping the dictionary
+  when the window moves also changes the (valid) output of ordinary
+  block sequences, so it is left as upstream has it.
+- `zstd/lib/libzstd.a` in the vendored tree predates the vendored sources
+  and does not match them (e.g. streaming with unknown size); compare
+  against a build of the sources (`tools/parity` builds one).

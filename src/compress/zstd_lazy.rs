@@ -1503,8 +1503,9 @@ pub fn ZSTD_HcFindBestMatch(
 
     let mut matchIndex = ZSTD_insertAndFindFirstIndex_internal(ms, src, ip, mls, ms.lazySkipping);
 
+    // Upstream: `for (; ...; nbAttempts--)`, so a `break` does not use up
+    // an attempt (the dictMatchState search below gets the remainder).
     while matchIndex >= lowLimit && nbAttempts > 0 {
-        nbAttempts -= 1;
         let currentMl = if dictMode != ZSTD_dictMode_e::ZSTD_extDict || matchIndex >= dictLimit {
             let match_pos = matchIndex.wrapping_sub(base_off) as usize;
             if unsafe {
@@ -1548,6 +1549,7 @@ pub fn ZSTD_HcFindBestMatch(
             break;
         }
         matchIndex = ms.chainTable[(matchIndex & chainMask) as usize];
+        nbAttempts -= 1;
     }
 
     if dictMode == ZSTD_dictMode_e::ZSTD_dedicatedDictSearch {
@@ -2149,9 +2151,11 @@ pub fn ZSTD_compressBlock_lazy_generic(
         if matchLength < 4 {
             let step = (ip - anchor) >> kSearchStrength;
             ip += step + 1;
-            // The C noDict generic folds `+1` into `step` before this cutoff,
-            // while the extDict generic tests the pre-increment value.
-            ms.lazySkipping = if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
+            // `ZSTD_compressBlock_lazy_generic` (noDict, dictMatchState,
+            // dedicatedDictSearch) folds `+1` into `step` before this cutoff;
+            // `ZSTD_compressBlock_lazy_extDict_generic` tests the
+            // pre-increment value.
+            ms.lazySkipping = if dictMode != ZSTD_dictMode_e::ZSTD_extDict {
                 u32::from(step + 1 > kLazySkippingStep)
             } else {
                 u32::from(step > kLazySkippingStep)
@@ -3515,8 +3519,13 @@ pub fn ZSTD_DUBT_findBestMatch(
         if dictMode != ZSTD_dictMode_e::ZSTD_extDict
             || matchIndex.wrapping_add(matchLength as u32) >= dictLimit
         {
-            let match_pos = matchIndex.wrapping_sub(base_offset) as usize;
-            matchLength += ZSTD_count(src, ip + matchLength, match_pos + matchLength, iLimit);
+            // Upstream: `base + matchIndex + matchLength`, which is in the
+            // prefix even when `matchIndex` itself is in the extDict; the
+            // sum must be formed in 32-bit index arithmetic first.
+            let match_pos = matchIndex
+                .wrapping_add(matchLength as u32)
+                .wrapping_sub(base_offset) as usize;
+            matchLength += ZSTD_count(src, ip + matchLength, match_pos, iLimit);
         } else {
             let prefixStart = dictLimit.wrapping_sub(base_offset) as usize;
             let dict_pos = matchIndex.wrapping_sub(dictBase_offset) as usize;

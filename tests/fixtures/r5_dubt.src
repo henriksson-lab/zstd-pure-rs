@@ -1,0 +1,459 @@
+kwardsMatch(data, 10, 5, data, 10, 0);
+        assert_eq!(n, 5);
+    }
+
+    #[test]
+    fn countBackwardsMatch_stops_at_mismatch() {
+        let a = b"xxxyyzz";
+        let b = b"yyzzz";
+        // pIn_pos = 7 (end of a), pAnchor_pos = 0
+        // pMatch_pos = 5 (end of b), pMatchBase_pos = 0
+        // walk back: zz match, yy match (4 bytes), then 'y' vs 'y' match,
+        // 'x' vs ?... b only has 5 bytes so pMatch hits base after 5.
+        let n = ZSTD_ldm_countBackwardsMatch(a, 7, 0, b, 5, 0);
+        // a[6]='z' b[4]='z' âœ“, a[5]='z' b[3]='z' âœ“, a[4]='y' b[2]='z' âœ—
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn countBackwardsMatch_2segments_crosses_into_extdict() {
+        // Split setup: "main" has "aabbccdd" at positions 0..8,
+        // "ext" has "ccbbaa" at positions 0..6.
+        // pIn walking back from position 8 in main with input "xxxaabbccdd"
+        // â€” we want the match to span the segment boundary.
+        let pIn = b"xxxaabbccdd";
+        let pMatch = b"xxxaabbccdd"; // segment A, base at 3
+        let pExt = b"ccbbaa"; // segment B
+
+        // Walk back from pIn_pos=11, anchor=3, pMatch_pos=11, pMatchBase=5
+        // pIn[10..]='d' vs pMatch[10..]='d' âœ“
+        // pIn[9..]='d' vs pMatch[9..]='d' âœ“
+        // pIn[8..]='c' vs pMatch[8..]='c' âœ“
+        // pIn[7..]='c' vs pMatch[7..]='c' âœ“
+        // pIn[6..]='b' vs pMatch[6..]='b' âœ“
+        // pMatch_pos=6, pMatchBase=5: still > base, continue
+        // pIn[5..]='b' vs pMatch[5..]='b' âœ“
+        // pMatch_pos=5 == pMatchBase=5 â€” plain backward stops, 2seg kicks in.
+        // Continue in ext at pExtDictEnd_pos=6:
+        //   pIn[4..]='a' vs pExt[5..]='a' âœ“
+        //   pIn[3..]='a' vs pExt[4..]='a' âœ“
+        //   pIn[2..]='x' vs pExt[3..]='b' âœ— â†’ stop.
+        let n = ZSTD_ldm_countBackwardsMatch_2segments(pIn, 11, 3, pMatch, 11, 5, pExt, 0, 6);
+        assert_eq!(n, 8);
+    }
+
+    #[test]
+    fn reduce_table_shifts_offsets() {
+        let mut t = vec![
+            ldmEntry_t {
+                offset: 100,
+                checksum: 1,
+            },
+            ldmEntry_t {
+                offset: 50,
+                checksum: 2,
+            },
+            ldmEntry_t {
+                offset: 10,
+                checksum: 3,
+            },
+        ];
+        ZSTD_ldm_reduceTable(&mut t, 60);
+        assert_eq!(t[0].offset, 40);
+        assert_eq!(t[1].offset, 0); // underflow clamped
+        assert_eq!(t[2].offset, 0); // underflow clamped
+        assert_eq!(t[0].checksum, 1); // checksums untouched
+    }
+
+    #[test]
+    fn limit_table_update_rewinds_far_behind_cursor() {
+        let mut ms  for (n=0; n<nbSeck` (raw-block passthrough).
+pub fn ZSTD_copyRawBlock(dst: &mut [u8], src: &[u8]) -> usize {
+    if src.len() > dst.len() {
+        return ERROR(ErrorCode::DstSizeTooSmall);
+    }
+    dst[..src.len()].copy_from_slice(src);
+    src.len()
+}
+
+/// Port of `ZSTD_setRleBlock` (RLE-block expansion).
+pub fn ZSTD_setRleBlock(dst: &mut [u8], b: u8, regenSize: usize) -> usize {
+    if regenSize > dst.len() {
+        return ERROR(ErrorCode::DstSizeTooSmall);
+    }
+    for d in dst[..regenSize].iter_mut() {
+        *d = b;
+    }
+    regenSize
+}
+
+/// Rust-only variant of `ZSTD_decompressFrame` that begins writing at
+/// `dst[op_start..]` instead of `dst[0..]`. Used by
+/// `ZSTD_decompress_usingDict` to decode into a buffer whose initial
+/// `op_start` bytes hold the dict history; back-references into the
+/// dict resolve naturally against that prefix. Returns the number of
+/// decoded bytes (i.e., `final_op - op_start`).
+#[allow(clippy::too_many_arguments)]
+pub fn ZSTD_decompressFrame_withOpStart(
+    dctx: &mut crate::decompress::zstd_decompress_block::ZSTD_DCtx,
+    entropy_rep: &mut crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep,
+    xxh: &mut crate::common::xxhash::XXH64_state_t,
+    dst: &mut [u8],
+    op_start: usize,
+    src: &[u8],
+    src_consumed: &mut usize,
+) -> usize {
+    use crate::common::xxhash::{XXH64_digest, XXH64_reset, XXH64_update};
+    use crate::decompress::zstd_decompress_block::{
+        blockProperties_t, blockType_e, streaming_operation, ZSTD_blockHeaderSize,
+        ZSTD_decompressBlock_internal, ZSTD_getcBlockSize,
+    };
+    // Minimum bytes needed to read the first frame header. Upstream's
+    // `ZSTD_FRAMEHEADERSIZE_MIN(format)` is 6 for zstd1, 2 for
+    // magicless â€” the latter lets magicless-mode decoders succeed on
+    // payloads that the zstd1 cap would reject as "too small".
+    let frameheadersize_min = ZSTD_FRAMEHEADERSIZE_MIN(dctx.format);
+    let mut ip: usize = 0;
+    let mut op: usize = op_start;
+    let mut remaining = src.len();
+    if remaining < frameheadersize_min + ZSTD_blockHeaderSize {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    }
+    let headerSize = ZSTD_frameHeaderSize_internal(src, dctx.format);
+    if crate::common::error::ERR_isError(headerSize) {
+        return headerSize;
+    }
+    if headerSize > src.len() {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    }
+    let saved_window_cap = dctx.d_maxWindo±±±±±±±±±±±±±±±±±±targetCBlockSize != 0 {
+            return ERROR(ErrorCode::ParameterUnsupported);
+        }
+    }
+    t index for a given count. See definition of
+ * RANK_POSITION_DISTINCT_COUNT_CUTOFF for explanation of bucketing strategy.
+ */
+static U32 HUF_getIndex(U32 const count) {
+    return (count < RANK_POSITION_DISTINCT_COUNT_CUTOFF)
+        ? count
+        : ZSTD_highbit32(count) + RANK_POSITION_LOG_BUCKETS_BEGIN;
+}
+
+/* Helper swaflushMin) {
+                return flushMin;
+            }
+
+            if endOp == ZSTD_EndDirective::ZSTD_e_continue {
+                // We only require some progress with ZSTD_e_continue, not
+                // maximal progress. We're done if we've consumed or produced
+                // any bytes, or either buffer is full.
+                if *input_pt round_start = mt.roundBuff.buffer.start();
+        assert_eq!(ZSTDMT_tryGetInputRange(&mut mt), 1);
+        assert!(mt.inBuff.buffer.is_borrowed());
+        assert_eq!(mt.inBuff.buffer.start(), round_start);
+        assert_eq!(mt.inBuff.buffer.cb inBuff: InBuff_t,
+    pub roundBuff: RoundBuff_t,
+    pub serial: SerialState,
+    pub rsync: RSyncState_t,
+    pub jobIDMask: u32,
+    pub doneJobID: u32,
+    pub nextJobID: u32,
+    pub frameEnded: u32,
+    pub allJobsCompleted: u32,
+    pub frameContentSize: u64,
+    pub consumed: u64,
+    pub produced: u64,
+    pub xxhState: XXH64_state_t,
+    pub cMem: ZSTD_customMem,
+    pub cdictLocal: Option<crate::compress::zstd_compress::ZSTD_CDict>,
+    pub cdict: Option<crate::compress::zstd_compress::ZSTD_CDict>,
+    /// Rust: copy of a raw-content dictionary used as the first job's
+    /// prefix (`inBuff.prefix` points into it; upstream points at the
+    /// caller's dictionary, which must outlive the frame).
+    prefixDict: Vec<u8>,
+}
+
+// Jobs borrow the round buffer. Join them before any fields are dropped, even
+// when callers use ordinary Drop instead of the C-style free function.
+impl Drop for ZSTDMT_CCtx {
+    fn drop(&mut self) {
+        ZSTDMT_waitForAllJobsCompleted(self);
+    }
+}
+
+impl Default for ZSTDMT_CCtx {
+    fn default() -> Self {
+        Self {
+            _priv: PhantomData,
+            jobs: Vec::new(),
+            threadPool: None,
+            threadPoolRef: None,
+            rayonThreadPoolRef: None,
+            jobReceivers: Vec::new(),
+            bufPool: None,
+            cctxPool: None,
+            seqPool: None,
+            params: ZSTD_CCtx_params::default(),
+            targetSectionSize: ZSTD_BLOCKSIZE_MAX,
+            targetPrefixSize: 0,
+            jobReady: 0,
+            inBuff: InBuff_t::default(),
+            roundBuff: RoundBuff_t::default(),
+            serial: SerialState::default(),
+            rsync: RSyncState_t::default(),
+            jobIDMask: 0,
+            doneJobID: 0,
+            nextJobID: 0,
+            frameEnded: 0,
+            allJobsCompleted: 1,
+            frameContentSize: 0,
+            consumed: 0,
+            produced: 0,
+            xxhState: XXH64_state_t::default(),
+            cMem: ZSTD_customMem::default(),
+            cdictLocal: None,
+            cdict: None,
+            prefixDict: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Buffer {
+    pub data: Vec<u8>,
+    view: Range,
+}
+
+impl Buffer {
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        if self.is_borrowed() {
+            self.view.size
+        } else {
+            self.data.len()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ZSTDMT_bufferPool {
+    pub bufferSize: usize,
+    pub totalBuffers: usize,
+    pub buffers: Vec<Buffer>,
+    pub _cMem: ZSTD_customMem,
+}
+
+pub type ZSTDMT_seqPool = ZSTDMT_bufferPool;
+
+#[inline]
+argetCBlockSize
+            | ZSTD_cParameter::ZSTD_c_srcSizeHint
+            | ZSTD_cParameter::ZSTD_c_maxBlockSize
+    )
+}
+
+#[inline]
+fn ZSTD_validateCParamSetterValue(param: ZSTD_cParameter, value: i32) -> usize {
+    if value == 0 && ZSTD_cParam_acceptsDefaultZero(param) {
+        return 0;
+    }
+    let bounds = ZSTD_cParam_getBounds(param);
+    if ERR_isError(bounds.error) {
+        return bounds.error;
+    }
+    if value < bounds.lowerBound || value > bounds.upperBound {
+        return ERROR(ErrorCode::ParameterOutOfBound);
+    }
+    0
+}
+
+/// Port of `ZSTD_CCtx_setParameter`. Stashes the value on the CCtx
+/// for subsequent calls. For `compressionLevel`, behavior matches
+/// `ZSTD_initCStream(level)`. For the frame flags, the next
+/// compression call honors them.
+pub fn ZSTD_CCtx_setParameter(cctx: &mut ZSTD_CCtx, param: ZSTD_cParameteLOG(5, "Finished with source: %zx", (size_t)job->src.start);
+    /* release resources */
+    ZSTDMT_releaseSeq(job->seqPool, rawSeqStore);
+    ZSTDMT_releaseCCtx(job->cctxPool, cctx);
+    /* report */
+    ZSTD_PTHREAD_MUTEX_LOCK(&job->job_mutex);
+    if (ZSTD_isError(job->cSize)) assert(lastCBlockSize == 0);
+    job->cSize += lastCBlockSize;
+    job->consumed = job->src.size;  /* when job->consumed == job->src.size , compression job is presumed completed */
+    ZSTD_pthread_cond_signal(&job->job_cond);
+    ZSTD_pthread_mutex_unlock(&job->job_mutex);
+}
+
+
+/* ------------------------------------------ */
+/* =====   Multi-threaded compression   ===== */
+/* ------------------------------------------ */
+
+typedef struct {
+    Range prefix;         /* read-only non-owned prefix buffer */
+    Buffer buffer;
+    size_t filled;
+} InBuff_t;
+
+typedef struct {
+  BYTE* buffer;     /* The round input buffer. All jobs get references
+                     * to pieces of the buffer. ZSTDMT_tryGetInputRange()
+                     * handles handing out job input buffers, and makes
+                     * sure it doesn't overlap with any pieces still in use.
+                     */
+  size_t capacity;  /* The capacity of buffer. */
+  size_t pos;       /* The position of the current inBuff in the round
+                     * buffer. Updated past the end if the inBuff once
+                     * the inBuff is sent to the worker thread.
+                     * pos <= capacity.
+                     */
+} RoundBuff_t;
+
+static const RoundBuff_t kNullRoundBuff = {NULL, 0, 0};
+
+#define RSYNC_LENGTH 32
+/* Don't create chunks smaller than the zstd block size.
+ * This stops us from regressing compression ratio too much,
+ * and ensures our output fits in ZSTD_compressBound().
+ *
+ * If this is shrunk < ZSTD_BLOCKSIZELOG_MIN then
+ * ZSTD_COMPRESSBOUND() will need to be updated.
+ */
+#define RSYNC_MIN_BLOCK_LOG ZSTD_BLOCKSIZELOG_MAX
+#define RSYNC_MIN_BLOCK_SIZE (1<<RSYNC_MIN_BLOCK_LOG)
+
+typedef struct {
+  U64 hash;
+  U64 hitMask;
+  U64 primePower;
+} RSyncState_t;
+
+struct ZSTDMT_CCtx_s {
+    POOL_ctx* factory;
+    ZSTDMT_jobDescription* jobs;
+    ZSTDMT_bufferPool* bufPool;
+    ZSTDMT_CCtxPool* cctxPool;
+    ZSTDMT_seqPool* seqPool;
+               cur = 0;
+                e_e {
+    fn from_bits(bits: u32) -> Self {
+        match bits & 3 {
+            0 => Self::bt_raw,
+            1 => Self::bt_rle,
+            2 => Self::bt_compressed,
+            _ => Self::bt_reserved,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct blockProperties_t {
+    pub blockType: blockType_e,
+    pub lastBlock: u32,
+    pub origSize: u32,
+}
+
+pub const ZSTD_BLOCKHEADERSIZE: usize = 3;
+pub const ZSTD_blockHeaderSize: usize = ZSTD_BLOCKHEADERSIZE;
+pub const ZSTD_BLOCKSIZELOG_MAX: u32 = 17;
+pub const ZSTD_BLOCKSIZE_MAX: usize = 1 << ZSTD_BLOCKSIZELOG_MAX;
+pub const ZSTD_REP_NUM: usize = 3;
+pub const MIN_CBLOCK_SIZE: usize = 2;
+pub use crate::common::zstd_internal::{WILDCOPY_OVERLENGTH, WILDCOPY_VECLEN};
+pub const ZSTD_LITBUFFEREXTRASIZE: usize = 65536; // BLOCKSIZE_MAX / 2
+const STREAM_ACCUMULATOR_MIN_32: u32 = 25;
+const LONG_OFFSETS_MAX_EXTRA_BITS_32: u32 = 5;
+
+/// Port of `ZSTD_longOffset_e` (`zstd_decompress_block.c:1227`). Tells
+/// the sequence-decode inner loop whether to take the long-offset
+/// path (extra reload of the bitstream accumulator before reading
+/// offset extra bits). Relevant only on 32-bit targets where the
+/// accumulator is2NtlÞßV(Ø;…@^œ}•ÎË¤ïBÞõÎË@TD_DCtx) {
+    let has_active_ddict = dctx.dictUseOSITION_TABLE_SIZE - 1) - RANK_POSITION_MAX_COUNT_LOG - 1 /* == 158 */)
+#define RANK_POSÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒÒcrate::common::error::ERR_isError(ZSTD_writeLastEmptyBlock(
+        &mut tiny
+    )));
+}
+
+#[test]
+fn rle_compress_block_produces_valid_rle_header() {
+    use crate::decompress::zstd_decompress_block::{
+        blockProperties_t,& (nbJobs - 1)) == 0);  /* ensure nbJobs is a power of 2 */
+    mtctx->jobIDMask = nbJobs - 1;
+    mtctx->bufPool = ZSTDMT_createBufferPool(BUF_POOL_MAX_NB_BUFFERS(nbWorkers), cMem);
+    mtctx->cctxPool = ZSTDMT_createCCtxPool(nbWorkers, cMem);
+    mtctx->seqPool = ZSTDMT_createSeqPool(nbWorkers, cMem);
+    initError = ZSTDMT_serialState_init(&mtctx->serial);
+    mtctx->roundBuff = kNullRoundBuff;
+    if (!mtctx->factory | !mtctx->jobs | !mtctx->bufPool | !mtctx->cctxPool | !mtctx->seqPool | initError) {
+        ZSTDMT_freeCCtx(mtctx);
+        return NULL;
+    }
+    DEBUGLOG(3, "mt_cctx created, for %u threads", nbWorkers);
+    return mtctx;
+}
+
+ZSTDMT_CCtx* ZSTDMT_createCCtx_advanced(unsigned nbWorkers, ZSTD_customMem cMem, ZSTD_threadPool* pool)
+{
+#ifdef ZSTD_MULTITHREAD
+    return ZSTDMT_createCCtx_advanced_internal(nbWorkers, cMem, pool);
+#else
+    (void)nbWorkers;
+    (void)cMem;
+    (void)pool;
+    return NULL;
+#endif
+}
+
+
+/* ZSTDMT_releaseAllJobResources() :
+ * note : ensure all workers are killed first ! */
+static void ZSTDMT_releaseAllJobResources(ZSTDMT_CCtx* mtctx)
+{
+    unsigned jobID;
+    DEBUGLOG(3, "ZSTDMT_releaseAllJobResources");
+    if (mtctx->jobs) {
+        for (jobID=0; jobID <= mtctx->jobIDMask; jobID++) {
+            /* Copy the mutex/cond out */
+            ZSTD_pthread_mutex_t const mutex = mtctx->jobs[jobID].job_mutex;
+            ZSTD_pthread_cond_t const cond = mtctx->jobs[jobID].job_cond;
+            
+            DEBUGLOG(4, "job%02u: release dst address %08X", jobID, (U32)(size_t)mtctx->jobs[jobID].dstBuff.start);
+            ZSTDMT_releaseBuffer(mtctx->bufPool, mtctx->jobs[jobID].dstBuff);
+            
+            /* Clear the job description, but keep the mutex/cond */
+            ZSTD_memset(&mtctx->jobs[jobID], 0, sizeof(mtctx->jobs[jobID]));
+            mtctx->jobs[jobID].job_mutex = mutex;
+            mtctx->jobs[jobID].job_cond = cond;
+        }
+    }
+    mtctx->inBuff.buffer = g_nullBuffer;
+    mtctx->inBuff.filled = 0;
+    mtctx->allJobsCompleted = 1;
+}
+
+static void ZSTDMT_waitForAllJobsCompleted(ZSTDMT_CCtx* mtctx)
+{
+    DEBUGLOG(4, "ZSTDMT_waitForAllJobsCompleted");
+    while (mtctx->doneJobID < mtctx->nextJobID) {
+        unsigned const jobID = mtctx->doneJobID & mtctx->jobIDMask;
+        ZSTD_PTHREAD_MUTEX_LOCK(&mtctx->jobs[jobID].job_mutex);
+        while (mtctx->jobs[jobID].consumed < mtctx->jobs[jo
+                        &mut cand,
+                        mls,
+                        rowLog,
+                        searchMethod,
+                        dictMode,
+                    );
+                    let gain2 = (ml2 * 4) as i32 - ZSTD_highbit32(cand) as i32;
+                    let gain1 = (matchLength * 4) as i32 - ZSTD_highbit32(offBase) as i32 + 4;
+                    if ml2 >= 4 && gain2 > gain1 {
+                        matchLength = ml2;
+                        offBase = cand;
+                        start = ip;
+                        continue;
+                    }
+                }
+                if depth == 2 && ip < ilimit {
+                    ip += 1;
+                    if dictMod

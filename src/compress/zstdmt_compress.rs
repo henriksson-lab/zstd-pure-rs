@@ -1856,9 +1856,14 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
     jobParams.nbWorkers = 0;
     jobParams.extSeqProdState = 0;
     jobParams.extSeqProdFunc = None;
-    jobParams.forceWindow = (job.firstJob == 0) as i32;
-    if job.firstJob == 0 {
-        jobParams.deterministicRefPrefix = 0;
+    // Upstream sets forceMaxWindow (and clears deterministicRefPrefix)
+    // only when no CDict is used; a first job with a CDict keeps the
+    // caller's forceMaxWindow.
+    if job.cdict.is_none() {
+        jobParams.forceWindow = (job.firstJob == 0) as i32;
+        if job.firstJob == 0 {
+            jobParams.deterministicRefPrefix = 0;
+        }
     }
 
     if job.lastJob != 0 && job.src.size == 0 && job.jobID > 0 {

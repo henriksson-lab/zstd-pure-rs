@@ -576,7 +576,9 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
     ZSTD_setEntropySeed_if_needed(ms, &cctx.prevEntropy, cctx.appliedParams.cParams.strategy);
     // tell the optimal parser how we expect to compress literals
     ms.opt.literalCompressionMode = cctx.appliedParams.literalCompressionMode;
-    debug_assert!(ms.dictMatchState.is_none() || ms.loadedDictEnd == ms.window.dictLimit);
+    // Upstream asserts `loadedDictEnd == window.dictLimit` with a
+    // dictMatchState; non-contiguous `ZSTD_compressContinue` input after
+    // `ZSTD_compressBegin_usingCDict` breaks it (the output still matches).
 
     // limited update after a very long match
     {
@@ -1207,6 +1209,13 @@ pub(crate) fn ZSTD_compressContinue_public(
 fn ZSTD_retainInput(cctx: &mut ZSTD_CCtx, src: &[u8]) -> (u8, usize) {
     use crate::compress::match_state::ZSTD_winMem;
     let addr = src.as_ptr() as usize;
+    if src.is_empty() {
+        // Empty input does not move upstream's window: keep the current
+        // segment (and the other buffer, which may hold the extDict).
+        if let Some(ZSTD_winMem::Owned(k)) = cctx.ms.as_ref().map(|ms| ms.window.base_mem) {
+            return (k, cctx.winOwned[k as usize].len());
+        }
+    }
     let base_mem = cctx
         .ms
         .as_ref()
@@ -1644,7 +1653,12 @@ pub fn ZSTD_resetCCtx_internal(
     zc.winRetainAddr = 0;
 
     match zc.seqStore.as_mut() {
-        Some(store) if store.maxNbSeq >= maxNbSeq && store.maxNbLit >= blockSize => store.reset(),
+        Some(store) if store.maxNbSeq >= maxNbSeq && store.maxNbLit >= blockSize => {
+            store.reset();
+            // Upstream sets the limit on every reset; external sequences
+            // are validated against it.
+            store.maxNbSeq = maxNbSeq;
+        }
         _ => zc.seqStore = Some(SeqStore_t::with_capacity(maxNbSeq.max(1), blockSize.max(1))),
     }
 
@@ -3906,7 +3920,7 @@ pub fn ZSTD_cParam_getBounds(param: ZSTD_cParameter) -> ZSTD_bounds {
             bounds.upperBound = {
                 #[cfg(feature = "mt")]
                 {
-                    200
+                    crate::compress::zstdmt_compress::ZSTDMT_NBWORKERS_MAX as i32
                 }
                 #[cfg(not(feature = "mt"))]
                 {
@@ -7727,6 +7741,21 @@ pub fn ZSTD_compressSeqStore_singleBlock(
         cSeqsSize = 1;
     }
 
+    // Sequence collection not supported when block splitting
+    if zc.seqCollector.collectSequences != 0 {
+        let rc = ZSTD_copyBlockSequences(
+            &mut zc.seqCollector,
+            &mut zc.seqCollectorOut,
+            seqStore,
+            &dRepOriginal.rep,
+        );
+        if ERR_isError(rc) {
+            return rc;
+        }
+        ZSTD_blockState_confirmRepcodesAndEntropyTables(zc);
+        return 0;
+    }
+
     let cSize = if cSeqsSize == 0 {
         let cSize = ZSTD_noCompressBlock(dst, src, lastBlock);
         if ERR_isError(cSize) {
@@ -9330,7 +9359,14 @@ fn ZSTD_transferSequences_wBlockDelim(
     let mut ip = 0usize;
     let iend = blockSize;
     let mut updatedRepcodes = Repcodes_t { rep: cctx.prev_rep };
-    let dictSize = cctx.dictContentSize;
+    // Upstream's choice, bug for bug: a raw prefix has already been
+    // consumed (cleared) by `ZSTD_CCtx_init_compressStream2`, so offsets
+    // into it fail validation.
+    let dictSize = if let Some(cdict) = cctx.cdict.as_ref() {
+        cdict.dictContent.len()
+    } else {
+        cctx.prefixDict.dict.len()
+    };
     let seqStore = cctx.seqStore.get_or_insert_with(|| {
         SeqStore_t::with_capacity(ZSTD_BLOCKSIZE_MAX / 3, ZSTD_BLOCKSIZE_MAX)
     });
@@ -9445,7 +9481,14 @@ fn ZSTD_transferSequences_noDelim(
     let mut ip = 0usize;
     let mut iend = blockSize;
     let mut updatedRepcodes = Repcodes_t { rep: cctx.prev_rep };
-    let dictSize = cctx.dictContentSize;
+    // Upstream's choice, bug for bug: a raw prefix has already been
+    // consumed (cleared) by `ZSTD_CCtx_init_compressStream2`, so offsets
+    // into it fail validation.
+    let dictSize = if let Some(cdict) = cctx.cdict.as_ref() {
+        cdict.dictContent.len()
+    } else {
+        cctx.prefixDict.dict.len()
+    };
     let seqStore = cctx.seqStore.get_or_insert_with(|| {
         SeqStore_t::with_capacity(ZSTD_BLOCKSIZE_MAX / 3, ZSTD_BLOCKSIZE_MAX)
     });
@@ -10563,7 +10606,9 @@ pub fn ZSTD_CCtxParams_setParameter(
             }
             #[cfg(feature = "mt")]
             {
-                let rc = ZSTD_validateCParamSetterValue(param, value);
+                // Upstream clamps with the overlapLog bounds.
+                let mut value = value;
+                let rc = ZSTD_cParam_clampBounds(ZSTD_cParameter::ZSTD_c_overlapLog, &mut value);
                 if ERR_isError(rc) {
                     return rc;
                 }
@@ -10755,9 +10800,10 @@ pub fn ZSTD_CCtxParams_setParameter(
             }
             #[cfg(feature = "mt")]
             {
-                let bounds = ZSTD_cParam_getBounds(ZSTD_cParameter::ZSTD_c_nbWorkers);
-                if value < bounds.lowerBound || value > bounds.upperBound {
-                    return ERROR(ErrorCode::ParameterOutOfBound);
+                let mut value = value;
+                let rc = ZSTD_cParam_clampBounds(param, &mut value);
+                if ERR_isError(rc) {
+                    return rc;
                 }
                 params.nbWorkers = value;
                 params.nbWorkers as usize
@@ -10779,9 +10825,9 @@ pub fn ZSTD_CCtxParams_setParameter(
                 {
                     adjusted = crate::compress::zstdmt_compress::ZSTDMT_JOBSIZE_MIN as i32;
                 }
-                let bounds = ZSTD_cParam_getBounds(ZSTD_cParameter::ZSTD_c_jobSize);
-                if adjusted < bounds.lowerBound || adjusted > bounds.upperBound {
-                    return ERROR(ErrorCode::ParameterOutOfBound);
+                let rc = ZSTD_cParam_clampBounds(param, &mut adjusted);
+                if ERR_isError(rc) {
+                    return rc;
                 }
                 params.jobSize = adjusted as usize;
                 params.jobSize
@@ -10797,9 +10843,10 @@ pub fn ZSTD_CCtxParams_setParameter(
             }
             #[cfg(feature = "mt")]
             {
-                let bounds = ZSTD_cParam_getBounds(ZSTD_cParameter::ZSTD_c_overlapLog);
-                if value < bounds.lowerBound || value > bounds.upperBound {
-                    return ERROR(ErrorCode::ParameterOutOfBound);
+                let mut value = value;
+                let rc = ZSTD_cParam_clampBounds(ZSTD_cParameter::ZSTD_c_overlapLog, &mut value);
+                if ERR_isError(rc) {
+                    return rc;
                 }
                 params.overlapLog = value;
                 params.overlapLog as usize

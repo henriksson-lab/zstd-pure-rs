@@ -21,8 +21,11 @@ use zstd_pure_rs::prelude::{
 };
 use zstd_pure_rs::prelude::{ZSTD_DCtx, ZSTD_DCtx_setParameter, ZSTD_createDCtx, ZSTD_dParameter};
 use zstd_pure_rs::prelude::{
-    ZSTD_DCtx_setFormat, ZSTD_FrameHeader, ZSTD_decompress, ZSTD_decompressContinue_into_history,
-    ZSTD_decompressDCtx, ZSTD_decompress_usingDict, ZSTD_findFrameSizeInfo, ZSTD_format_e,
+    ZSTD_DCtx_loadDictionary, ZSTD_DStreamOutSize, ZSTD_decompressStream, ZSTD_WINDOWLOG_MAX_64,
+};
+use zstd_pure_rs::prelude::{
+    ZSTD_DCtx_setFormat, ZSTD_FrameHeader, ZSTD_decompressContinue_into_history,
+    ZSTD_findFrameSizeInfo, ZSTD_format_e,
     ZSTD_getFrameHeader, ZSTD_initDStream, ZSTD_nextSrcSizeToDecompress, ZSTD_resetDStream,
     ZSTD_CONTENTSIZE_ERROR, ZSTD_MAGICNUMBER, ZSTD_MAGIC_SKIPPABLE_MASK,
     ZSTD_MAGIC_SKIPPABLE_START,
@@ -1748,16 +1751,6 @@ fn resolve_compression_level(level: i32, ultra: bool, display_level: i32) -> i32
     }
 }
 
-/// Allocates a zeroed buffer of a size taken from frame headers, returning
-/// an error instead of aborting when the allocation cannot be made.
-fn zeroed_vec(len: usize) -> Result<Vec<u8>, String> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len)
-        .map_err(|_| format!("cannot allocate {len} bytes for the decompressed output"))?;
-    v.resize(len, 0);
-    Ok(v)
-}
-
 fn decompressed_bound_for_format(src: &[u8], format: ZSTD_format_e) -> Result<usize, String> {
     let mut bound: u64 = 0;
     let mut cursor = src;
@@ -1843,28 +1836,48 @@ fn decompress_bytes(
     } else {
         src
     };
-    let dst_size = decompressed_bound_for_format(src, format)?;
+    // Validates the frame layout (and gives the frame-walk error message
+    // for malformed input) without trusting the sizes it declares.
+    decompressed_bound_for_format(src, format)?;
 
-    let mut dst = zeroed_vec(dst_size.max(1))?;
-    let out = if magicless {
-        // Magicless decode must route through a format-aware dctx.
-        let mut dctx = ZSTD_createDCtx();
+    // Stream into a growing buffer: frame headers can declare (or imply,
+    // through many tiny blocks) far more output than the input produces,
+    // so the output is not allocated up front from those sizes.
+    let mut dctx = ZSTD_createDCtx();
+    if magicless {
         let _ = ZSTD_DCtx_setFormat(&mut dctx, format);
-        if let Some(d) = dict {
-            ZSTD_decompress_usingDict(&mut dctx, &mut dst, src, d)
-        } else {
-            ZSTD_decompressDCtx(&mut dctx, &mut dst, src)
-        }
-    } else if let Some(d) = dict {
-        let mut dctx = ZSTD_DCtx::new();
-        ZSTD_decompress_usingDict(&mut dctx, &mut dst, src, d)
-    } else {
-        ZSTD_decompress(&mut dst, src)
-    };
-    if ERR_isError(out) {
-        return Err(ERR_getErrorName(out).to_string());
     }
-    dst.truncate(out);
+    let _ = ZSTD_DCtx_setParameter(
+        &mut dctx,
+        ZSTD_dParameter::ZSTD_d_windowLogMax,
+        ZSTD_WINDOWLOG_MAX_64 as i32,
+    );
+    if let Some(d) = dict {
+        let rc = ZSTD_DCtx_loadDictionary(&mut dctx, d);
+        if ERR_isError(rc) {
+            return Err(ERR_getErrorName(rc).to_string());
+        }
+    }
+    let mut dst = Vec::new();
+    let mut chunk = vec![0u8; ZSTD_DStreamOutSize()];
+    let mut ip = 0usize;
+    loop {
+        let mut op = 0usize;
+        let rc = ZSTD_decompressStream(&mut dctx, &mut chunk, &mut op, src, &mut ip);
+        if ERR_isError(rc) {
+            return Err(ERR_getErrorName(rc).to_string());
+        }
+        dst.try_reserve(op)
+            .map_err(|_| "cannot allocate memory for the decompressed output".to_string())?;
+        dst.extend_from_slice(&chunk[..op]);
+        if ip == src.len() && op < chunk.len() {
+            if rc != 0 {
+                // input ended inside a frame
+                return Err("Src size is incorrect".to_string());
+            }
+            break;
+        }
+    }
     Ok(dst)
 }
 
@@ -3047,11 +3060,11 @@ mod tests {
         );
         assert_eq!(
             normalize_fast_args(args(&["zstd", "--fast=1M", "-c", "-"])).unwrap(),
-            args(&["zstd", "--__zstd_pure_internal_fast=131071", "-c", "-"])
+            args(&["zstd", "--__zstd_pure_internal_fast=131072", "-c", "-"])
         );
         assert_eq!(
             normalize_fast_args(args(&["zstd", "--fast=1G", "-c", "-"])).unwrap(),
-            args(&["zstd", "--__zstd_pure_internal_fast=131071", "-c", "-"])
+            args(&["zstd", "--__zstd_pure_internal_fast=131072", "-c", "-"])
         );
         assert_eq!(
             normalize_fast_args(args(&["zstd", "--fast=1abc", "-c", "-"])).unwrap(),
@@ -3242,6 +3255,17 @@ mod tests {
             infer_output_path(Path::new("payload"), false, "gzip"),
             Some(PathBuf::from("payload.gz"))
         );
+    }
+
+    #[test]
+    fn decompress_bytes_does_not_allocate_declared_content_size() {
+        // Frame header declaring a 1 TiB content size, then one 10-byte
+        // raw block: the output must not be allocated from the header.
+        let frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x51, 0x00, 0x00, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+        ];
+        assert!(decompress_bytes(&frame, None, false, false).is_err());
     }
 
     #[test]

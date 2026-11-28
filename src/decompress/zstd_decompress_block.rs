@@ -1485,20 +1485,26 @@ pub struct ZSTD_DCtx {
     pub(crate) hostageByte: u32,
     /// Upstream `noForwardProgress`.
     pub(crate) noForwardProgress: i32,
-    /// Whether the current stream session has parsed a regular frame header.
-    /// Skippable frames must not consume a one-shot prefix dictionary.
-    pub(crate) stream_regular_frame_started: bool,
     /// Upstream `oversizedDuration`: number of consecutive streaming
     /// calls whose retained buffers are much larger than the needed
     /// input/output workspace.
     pub(crate) oversizedDuration: usize,
-    /// Raw-content dict set by `ZSTD_initDStream_usingDict` — applied
-    /// to every frame decoded until reset / re-init.
+    /// Dictionary content in front of the current frame (or block-API
+    /// segment): the bytes upstream reaches through `prefixStart` /
+    /// `virtualStart` / `dictEnd` once `ZSTD_decompressBegin_usingDDict` /
+    /// `_usingDict` referenced them. Per-frame state: cleared by
+    /// `ZSTD_decompressBegin`; the dictionary the context keeps across
+    /// frames is `ddict`.
     pub(crate) stream_dict: Vec<u8>,
-    /// Original bytes used to install `stream_dict`. Full-format dictionaries
-    /// need these bytes to restore entropy tables and repeat offsets at the
-    /// next streaming frame boundary.
-    pub(crate) stream_dict_source: Vec<u8>,
+    /// Upstream `ddict` / `ddictLocal`: the dictionary referenced by the
+    /// context (`ZSTD_DCtx_loadDictionary`, `ZSTD_DCtx_refPrefix`,
+    /// `ZSTD_DCtx_refDDict`, `ZSTD_initDStream_using*`), applied to each
+    /// frame by `ZSTD_decompressBegin_usingDDict` according to `dictUses`.
+    /// A shared handle, so it plays both upstream roles.
+    pub(crate) ddict: Option<crate::decompress::zstd_ddict::ZSTD_DDict>,
+    /// Whether `ddict` was created by the context (upstream `ddictLocal`,
+    /// counted by `ZSTD_sizeof_DCtx`) rather than referenced.
+    pub(crate) ddictLocal: bool,
     /// Sliding history of prior-block output, retained across
     /// `ZSTD_decompressContinue` calls so back-references in later
     /// blocks can resolve into earlier-block bytes that no longer live
@@ -1699,10 +1705,10 @@ impl Default for ZSTD_DCtx {
             outBuffSize: 0,
             hostageByte: 0,
             noForwardProgress: 0,
-            stream_regular_frame_started: false,
             oversizedDuration: 0,
             stream_dict: Vec::new(),
-            stream_dict_source: Vec::new(),
+            ddict: None,
+            ddictLocal: false,
             historyBuffer: Vec::new(),
             d_windowLogMax: crate::decompress::zstd_decompress::ZSTD_WINDOWLOG_LIMIT_DEFAULT,
             d_maxWindowSize: (1u64
@@ -3604,6 +3610,23 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
     } else {
         0
     };
+    // Raw literals are read in place from `src`. Upstream does that only
+    // when a wildcopy cannot overread `src`; otherwise it copies them to
+    // the buffer `ZSTD_allocateLiteralsBuffer` picks, and when that is in
+    // `dst` (after `blockSizeMax + WILDCOPY_OVERLENGTH`) the sequences may
+    // not write past it. Keep that output limit (the split placement is
+    // staged outside `dst` in this port, see `ZSTD_allocateLiteralsBuffer`).
+    let mut seq_dst_end = dst.len();
+    if litEncType == SymbolEncodingType_e::set_basic
+        && streaming == streaming_operation::not_streaming
+        && litCSize + WILDCOPY_OVERLENGTH > src.len()
+    {
+        let blockSizeMax = ZSTD_blockSizeMax(dctx);
+        let litSize = dctx.litSize;
+        if dstCapacity > blockSizeMax + WILDCOPY_OVERLENGTH + litSize + WILDCOPY_OVERLENGTH {
+            seq_dst_end = op_start + blockSizeMax + WILDCOPY_OVERLENGTH;
+        }
+    }
     let mut ip: usize = litCSize;
     srcSize -= litCSize;
 
@@ -3846,12 +3869,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         let dst_ptr = dst.as_mut_ptr();
         let lit_base = unsafe { dst_ptr.add(lit_abs) as *const u8 };
         let dst_limited = unsafe { std::slice::from_raw_parts_mut(dst_ptr, out_limit) };
-        if usePrefetchDecoder {
-            debug_assert_eq!(ZSTD_DCtx_get_bmi2(dctx), 0);
-            // Raw-literal long-body dispatch is still scalar here; keep
-            // prefetch sequencing for correctness of the chosen control
-            // flow, but avoid manufacturing a Rust slice alias into dst.
-        }
+        // In-`dst` literals have no prefetching (long) body here: a
+        // prefetch request (e.g. a cold dictionary, `ddictIsCold`) uses the
+        // scalar body below, which decodes the same output.
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
         if ZSTD_DCtx_get_bmi2(dctx) != 0
             && !usePrefetchDecoder
@@ -3897,6 +3917,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
     }
 
     let lit_snapshot = lit_snapshot.expect("non-dst literal buffer must be available");
+    let dst = &mut dst[..seq_dst_end];
     if usePrefetchDecoder {
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
         if ZSTD_DCtx_get_bmi2(dctx) != 0
@@ -4142,7 +4163,7 @@ pub fn ZSTD_decodeLiteralsBlock(
             let in_dst_lit = dctx.litBufferLocation == ZSTD_litLocation_e::ZSTD_in_dst
                 || dctx.litBufferLocation == ZSTD_litLocation_e::ZSTD_split;
             let hufSuccess = if litEncType == SymbolEncodingType_e::set_repeat {
-                let huf_table = &dctx.hufTable.clone();
+                let huf_table = &dctx.hufTable;
                 let lit_dst: &mut [u8] = if in_dst_lit {
                     let start = dctx.litBuffer_offset;
                     &mut dst[start..start + litSize]

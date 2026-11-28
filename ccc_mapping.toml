@@ -51,6 +51,11 @@ other_path = "zstd/lib/compress/zstd_compress.c"
 # =====================================================================
 
 [[entries]]
+rust  = "ZSTD_decompressMultiFrame_internal"
+other = "ZSTD_decompressMultiFrame"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
 rust  = "ZSTD_ldm_generateSequences_internal_prefixOnly"
 other = "ZSTD_ldm_generateSequences_internal"
 other_path = "zstd/lib/compress/zstd_ldm.c"

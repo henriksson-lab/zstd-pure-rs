@@ -52,7 +52,15 @@ where upstream would keep referencing caller memory after a call:
   (`ZSTD_CCtx_refPrefix`, `ZSTD_compressBegin_usingDict`, ...; also by the
   multi-threaded context, for the first job's prefix and the LDM window);
 - a CDict keeps its dictionary twice (`dictContent` and its match state's
-  window memory).
+  window memory);
+- decoder: a DDict digests its entropy tables once, as upstream, and each
+  frame copies them and the dictionary content into the context
+  (`ZSTD_copyDDictParameters`, where upstream points at the DDict). The
+  context references its dictionary through a shared DDict handle
+  (`ZSTD_DCtx_loadDictionary` / `refPrefix` create one, `refDDict` shares
+  the caller's), so every frame starts from `ZSTD_decompressBegin` state
+  plus that dictionary (`ZSTD_getDDict` + `ZSTD_decompressBegin_usingDDict`,
+  as upstream).
 
 Where upstream's result depends on where the caller's buffers sit in
 memory, the copies make Rust's output differ (it stays decodable):
@@ -148,13 +156,14 @@ memory, the copies make Rust's output differ (it stays decodable):
 - `ZSTD_initStaticCDict` applies the table-size limits
   `ZSTD_adjustCParams_internal` applies to other CDicts (tagged fast/dfast
   tables, row-matcher hashLog).
-- The streaming decoder resets repeat offsets and entropy tables between
-  frames decoded without a dictionary, and a session reset re-applies a
-  persistent dictionary (upstream does both through
-  `ZSTD_decompressBegin_usingDDict` at each frame).
 - The dictionary optimizers reject `k` larger than the dictionary capacity
   (`parameter_outOfBound`) before searching; upstream loops forever for
   `k = UINT_MAX` and returns other errors otherwise.
+- `ZSTD_decompressBegin` (so also a one-shot or bufferless call) drops the
+  output a stream in progress still holds (upstream's `outBuff` is separate
+  from the bufferless history); such a stream then fails with `StageWrong`
+  or `SrcSizeWrong` instead of resuming from stale state. A session reset
+  also puts the bufferless stage back to "frame header".
 - `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
   (upstream relies on the noise guard band and reads past it when the
   samples repeat that noise).
@@ -177,6 +186,23 @@ both upstream and our decoder (an error is accepted only where upstream
 errors too).
 
 ## Other open items
+
+- Decoder error codes on invalid data: buffered and stable-output
+  streaming decode a block into the context's history with room for
+  `blockSizeMax` (upstream: the rest of its ring buffer, or the caller's
+  buffer), so a corrupted block can report `dstSize_tooSmall` where
+  upstream reports `corruption_detected` or the reverse, and near the end
+  of upstream's ring a block upstream rejects can decode. Valid frames are
+  unaffected.
+- Literals that upstream would split between `dst` and its extra buffer
+  are staged outside `dst` (soundness, see `ZSTD_allocateLiteralsBuffer`),
+  so upstream's incidental limit on how far such a block may regenerate
+  (relevant only for blocks larger than `blockSizeMax`, e.g. with
+  `ZSTD_d_maxBlockSize`) is not applied; the in-`dst` placements, including
+  copied raw literals, keep it.
+- `ZSTD_d_refMultipleDDicts` lookup probes the DDict set with wrap-around;
+  upstream's probe treats a registered DDict with dictID 0 like an empty
+  slot and can step past the table end.
 
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.

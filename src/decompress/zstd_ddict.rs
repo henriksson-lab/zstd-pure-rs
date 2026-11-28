@@ -3,8 +3,8 @@
 //!
 //! Scope note: raw-content dictionaries (`ZSTD_dct_rawContent`) and
 //! zstd-format dictionaries prefixed with `ZSTD_MAGIC_DICTIONARY` are
-//! accepted. The Rust port keeps the original dictionary bytes in the
-//! DDict and reparses entropy tables when attaching it to a DCtx.
+//! accepted. Like upstream, a DDict digests the entropy tables once at
+//! creation; attaching it to a DCtx copies the prebuilt tables.
 
 use crate::common::error::{ErrorCode, ERROR};
 
@@ -68,6 +68,19 @@ pub struct ZSTD_DDict_s {
     dictID: u32,
     entropyPresent: u32,
     dictLoadedByRef: bool,
+    /// Upstream `ddict->entropy`: the decoding tables and repeat offsets
+    /// built from the dictionary header, present when `entropyPresent`.
+    entropy: Option<Box<ZSTD_DDictEntropy>>,
+}
+
+/// Upstream `ZSTD_entropyDTables_t` as stored in a DDict.
+#[derive(Clone)]
+pub(crate) struct ZSTD_DDictEntropy {
+    pub(crate) hufTable: Vec<u32>,
+    pub(crate) LLTable: Vec<crate::decompress::zstd_decompress_block::ZSTD_seqSymbol>,
+    pub(crate) OFTable: Vec<crate::decompress::zstd_decompress_block::ZSTD_seqSymbol>,
+    pub(crate) MLTable: Vec<crate::decompress::zstd_decompress_block::ZSTD_seqSymbol>,
+    pub(crate) rep: [u32; 3],
 }
 
 impl ZSTD_DDict {
@@ -82,6 +95,7 @@ impl ZSTD_DDict {
             dictID: 0,
             entropyPresent: 0,
             dictLoadedByRef: false,
+            entropy: None,
         })
     }
 
@@ -92,6 +106,7 @@ impl ZSTD_DDict {
             dictID: 0,
             entropyPresent: 0,
             dictLoadedByRef: true,
+            entropy: None,
         })
     }
 
@@ -103,6 +118,7 @@ impl ZSTD_DDict {
             dictID,
             entropyPresent: 0,
             dictLoadedByRef: false,
+            entropy: None,
         })
     }
 }
@@ -212,6 +228,7 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
     ddict.dictID = 0;
     ddict.entropyPresent = 0;
     ddict.rawOffset = 0;
+    ddict.entropy = None;
     if dictContentType == ZSTD_dictContentType_e::ZSTD_dct_rawContent {
         return 0;
     }
@@ -235,12 +252,9 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
         MEM_readLE32(&dict[ZSTD_FRAMEIDSIZE..ZSTD_FRAMEIDSIZE + 4])
     };
     ddict.dictID = dictID;
-    let entropy_size = {
-        let dict = ZSTD_DDict_dictContent(ddict);
-        let mut tmp_dctx = ZSTD_DCtx::new();
-        let mut rep = [0u32; 3];
-        ZSTD_loadDEntropy(&mut tmp_dctx, &mut rep, dict)
-    };
+    let mut tmp_dctx = ZSTD_DCtx::new();
+    let mut rep = [0u32; 3];
+    let entropy_size = ZSTD_loadDEntropy(&mut tmp_dctx, &mut rep, ZSTD_DDict_dictContent(ddict));
     if ERR_isError(entropy_size) {
         ddict.entropyPresent = 0;
         return ERROR(ErrorCode::DictionaryCorrupted);
@@ -248,6 +262,13 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
 
     ddict.entropyPresent = 1;
     ddict.rawOffset = entropy_size;
+    ddict.entropy = Some(Box::new(ZSTD_DDictEntropy {
+        hufTable: tmp_dctx.hufTable,
+        LLTable: tmp_dctx.LLTable,
+        OFTable: tmp_dctx.OFTable,
+        MLTable: tmp_dctx.MLTable,
+        rep,
+    }));
     0
 }
 
@@ -267,6 +288,7 @@ pub(crate) fn ZSTD_initDDict_internal(
     ddict.rawOffset = 0;
     ddict.dictID = 0;
     ddict.entropyPresent = 0;
+    ddict.entropy = None;
     ZSTD_loadEntropy_intoDDict(ddict, dictContentType)
 }
 
@@ -313,38 +335,42 @@ pub fn ZSTD_freeDDict(_ddict: Option<Box<ZSTD_DDict>>) -> usize {
 }
 
 /// Port of `ZSTD_copyDDictParameters` (zstd_ddict.c:58). Seeds a DCtx
-/// with a DDict's parameters. Upstream sets the prefix/virtualStart/
-/// dictEnd/previousDstEnd pointers that it uses to resolve back-refs
-/// into the dict; v0.1's decoder works by materializing the dict into
-/// `stream_dict`, so we copy the same exposed DDict content there and
-/// reparse the DDict's original bytes when serialized entropy is present.
+/// with a DDict's parameters: the whole dictionary buffer becomes the
+/// history in front of the frame (upstream points `prefixStart` /
+/// `dictEnd` at `ddict->dictContent`), and a digested entropy header
+/// installs its prebuilt tables and repeat offsets. Rust: the content is
+/// copied into `stream_dict` and the tables into the DCtx, where upstream
+/// points at the DDict's own copies.
 pub fn ZSTD_copyDDictParameters(
     dctx: &mut crate::decompress::zstd_decompress_block::ZSTD_DCtx,
     ddict: &ZSTD_DDict,
 ) {
-    use crate::common::error::ERR_isError;
-    use crate::decompress::zstd_decompress::ZSTD_loadDEntropy;
-
-    dctx.stream_dict = ZSTD_DDict_dictContent(ddict).to_vec();
-    dctx.stream_dict_source = ZSTD_DDict_originalContent(ddict).to_vec();
+    dctx.dictID = ddict.dictID;
+    dctx.stream_dict.clear();
+    dctx.stream_dict.extend_from_slice(ZSTD_DDict_dictContent(ddict));
     let dict_start = ddict.dictBuffer.as_ptr() as usize;
     let dict_end = dict_start.wrapping_add(ddict.dictBuffer.len());
     dctx.prefixStart = Some(dict_start);
     dctx.virtualStart = Some(dict_start);
     dctx.dictEnd = Some(dict_end);
     dctx.previousDstEnd = Some(dict_end);
-    dctx.dictID = ddict.dictID;
-    if ddict.entropyPresent != 0 {
-        let mut rep = [0u32; 3];
-        let rc = ZSTD_loadDEntropy(dctx, &mut rep, ZSTD_DDict_originalContent(ddict));
-        if !ERR_isError(rc) {
-            dctx.ddict_rep = rep;
+    match (ddict.entropyPresent != 0, ddict.entropy.as_deref()) {
+        (true, Some(entropy)) => {
+            dctx.litEntropy = 1;
+            dctx.fseEntropy = 1;
+            dctx.hufTable.copy_from_slice(&entropy.hufTable);
+            dctx.LLTable.copy_from_slice(&entropy.LLTable);
+            dctx.OFTable.copy_from_slice(&entropy.OFTable);
+            dctx.MLTable.copy_from_slice(&entropy.MLTable);
+            dctx.ll_default_active = false;
+            dctx.of_default_active = false;
+            dctx.ml_default_active = false;
+            dctx.ddict_rep = entropy.rep;
         }
-        dctx.litEntropy = 1;
-        dctx.fseEntropy = 1;
-    } else {
-        dctx.litEntropy = 0;
-        dctx.fseEntropy = 0;
+        _ => {
+            dctx.litEntropy = 0;
+            dctx.fseEntropy = 0;
+        }
     }
 }
 
@@ -357,22 +383,16 @@ mod byref_tests {
         // Parity with upstream `ZSTD_copyDDictParameters`
         // (zstd_ddict.c:58): copies `dictID` + sets both
         // `litEntropy` AND `fseEntropy` from `ddict.entropyPresent`.
-        // Previously our port only wrote `stream_dict` + `litEntropy`.
+        // The entropy-present case is covered by
+        // `create_full_dict_mode_loads_entropy_and_exposes_raw_content`.
         use crate::decompress::zstd_decompress_block::ZSTD_DCtx;
-        let mut ddict = ZSTD_DDict::raw_with_dict_id(0xDEAD_BEEF, b"copy-params-dict");
-        ddict.entropyPresent = 1;
+        let ddict = ZSTD_DDict::raw_with_dict_id(0xDEAD_BEEF, b"copy-params-dict");
         let mut dctx = ZSTD_DCtx::new();
+        dctx.litEntropy = 1;
+        dctx.fseEntropy = 1;
         ZSTD_copyDDictParameters(&mut dctx, &ddict);
         assert_eq!(dctx.dictID, 0xDEAD_BEEF);
-        assert_eq!(dctx.litEntropy, 1);
-        assert_eq!(dctx.fseEntropy, 1);
-
         // When entropy isn't pre-digested, both flags clear.
-        ddict.entropyPresent = 0;
-        ddict.dictID = 0;
-        let mut dctx = ZSTD_DCtx::new();
-        ZSTD_copyDDictParameters(&mut dctx, &ddict);
-        assert_eq!(dctx.dictID, 0);
         assert_eq!(dctx.litEntropy, 0);
         assert_eq!(dctx.fseEntropy, 0);
     }

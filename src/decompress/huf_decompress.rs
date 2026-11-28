@@ -1370,6 +1370,12 @@ pub fn HUF_decompress1X_usingDTable<const BMI2: bool>(
     dtable: &[HUF_DTable],
 ) -> usize {
     let dtd = HUF_getDTableDesc(dtable);
+    // Rust-only guard: a table holding only its header (`tableLog` 0, as
+    // set by `ZSTD_decompressBegin`) has no decoding entries; upstream never
+    // reaches here with one, and decoding with it would index out of range.
+    if dtd.tableLog == 0 {
+        return crate::common::error::ERROR(crate::common::error::ErrorCode::CorruptionDetected);
+    }
     if dtd.tableType != 0 {
         if BMI2 {
             HUF_decompress1X2_usingDTable_internal_bmi2(dst, cSrc, dtable)
@@ -1932,6 +1938,12 @@ pub fn HUF_decompress4X_usingDTable<const BMI2: bool>(
     dtable: &[HUF_DTable],
 ) -> usize {
     let dtd = HUF_getDTableDesc(dtable);
+    // Rust-only guard: a table holding only its header (`tableLog` 0, as
+    // set by `ZSTD_decompressBegin`) has no decoding entries; upstream never
+    // reaches here with one, and decoding with it would index out of range.
+    if dtd.tableLog == 0 {
+        return crate::common::error::ERROR(crate::common::error::ErrorCode::CorruptionDetected);
+    }
     if dtd.tableType != 0 {
         if BMI2 {
             HUF_decompress4X2_usingDTable_internal_bmi2(dst, cSrc, dtable)
@@ -2749,6 +2761,24 @@ pub fn HUF_decompress4X_hufOnly_wksp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_only_dtable_is_rejected_not_indexed() {
+        // `ZSTD_decompressBegin` leaves a table with only its header
+        // (tableLog 0); decoding with it must fail cleanly.
+        let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
+        dtable[0] = 12 * 0x01_00_00_01;
+        let src = [0x5au8, 0xa5, 0x3c, 0xc3, 0x01, 0x00, 0x17, 0x2b, 0x61, 0x80];
+        let mut dst = [0u8; 64];
+        for r in [
+            HUF_decompress1X_usingDTable::<false>(&mut dst, &src, &dtable),
+            HUF_decompress4X_usingDTable::<false>(&mut dst, &src, &dtable),
+            HUF_decompress1X_usingDTable::<true>(&mut dst, &src, &dtable),
+            HUF_decompress4X_usingDTable::<true>(&mut dst, &src, &dtable),
+        ] {
+            assert!(crate::common::error::ERR_isError(r));
+        }
+    }
 
     #[test]
     fn dtable_desc_roundtrip() {

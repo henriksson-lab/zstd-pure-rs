@@ -671,7 +671,7 @@ pub mod fastcover_c {
                 let childDisplayLevel = if displayLevel == 0 {
                     0
                 } else {
-                    displayLevel - 1
+                    displayLevel.wrapping_sub(1) // upstream: signed overflow for INT_MIN
                 };
                 let initVal = FASTCOVER_ctx_init(
                     &mut ctx,

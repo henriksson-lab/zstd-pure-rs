@@ -98,6 +98,8 @@ where upstream would keep referencing caller memory after a call:
     (`ParameterOutOfBound`);
   - bufferless decoding calls after a failed block, and bufferless calls
     mixed into a stream in progress (`SrcSizeWrong` / `StageWrong`);
+  - a bufferless frame-header chunk longer than the header of the
+    current format, e.g. after switching to magicless (`SrcSizeWrong`);
   - window sizes whose decoding buffer size overflows
     (`FrameParameterWindowTooLarge`);
   - COVER `k - d + 1 >= 2^29`, whose map would not fit the u32 hash;
@@ -115,6 +117,34 @@ where upstream would keep referencing caller memory after a call:
 - A panic in a multi-threaded job is caught on the worker (native pool
   and rayon), so the pool keeps its thread and the frame fails with an
   error instead of hanging or aborting.
+- Multi-threaded compression with a raw prefix (`ZSTD_CCtx_refPrefix`)
+  keeps the first job's source protected in the round buffer (upstream
+  protects that job's prefix, which here is the separate dictionary copy,
+  so the round buffer could be overwritten while the job read it). Output
+  is unchanged; the main thread may wait longer.
+- A multi-threaded job dispatched from a thread of the same rayon pool
+  runs on that thread (upstream has no rayon pool; blocking there could
+  leave no thread to run the job).
+- `ZSTD_resetCCtx_internal` puts the stream stage back to `zcss_init`, so
+  a one-shot or bufferless call made while a stream is in progress
+  abandons the stream (upstream resumes it with positions into the
+  reallocated buffers). A session reset also drops stable input the
+  abandoned frame had left unconsumed.
+- `ZSTD_copyCCtx` refuses a source whose last frame was multi-threaded
+  (`stage_wrong`), and `ZSTD_compressSequences` /
+  `ZSTD_compressSequencesAndLiterals` refuse inputs that would take the
+  multi-threaded path (`parameter_unsupported`); upstream emits a frame
+  from single-threaded state that was never reset.
+- `ZSTD_initStaticCDict` applies the table-size limits
+  `ZSTD_adjustCParams_internal` applies to other CDicts (tagged fast/dfast
+  tables, row-matcher hashLog).
+- The streaming decoder resets repeat offsets and entropy tables between
+  frames decoded without a dictionary, and a session reset re-applies a
+  persistent dictionary (upstream does both through
+  `ZSTD_decompressBegin_usingDDict` at each frame).
+- `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
+  (upstream relies on the noise guard band and reads past it when the
+  samples repeat that noise).
 
 ## Block-level decoding
 

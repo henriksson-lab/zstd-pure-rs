@@ -1092,11 +1092,20 @@ fn ZSTDMT_spawnCompressionJob(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
         // A panic escaping a rayon `spawn` aborts the process; contain it
         // so the job reports a failure (its completion sender is dropped
         // while unwinding) like it does on the native pool.
-        pool.spawn(move || {
+        let run = move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 ZSTDMT_runQueuedJob(queued_addr as *mut core::ffi::c_void)
             }));
-        });
+        };
+        if pool.current_thread_index().is_some() {
+            // Called from a thread of this pool (e.g. inside
+            // `pool.install`): the joins below block that thread, which
+            // can leave no thread to run the job. Run it here instead;
+            // jobs are independent, so the output is the same.
+            run();
+        } else {
+            pool.spawn(run);
+        }
     } else {
         POOL_add(pool.expect("pool checked above"), ZSTDMT_runQueuedJob, queued_ptr);
     }
@@ -1247,7 +1256,13 @@ pub fn ZSTDMT_getInputDataInUse(mtctx: &ZSTDMT_CCtx) -> Range {
         let wJobID = (jobID & mtctx.jobIDMask) as usize;
         if let Some(job) = mtctx.jobs.get(wJobID) {
             if job.consumed < job.src.size {
-                return if job.prefix.size == 0 {
+                // Upstream returns the prefix whenever it is non-empty and
+                // asserts it precedes `src` in the round buffer. A raw
+                // prefix dictionary (`ZSTD_CCtx_refPrefix`) is the first
+                // job's prefix but lives in `prefixDict`, so returning it
+                // would leave the job's `src` unprotected and the round
+                // buffer could be overwritten while a worker reads it.
+                return if job.prefix.size == 0 || job.prefix.end() != job.src.start {
                     job.src
                 } else {
                     job.prefix

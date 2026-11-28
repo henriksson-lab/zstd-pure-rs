@@ -942,7 +942,9 @@ pub fn ZSTD_rescaleFreqs(
                 let scaleLog = 10u32;
                 let lltt = symbolTT_read(&symbolCosts.fse.litlengthCTable, llstate.stateLog, ll);
                 let bitCost = (lltt.deltaNbBits + ((1 << 16) - 1)) >> 16;
-                debug_assert!(bitCost < scaleLog);
+                // Upstream asserts `bitCost < scaleLog`; a dictionary whose FSE table
+                // gives a symbol zero frequency reaches `== scaleLog` (cost 1).
+                debug_assert!(bitCost <= scaleLog);
                 optPtr.litLengthFreq[ll] = if bitCost != 0 {
                     1u32 << (scaleLog - bitCost)
                 } else {
@@ -963,7 +965,9 @@ pub fn ZSTD_rescaleFreqs(
                 let scaleLog = 10u32;
                 let mltt = symbolTT_read(&symbolCosts.fse.matchlengthCTable, mlstate.stateLog, ml);
                 let bitCost = (mltt.deltaNbBits + ((1 << 16) - 1)) >> 16;
-                debug_assert!(bitCost < scaleLog);
+                // Upstream asserts `bitCost < scaleLog`; a dictionary whose FSE table
+                // gives a symbol zero frequency reaches `== scaleLog` (cost 1).
+                debug_assert!(bitCost <= scaleLog);
                 optPtr.matchLengthFreq[ml] = if bitCost != 0 {
                     1u32 << (scaleLog - bitCost)
                 } else {
@@ -984,7 +988,9 @@ pub fn ZSTD_rescaleFreqs(
                 let scaleLog = 10u32;
                 let oftt = symbolTT_read(&symbolCosts.fse.offcodeCTable, ofstate.stateLog, of);
                 let bitCost = (oftt.deltaNbBits + ((1 << 16) - 1)) >> 16;
-                debug_assert!(bitCost < scaleLog);
+                // Upstream asserts `bitCost < scaleLog`; a dictionary whose FSE table
+                // gives a symbol zero frequency reaches `== scaleLog` (cost 1).
+                debug_assert!(bitCost <= scaleLog);
                 optPtr.offCodeFreq[of] = if bitCost != 0 {
                     1u32 << (scaleLog - bitCost)
                 } else {

@@ -1463,6 +1463,10 @@ pub fn ZSTD_CCtx_reset(cctx: &mut ZSTD_CCtx, reset: ZSTD_ResetDirective) -> usiz
     {
         cctx.streamStage = ZSTD_cStreamStage::zcss_init;
         cctx.pledgedSrcSizePlusOne = 0;
+        // Rust: input a stable-buffer stream reported consumed without
+        // compressing belongs to the abandoned frame. Upstream keeps it and
+        // rewinds the next frame's input by that amount.
+        cctx.stableIn_notConsumed = 0;
     }
     if reset == ZSTD_ResetDirective::ZSTD_reset_parameters
         || reset == ZSTD_ResetDirective::ZSTD_reset_session_and_parameters
@@ -1496,6 +1500,11 @@ pub fn ZSTD_resetCCtx_internal(
     debug_assert!(!ERR_isError(ZSTD_checkCParams(params.cParams)));
     zc.isFirstBlock = 1;
     zc.traceBlockIndex = 0;
+    // Rust: a reset abandons any stream in progress (its buffers are
+    // reallocated below); stream initialization sets `zcss_load` after
+    // this. Upstream leaves the stage, and a later `ZSTD_compressStream2`
+    // resumes with stale positions into the new buffers.
+    zc.streamStage = ZSTD_cStreamStage::zcss_init;
 
     // Set applied params early so we can modify them for LDM.
     zc.appliedParams = *params;
@@ -1569,11 +1578,14 @@ pub fn ZSTD_resetCCtx_internal(
 
     let neededSpace = ZSTD_estimateCCtxSize_usingCCtxParams_internal(
         &params.cParams,
-        &params,
+        &params.ldmParams,
         zc.staticSize != 0,
+        params.useRowMatchFinder,
         buffInSize,
         buffOutSize,
         pledgedSrcSize,
+        ZSTD_hasExtSeqProd(&params),
+        params.maxBlockSize,
     );
     // Rust: `appliedParams` was already overwritten above, so a failed
     // reset leaves it out of step with the tables; mark the context
@@ -2922,7 +2934,9 @@ pub fn ZSTD_initCStream(zcs: &mut ZSTD_CCtx, compressionLevel: i32) -> usize {
 /// Port of `ZSTD_nextInputSizeHint` (`zstd_compress.c:6118`).
 pub(crate) fn ZSTD_nextInputSizeHint(cctx: &ZSTD_CCtx) -> usize {
     if cctx.appliedParams.inBufferMode == ZSTD_bufferMode_e::ZSTD_bm_stable {
-        return cctx.blockSizeMax - cctx.stableIn_notConsumed;
+        // Upstream wraps when the pending input exceeds a block size
+        // applied by an earlier frame.
+        return cctx.blockSizeMax.saturating_sub(cctx.stableIn_notConsumed);
     }
     debug_assert!(cctx.appliedParams.inBufferMode == ZSTD_bufferMode_e::ZSTD_bm_buffered);
     let mut hintInSize = cctx.inBuffTarget - cctx.inBuffPos;
@@ -5429,48 +5443,72 @@ pub enum ZSTD_ResetDirective {
 /// (~block-size worth of literals + sequences), and entropy tables
 /// (~32 KB). This is an estimate — real allocation is done lazily
 /// via `Vec`, and Rust's allocator may round up.
+#[allow(clippy::too_many_arguments)]
 fn ZSTD_estimateCCtxSize_usingCCtxParams_internal(
     cParams: &crate::compress::match_state::ZSTD_compressionParameters,
-    params: &ZSTD_CCtx_params,
+    ldmParams: &crate::compress::zstd_ldm::ldmParams_t,
     isStatic: bool,
+    useRowMatchFinder: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
     buffInSize: usize,
     buffOutSize: usize,
     pledgedSrcSize: u64,
+    useSequenceProducer: bool,
+    maxBlockSize: usize,
 ) -> usize {
     use crate::common::zstd_internal::WILDCOPY_OVERLENGTH;
-    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
+    use crate::compress::zstd_cwksp::{ZSTD_cwksp_aligned64_alloc_size, ZSTD_cwksp_alloc_size};
+    use crate::compress::zstd_ldm::ZSTD_ParamSwitch_e;
 
-    let windowSize = if pledgedSrcSize == ZSTD_CONTENTSIZE_UNKNOWN {
-        1usize << cParams.windowLog
-    } else {
-        (1usize << cParams.windowLog).min(pledgedSrcSize.max(1) as usize)
-    };
-    let blockSize =
-        crate::compress::match_state::ZSTD_resolveMaxBlockSize(params.maxBlockSize).min(windowSize);
-    let maxNbSeq = ZSTD_maxNbSeq(blockSize, cParams.minMatch, ZSTD_hasExtSeqProd(params));
-    let tokenSpace = WILDCOPY_OVERLENGTH
-        + blockSize
-        + maxNbSeq * core::mem::size_of::<crate::compress::seq_store::SeqDef>()
-        + 3 * maxNbSeq * core::mem::size_of::<u8>();
-    let blockStateSpace =
-        2 * (core::mem::size_of::<[u32; 3]>() + core::mem::size_of::<ZSTD_entropyCTables_t>());
-    let useRowMatchFinder = crate::compress::match_state::ZSTD_resolveRowMatchFinderMode(
-        params.useRowMatchFinder,
-        cParams,
+    // BOUNDED(1, 1 << windowLog, pledgedSrcSize)
+    let windowSize = (1u64 << cParams.windowLog).min(pledgedSrcSize).max(1) as usize;
+    let blockSize = crate::compress::match_state::ZSTD_resolveMaxBlockSize(maxBlockSize).min(windowSize);
+    let maxNbSeq = ZSTD_maxNbSeq(blockSize, cParams.minMatch, useSequenceProducer);
+    let tokenSpace = ZSTD_cwksp_alloc_size(WILDCOPY_OVERLENGTH + blockSize)
+        + ZSTD_cwksp_aligned64_alloc_size(
+            maxNbSeq * core::mem::size_of::<crate::compress::seq_store::SeqDef>(),
+        )
+        + 3 * ZSTD_cwksp_alloc_size(maxNbSeq * core::mem::size_of::<u8>());
+    let tmpWorkSpace = ZSTD_cwksp_alloc_size(ZSTD_TMP_WORKSPACE_SIZE);
+    // Rust: `ZSTD_compressedBlockState_t` is `{ entropy, rep[3] }`.
+    let blockStateSpace = 2 * ZSTD_cwksp_alloc_size(
+        core::mem::size_of::<[u32; 3]>() + core::mem::size_of::<ZSTD_entropyCTables_t>(),
     );
     let matchStateSize = ZSTD_sizeof_matchState(cParams, useRowMatchFinder, false, true);
-    let bufferSpace = buffInSize + buffOutSize;
+
+    let ldmSpace = crate::compress::zstd_ldm::ZSTD_ldm_getTableSize(*ldmParams);
+    let maxNbLdmSeq = crate::compress::zstd_ldm::ZSTD_ldm_getMaxNbSeq(*ldmParams, blockSize);
+    let ldmSeqSpace = if ldmParams.enableLdm == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
+        ZSTD_cwksp_aligned64_alloc_size(
+            maxNbLdmSeq * core::mem::size_of::<crate::compress::zstd_ldm::rawSeq>(),
+        )
+    } else {
+        0
+    };
+
+    let bufferSpace = ZSTD_cwksp_alloc_size(buffInSize) + ZSTD_cwksp_alloc_size(buffOutSize);
+
     let cctxSpace = if isStatic {
-        core::mem::size_of::<ZSTD_CCtx>()
+        ZSTD_cwksp_alloc_size(core::mem::size_of::<ZSTD_CCtx>())
     } else {
         0
     };
-    let externalSeqSpace = if ZSTD_hasExtSeqProd(params) {
-        ZSTD_sequenceBound(blockSize) * core::mem::size_of::<ZSTD_Sequence>()
+
+    let maxNbExternalSeq = ZSTD_sequenceBound(blockSize);
+    let externalSeqSpace = if useSequenceProducer {
+        ZSTD_cwksp_aligned64_alloc_size(maxNbExternalSeq * core::mem::size_of::<ZSTD_Sequence>())
     } else {
         0
     };
-    cctxSpace + blockStateSpace + matchStateSize + tokenSpace + bufferSpace + externalSeqSpace
+
+    cctxSpace
+        + tmpWorkSpace
+        + blockStateSpace
+        + ldmSpace
+        + ldmSeqSpace
+        + matchStateSize
+        + tokenSpace
+        + bufferSpace
+        + externalSeqSpace
 }
 
 pub(crate) const ZSTD_COMPRESS_SEQUENCES_WORKSPACE_SIZE: usize =
@@ -5557,56 +5595,96 @@ fn ZSTD_minStaticCCtxSize() -> usize {
         + 2 * ZSTD_static_compressedBlockState_size()
 }
 
-/// Port of `ZSTD_estimateCCtxSize_usingCParams` (`zstd_compress.c:1789`).
-/// Estimates CCtx footprint for one-shot compression using the supplied
-/// cParams. Wraps `ZSTD_estimateCCtxSize_usingCCtxParams_internal` with
-/// defaults appropriate for non-streaming use.
-pub fn ZSTD_estimateCCtxSize_usingCParams(
-    cParams: crate::compress::match_state::ZSTD_compressionParameters,
-) -> usize {
+/// Port of `ZSTD_estimateCCtxSize_usingCCtxParams` (`zstd_compress.c:1770`).
+pub fn ZSTD_estimateCCtxSize_usingCCtxParams(params: &ZSTD_CCtx_params) -> usize {
+    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
+    let cParams = ZSTD_getCParamsFromCCtxParams(
+        params,
+        ZSTD_CONTENTSIZE_UNKNOWN,
+        0,
+        ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
+    );
     // Rust: invalid parameters are an error (upstream asserts).
     let rc = ZSTD_checkCParams(cParams);
     if ERR_isError(rc) {
         return rc;
     }
-    let params = ZSTD_makeCCtxParamsFromCParams(cParams);
+    let mut ldmParams = params.ldmParams;
+    let useRowMatchFinder = crate::compress::match_state::ZSTD_resolveRowMatchFinderMode(
+        params.useRowMatchFinder,
+        &cParams,
+    );
+
+    if params.nbWorkers > 0 {
+        // Estimate CCtx size is supported for single-threaded compression only.
+        return ERROR(ErrorCode::Generic);
+    }
+    if ldmParams.enableLdm == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable {
+        crate::compress::zstd_ldm::ZSTD_ldm_adjustParameters(&mut ldmParams, &cParams);
+    }
+    // estimateCCtxSize is for one-shot compression. So no buffers should
+    // be needed.
     ZSTD_estimateCCtxSize_usingCCtxParams_internal(
         &cParams,
-        &params,
+        &ldmParams,
         true,
+        useRowMatchFinder,
         0,
         0,
-        crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN,
+        ZSTD_CONTENTSIZE_UNKNOWN,
+        ZSTD_hasExtSeqProd(params),
+        params.maxBlockSize,
     )
 }
 
-/// Port of `ZSTD_estimateCCtxSize_internal` (`zstd_compress.c:1806`).
-/// Picks the max footprint across the 4 upstream srcSize tiers
-/// (16KB / 128KB / 256KB / UNKNOWN) for a single compressionLevel.
-fn ZSTD_estimateCCtxSize_internal(compressionLevel: i32) -> usize {
-    let tiers = [16u64 * 1024, 128 * 1024, 256 * 1024, u64::MAX];
-    let mut largest = 0usize;
-    for tier in &tiers {
-        let cp = ZSTD_getCParams(compressionLevel, *tier, 0);
-        let sz = ZSTD_estimateCCtxSize_usingCParams(cp);
-        if sz > largest {
-            largest = sz;
-        }
+/// Port of `ZSTD_estimateCCtxSize_usingCParams` (`zstd_compress.c:1789`).
+pub fn ZSTD_estimateCCtxSize_usingCParams(
+    cParams: crate::compress::match_state::ZSTD_compressionParameters,
+) -> usize {
+    use crate::compress::zstd_ldm::ZSTD_ParamSwitch_e;
+    // Rust: invalid parameters are an error (upstream asserts).
+    let rc = ZSTD_checkCParams(cParams);
+    if ERR_isError(rc) {
+        return rc;
     }
-    largest
+    let mut initialParams = ZSTD_makeCCtxParamsFromCParams(cParams);
+    if crate::compress::match_state::ZSTD_rowMatchFinderSupported(cParams.strategy) {
+        // Pick bigger of not using and using row-based matchfinder for greedy and lazy strategies
+        initialParams.useRowMatchFinder = ZSTD_ParamSwitch_e::ZSTD_ps_disable;
+        let noRowCCtxSize = ZSTD_estimateCCtxSize_usingCCtxParams(&initialParams);
+        initialParams.useRowMatchFinder = ZSTD_ParamSwitch_e::ZSTD_ps_enable;
+        let rowCCtxSize = ZSTD_estimateCCtxSize_usingCCtxParams(&initialParams);
+        noRowCCtxSize.max(rowCCtxSize)
+    } else {
+        ZSTD_estimateCCtxSize_usingCCtxParams(&initialParams)
+    }
 }
 
-/// Port of `ZSTD_estimateCCtxSize` (`zstd_compress.c:1819`). Sweeps
-/// levels from `min(compressionLevel, 1)` up to `compressionLevel`
-/// and takes the max — matching upstream's monotonicity guarantee
-/// (higher level never reports a smaller footprint than any lower
-/// level).
+/// Port of `ZSTD_estimateCCtxSize_internal` (`zstd_compress.c:1806`).
+fn ZSTD_estimateCCtxSize_internal(compressionLevel: i32) -> usize {
+    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
+    let srcSizeTiers = [16u64 * 1024, 128 * 1024, 256 * 1024, ZSTD_CONTENTSIZE_UNKNOWN];
+    let mut largestSize = 0usize;
+    for tier in srcSizeTiers {
+        // Choose the set of cParams for a given level across all srcSizes that give the largest cctxSize
+        let cParams = ZSTD_getCParams_internal(
+            compressionLevel,
+            tier,
+            0,
+            ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
+        );
+        largestSize = largestSize.max(ZSTD_estimateCCtxSize_usingCParams(cParams));
+    }
+    largestSize
+}
+
+/// Port of `ZSTD_estimateCCtxSize` (`zstd_compress.c:1819`).
 pub fn ZSTD_estimateCCtxSize(compressionLevel: i32) -> usize {
-    let start = compressionLevel.min(1);
     let mut memBudget = 0usize;
     // Rust: levels above the maximum use its parameters, so stop there
     // (upstream's `level++` loop overflows for INT_MAX).
-    for level in start..=compressionLevel.min(ZSTD_MAX_CLEVEL) {
+    for level in compressionLevel.min(1)..=compressionLevel.min(ZSTD_MAX_CLEVEL) {
+        // Ensure monotonically increasing memory usage as compression level increases
         let newMB = ZSTD_estimateCCtxSize_internal(level);
         if newMB > memBudget {
             memBudget = newMB;
@@ -5615,94 +5693,106 @@ pub fn ZSTD_estimateCCtxSize(compressionLevel: i32) -> usize {
     memBudget
 }
 
-/// Port of `ZSTD_estimateCStreamSize_usingCParams`. Roughly the same
-/// as CCtx size + 2×ZSTD_BLOCKSIZE_MAX for the streaming in/out
-/// buffers (upstream accounts for them explicitly).
+/// Port of `ZSTD_estimateCStreamSize_usingCCtxParams` (`zstd_compress.c:1831`).
+pub fn ZSTD_estimateCStreamSize_usingCCtxParams(params: &ZSTD_CCtx_params) -> usize {
+    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
+    if params.nbWorkers > 0 {
+        // Estimate CCtx size is supported for single-threaded compression only.
+        return ERROR(ErrorCode::Generic);
+    }
+    let cParams = ZSTD_getCParamsFromCCtxParams(
+        params,
+        ZSTD_CONTENTSIZE_UNKNOWN,
+        0,
+        ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
+    );
+    // Rust: invalid parameters are an error (upstream asserts).
+    let rc = ZSTD_checkCParams(cParams);
+    if ERR_isError(rc) {
+        return rc;
+    }
+    let mut ldmParams = params.ldmParams;
+    let blockSize = crate::compress::match_state::ZSTD_resolveMaxBlockSize(params.maxBlockSize)
+        .min(1usize << cParams.windowLog);
+    let inBuffSize = if params.inBufferMode == ZSTD_bufferMode_e::ZSTD_bm_buffered {
+        (1usize << cParams.windowLog) + blockSize
+    } else {
+        0
+    };
+    let outBuffSize = if params.outBufferMode == ZSTD_bufferMode_e::ZSTD_bm_buffered {
+        ZSTD_compressBound(blockSize) + 1
+    } else {
+        0
+    };
+    // Upstream resolves this from the requested (not the derived) cParams.
+    let useRowMatchFinder = crate::compress::match_state::ZSTD_resolveRowMatchFinderMode(
+        params.useRowMatchFinder,
+        &params.cParams,
+    );
+
+    if ldmParams.enableLdm == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable {
+        crate::compress::zstd_ldm::ZSTD_ldm_adjustParameters(&mut ldmParams, &cParams);
+    }
+    ZSTD_estimateCCtxSize_usingCCtxParams_internal(
+        &cParams,
+        &ldmParams,
+        true,
+        useRowMatchFinder,
+        inBuffSize,
+        outBuffSize,
+        ZSTD_CONTENTSIZE_UNKNOWN,
+        ZSTD_hasExtSeqProd(params),
+        params.maxBlockSize,
+    )
+}
+
+/// Port of `ZSTD_estimateCStreamSize_usingCParams` (`zstd_compress.c:1855`).
 pub fn ZSTD_estimateCStreamSize_usingCParams(
     cParams: crate::compress::match_state::ZSTD_compressionParameters,
 ) -> usize {
-    use crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX;
-    let cctxSize = ZSTD_estimateCCtxSize_usingCParams(cParams);
-    if ERR_isError(cctxSize) {
-        return cctxSize;
+    use crate::compress::zstd_ldm::ZSTD_ParamSwitch_e;
+    // Rust: invalid parameters are an error (upstream asserts).
+    let rc = ZSTD_checkCParams(cParams);
+    if ERR_isError(rc) {
+        return rc;
     }
-    cctxSize + 2 * ZSTD_BLOCKSIZE_MAX
+    let mut initialParams = ZSTD_makeCCtxParamsFromCParams(cParams);
+    if crate::compress::match_state::ZSTD_rowMatchFinderSupported(cParams.strategy) {
+        // Pick bigger of not using and using row-based matchfinder for greedy and lazy strategies
+        initialParams.useRowMatchFinder = ZSTD_ParamSwitch_e::ZSTD_ps_disable;
+        let noRowCCtxSize = ZSTD_estimateCStreamSize_usingCCtxParams(&initialParams);
+        initialParams.useRowMatchFinder = ZSTD_ParamSwitch_e::ZSTD_ps_enable;
+        let rowCCtxSize = ZSTD_estimateCStreamSize_usingCCtxParams(&initialParams);
+        noRowCCtxSize.max(rowCCtxSize)
+    } else {
+        ZSTD_estimateCStreamSize_usingCCtxParams(&initialParams)
+    }
 }
 
 /// Port of `ZSTD_estimateCStreamSize_internal` (`zstd_compress.c:1872`).
-/// Single-level estimate: CParams at UNKNOWN srcSize →
-/// `ZSTD_estimateCStreamSize_usingCParams`.
 fn ZSTD_estimateCStreamSize_internal(compressionLevel: i32) -> usize {
-    let cp = ZSTD_getCParams(compressionLevel, u64::MAX, 0);
-    ZSTD_estimateCStreamSize_usingCParams(cp)
+    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
+    let cParams = ZSTD_getCParams_internal(
+        compressionLevel,
+        ZSTD_CONTENTSIZE_UNKNOWN,
+        0,
+        ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
+    );
+    ZSTD_estimateCStreamSize_usingCParams(cParams)
 }
 
-/// Port of `ZSTD_estimateCStreamSize` (`zstd_compress.c:1878`). Sweeps
-/// levels from `min(compressionLevel, 1)` up to `compressionLevel`
-/// and takes the max — matches upstream's monotonicity guarantee.
+/// Port of `ZSTD_estimateCStreamSize` (`zstd_compress.c:1878`).
 pub fn ZSTD_estimateCStreamSize(compressionLevel: i32) -> usize {
-    let start = compressionLevel.min(1);
     let mut memBudget = 0usize;
     // Rust: levels above the maximum use its parameters, so stop there
     // (upstream's `level++` loop overflows for INT_MAX).
-    for level in start..=compressionLevel.min(ZSTD_MAX_CLEVEL) {
+    for level in compressionLevel.min(1)..=compressionLevel.min(ZSTD_MAX_CLEVEL) {
         let newMB = ZSTD_estimateCStreamSize_internal(level);
         if newMB > memBudget {
             memBudget = newMB;
         }
     }
     memBudget
-}
-
-/// Port of `ZSTD_estimateCCtxSize_usingCCtxParams`. v0.1 doesn't
-/// track cwksp rounding / dedicated-dict-space exactly, but this keeps
-/// the upstream control-flow shape: resolve effective cParams from the
-/// params struct, then size the match state / token buffers against the
-/// resolved block size.
-pub fn ZSTD_estimateCCtxSize_usingCCtxParams(params: &ZSTD_CCtx_params) -> usize {
-    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
-
-    let cParams = ZSTD_getCParamsFromCCtxParams(
-        params,
-        ZSTD_CONTENTSIZE_UNKNOWN,
-        0,
-        ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
-    );
-    ZSTD_estimateCCtxSize_usingCCtxParams_internal(
-        &cParams,
-        params,
-        true,
-        0,
-        0,
-        ZSTD_CONTENTSIZE_UNKNOWN,
-    )
-}
-
-/// Port of `ZSTD_estimateCStreamSize_usingCCtxParams`. Resolves the
-/// effective cParams from the params bundle, derives the working block
-/// size, then adds streaming input/output buffers on top of the CCtx
-/// core estimate.
-pub fn ZSTD_estimateCStreamSize_usingCCtxParams(params: &ZSTD_CCtx_params) -> usize {
-    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
-
-    let cParams = ZSTD_getCParamsFromCCtxParams(
-        params,
-        ZSTD_CONTENTSIZE_UNKNOWN,
-        0,
-        ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
-    );
-    let blockSize = crate::compress::match_state::ZSTD_resolveMaxBlockSize(params.maxBlockSize)
-        .min(1usize << cParams.windowLog);
-    let inBuffSize = (1usize << cParams.windowLog) + blockSize;
-    let outBuffSize = ZSTD_compressBound(blockSize) + 1;
-    ZSTD_estimateCCtxSize_usingCCtxParams_internal(
-        &cParams,
-        params,
-        true,
-        inBuffSize,
-        outBuffSize,
-        ZSTD_CONTENTSIZE_UNKNOWN,
-    )
 }
 
 std::thread_local! {
@@ -6348,25 +6438,30 @@ pub fn ZSTD_sizeof_matchState(
     let h3Size: usize = if hashLog3 != 0 { 1 << hashLog3 } else { 0 };
     let tableSpace = (chainSize + hSize + h3Size) * core::mem::size_of::<u32>();
 
-    let optSpace = if forCCtx && cParams.strategy >= ZSTD_btopt {
-        ((MaxML + 1) as usize
-            + (MaxLL + 1) as usize
-            + (MaxOff + 1) as usize
-            + (1 << Litbits) as usize)
-            * core::mem::size_of::<u32>()
-            + ZSTD_OPT_SIZE * 16
-            + ZSTD_OPT_SIZE * 16
-    } else {
-        0
+    let optPotentialSpace = {
+        use crate::compress::zstd_cwksp::ZSTD_cwksp_aligned64_alloc_size as a64;
+        use crate::compress::zstd_opt::{ZSTD_match_t, ZSTD_optimal_t};
+        let u32s = core::mem::size_of::<u32>();
+        a64((MaxML + 1) as usize * u32s)
+            + a64((MaxLL + 1) as usize * u32s)
+            + a64((MaxOff + 1) as usize * u32s)
+            + a64((1usize << Litbits) * u32s)
+            + a64(ZSTD_OPT_SIZE * core::mem::size_of::<ZSTD_match_t>())
+            + a64(ZSTD_OPT_SIZE * core::mem::size_of::<ZSTD_optimal_t>())
     };
-
     let lazyAdditionalSpace = if ZSTD_rowMatchFinderUsed(cParams.strategy, useRowMatchFinder) {
-        hSize
+        crate::compress::zstd_cwksp::ZSTD_cwksp_aligned64_alloc_size(hSize)
     } else {
         0
     };
+    let optSpace = if forCCtx && cParams.strategy >= ZSTD_btopt {
+        optPotentialSpace
+    } else {
+        0
+    };
+    let slackSpace = crate::compress::zstd_cwksp::ZSTD_cwksp_slack_space_required();
 
-    tableSpace + optSpace + lazyAdditionalSpace
+    tableSpace + optSpace + slackSpace + lazyAdditionalSpace
 }
 
 /// Upstream `ZSTD_HASHLOG3_MAX` (`zstd_compress_internal.h`). Max
@@ -6539,6 +6634,13 @@ pub fn ZSTD_copyCCtx_internal(
 ) -> usize {
     use crate::compress::match_state::ZSTD_allocateChainTable;
     if srcCCtx.stage != ZSTD_compressionStage_e::ZSTDcs_init {
+        return ERROR(ErrorCode::StageWrong);
+    }
+    // Rust: a context whose last frame went through the multi-threaded
+    // path has `appliedParams` from that frame but match-state tables from
+    // its previous single-threaded reset; upstream copies (and reads out
+    // of bounds) anyway.
+    if srcCCtx.appliedParams.nbWorkers > 0 {
         return ERROR(ErrorCode::StageWrong);
     }
     dstCCtx.customMem = srcCCtx.customMem;
@@ -9002,7 +9104,9 @@ pub fn ZSTD_getFrameProgression(cctx: &ZSTD_CCtx) -> ZSTD_frameProgression {
     } else {
         cctx.inBuffPos - cctx.inToCompress
     };
-    debug_assert!(buffered <= ZSTD_BLOCKSIZE_MAX);
+    // Upstream asserts `buffered <= ZSTD_BLOCKSIZE_MAX`, which a stream
+    // that failed with `srcSize_wrong` after buffering a full block can
+    // exceed by one byte.
     ZSTD_frameProgression {
         ingested: cctx.consumedSrcSize + buffered as u64,
         consumed: cctx.consumedSrcSize,
@@ -9633,6 +9737,16 @@ pub fn ZSTD_compressSequences(
     let rc = ZSTD_CCtx_init_compressStream2(cctx, ZSTD_EndDirective::ZSTD_e_end, src.len());
     if ERR_isError(rc) {
         return rc;
+    }
+    // Rust: inputs above the multi-threading threshold make
+    // `ZSTD_CCtx_init_compressStream2` set up the MT context, which the
+    // sequence compressor below does not use; upstream then compresses
+    // with single-threaded state that was never reset and emits a corrupt
+    // frame.
+    #[cfg(feature = "mt")]
+    if cctx.appliedParams.nbWorkers > 0 {
+        ZSTD_CCtx_reset(cctx, ZSTD_ResetDirective::ZSTD_reset_session_only);
+        return ERROR(ErrorCode::ParameterUnsupported);
     }
 
     let frameHeaderSize = ZSTD_writeFrameHeader_advanced(
@@ -11122,6 +11236,24 @@ pub fn ZSTD_initStaticCDict<'a>(
     params.cParams = cParams;
     params.useRowMatchFinder =
         ZSTD_resolveRowMatchFinderMode(params.useRowMatchFinder, &params.cParams);
+    // Rust: the table-size limits `ZSTD_adjustCParams_internal` applies to
+    // other CDicts (upstream skips them here, then shifts by more than 32
+    // bits in the tagged fast/dfast tables, or overflows the context's
+    // smaller row-matcher tables when the CDict is copied in).
+    {
+        use crate::compress::match_state::{ZSTD_CDictIndicesAreTagged, ZSTD_SHORT_CACHE_TAG_BITS};
+        let c = &mut params.cParams;
+        if ZSTD_CDictIndicesAreTagged(c) {
+            let maxShortCacheHashLog = 32 - ZSTD_SHORT_CACHE_TAG_BITS;
+            c.hashLog = c.hashLog.min(maxShortCacheHashLog);
+            c.chainLog = c.chainLog.min(maxShortCacheHashLog);
+        }
+        if crate::compress::match_state::ZSTD_rowMatchFinderUsed(c.strategy, params.useRowMatchFinder) {
+            let rowLog = c.searchLog.clamp(4, 6);
+            let maxHashLog = 32 - crate::compress::zstd_lazy::ZSTD_ROW_HASH_TAG_BITS + rowLog;
+            c.hashLog = c.hashLog.min(maxHashLog);
+        }
+    }
 
     // Soundness divergence, as in `ZSTD_initStaticCCtx`: the dictionary
     // lives in a leaked allocation rather than in the caller's bytes.
@@ -11491,6 +11623,16 @@ pub fn ZSTD_compressSequencesAndLiterals(
     let rc = ZSTD_CCtx_init_compressStream2(cctx, ZSTD_EndDirective::ZSTD_e_end, decompressedSize);
     if ERR_isError(rc) {
         return rc;
+    }
+    // Rust: inputs above the multi-threading threshold make
+    // `ZSTD_CCtx_init_compressStream2` set up the MT context, which the
+    // sequence compressor below does not use; upstream then compresses
+    // with single-threaded state that was never reset and emits a corrupt
+    // frame.
+    #[cfg(feature = "mt")]
+    if cctx.appliedParams.nbWorkers > 0 {
+        ZSTD_CCtx_reset(cctx, ZSTD_ResetDirective::ZSTD_reset_session_only);
+        return ERROR(ErrorCode::ParameterUnsupported);
     }
     if cctx.appliedParams.blockDelimiters == ZSTD_SequenceFormat_e::ZSTD_sf_noBlockDelimiters {
         return ERROR(ErrorCode::FrameParameterUnsupported);

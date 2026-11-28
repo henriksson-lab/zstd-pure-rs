@@ -1748,6 +1748,16 @@ fn resolve_compression_level(level: i32, ultra: bool, display_level: i32) -> i32
     }
 }
 
+/// Allocates a zeroed buffer of a size taken from frame headers, returning
+/// an error instead of aborting when the allocation cannot be made.
+fn zeroed_vec(len: usize) -> Result<Vec<u8>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| format!("cannot allocate {len} bytes for the decompressed output"))?;
+    v.resize(len, 0);
+    Ok(v)
+}
+
 fn decompressed_bound_for_format(src: &[u8], format: ZSTD_format_e) -> Result<usize, String> {
     let mut bound: u64 = 0;
     let mut cursor = src;
@@ -1835,7 +1845,7 @@ fn decompress_bytes(
     };
     let dst_size = decompressed_bound_for_format(src, format)?;
 
-    let mut dst = vec![0u8; dst_size.max(1)];
+    let mut dst = zeroed_vec(dst_size.max(1))?;
     let out = if magicless {
         // Magicless decode must route through a format-aware dctx.
         let mut dctx = ZSTD_createDCtx();

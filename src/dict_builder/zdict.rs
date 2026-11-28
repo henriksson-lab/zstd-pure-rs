@@ -544,8 +544,12 @@ fn ZDICT_initDictItem(d: &mut dictItem) {
 fn isIncluded(buffer: &[u8], in_off: usize, into_off: usize, length: usize) -> i32 {
     let mut u = 0;
     while u < length {
-        if buffer[in_off + u] != buffer[into_off + u] {
-            break;
+        // Rust: running past the end of the buffer counts as a mismatch.
+        // The guard band does not always stop the loop (samples can repeat
+        // it), and upstream then reads out of bounds.
+        match (buffer.get(in_off + u), buffer.get(into_off + u)) {
+            (Some(a), Some(b)) if a == b => {}
+            _ => break,
         }
         u += 1;
     }
@@ -1283,7 +1287,7 @@ pub fn ZDICT_finalizeDictionary(
             samplesBuffer,
             samplesSizes,
             nbSamples,
-            customDictContent,
+            &customDictContent[..dictContentSize],
             dictContentSize,
         );
         if ERR_isError(eSize) {

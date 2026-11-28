@@ -6718,9 +6718,31 @@ fn dctx_is_in_init_stage(dctx: &ZSTD_DCtx) -> bool {
 fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
     dctx.streamStage = ZSTD_dStreamStage::zdss_init;
     dctx.noForwardProgress = 0;
-    dctx.stream_regular_frame_started = false;
     dctx.oversizedDuration = 0;
+    // Upstream's next frame starts with `ZSTD_decompressBegin_usingDDict`:
+    // restore a persistent dictionary (or drop a used prefix) and the
+    // dictionary-free entropy state.
+    let _ = ZSTD_restoreStreamingDictAtFrameBoundary(dctx);
+    dctx.stream_regular_frame_started = false;
     ZSTD_DCtx_resetFrameState(dctx);
+    ZSTD_DCtx_resetFrameEntropyWithoutDict(dctx);
+}
+
+/// Rust-only helper: the entropy part of `ZSTD_decompressBegin` (repeat
+/// offsets, entropy flags, Huffman table header, default sequence tables)
+/// for a frame decoded without a dictionary. With a dictionary these come
+/// from `ZSTD_decompress_insertDictionary` instead.
+fn ZSTD_DCtx_resetFrameEntropyWithoutDict(dctx: &mut ZSTD_DCtx) {
+    if !dctx.stream_dict_source.is_empty() {
+        return;
+    }
+    dctx.hufTable[0] = crate::decompress::zstd_decompress_block::ZSTD_HUFFDTABLE_CAPACITY_LOG
+        * 0x01_00_00_01;
+    dctx.litEntropy = 0;
+    dctx.fseEntropy = 0;
+    dctx.dictID = 0;
+    dctx.ddict_rep = crate::common::zstd_internal::repStartValue;
+    crate::decompress::zstd_decompress_block::ZSTD_buildDefaultSeqTables(dctx);
 }
 
 /// Rust-only helper: clears the per-frame decoder state that upstream
@@ -8260,6 +8282,12 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
             }
             dctx.headerSize = headerSize;
             dctx.headerBuffer[..src.len()].copy_from_slice(src);
+            // Rust: `src` longer than the header means `expected` did not
+            // match the format (e.g. `ZSTD_d_format` switched to magicless
+            // after `ZSTD_decompressBegin`); upstream's size_t wraps.
+            if src.len() > headerSize {
+                return ERROR(ErrorCode::SrcSizeWrong);
+            }
             dctx.expected = headerSize - src.len();
             dctx.stage = ZSTD_dStage::ZSTDds_decodeFrameHeader;
             0
@@ -8980,6 +9008,9 @@ pub fn ZSTD_decompressStream(
                         return rc;
                     }
                     ZSTD_DCtx_resetFrameState(zds);
+                    // Without a dictionary, the previous frame's repeat
+                    // offsets and entropy tables must not carry over.
+                    ZSTD_DCtx_resetFrameEntropyWithoutDict(zds);
                 }
                 zds.streamStage = ZSTD_dStreamStage::zdss_loadHeader;
                 zds.lhSize = 0;

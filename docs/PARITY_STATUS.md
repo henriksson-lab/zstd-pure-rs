@@ -89,6 +89,32 @@ where upstream would keep referencing caller memory after a call:
   it and copies tables into a static context too small for them), and a
   failed reset leaves the context in the `created` stage so it cannot
   compress with tables that no longer match its parameters.
+- Public functions return an error where upstream asserts or reads out of
+  bounds on bad input:
+  - external sequences with an offset above `u32::MAX - 3`, a zero match
+    length with a non-zero offset, or two lengths over 16 bits in one
+    block (`ExternalSequencesInvalid`);
+  - invalid cParams in the size estimates and `ZSTD_compressBegin_advanced`
+    (`ParameterOutOfBound`);
+  - bufferless decoding calls after a failed block, and bufferless calls
+    mixed into a stream in progress (`SrcSizeWrong` / `StageWrong`);
+  - window sizes whose decoding buffer size overflows
+    (`FrameParameterWindowTooLarge`);
+  - COVER `k - d + 1 >= 2^29`, whose map would not fit the u32 hash;
+  - a dictionary size whose u32 cast wraps in `ZDICT_finalizeDictionary`
+    (`DictionaryCreationFailed`).
+- `ZSTD_d_format` no longer resets `expected` (upstream only stores the
+  format); a stream sets it per frame, as upstream's
+  `ZSTD_decompressBegin` does.
+- The trainer optimizers stop when `k` would overflow u32 (upstream wraps
+  to 0 and restarts the search). `ZSTD_estimateCCtxSize` /
+  `ZSTD_estimateCStreamSize` stop at the maximum level.
+- The row matcher's hashLog limit is applied in `ZSTD_resetCCtx_internal`
+  too, for parameters that skip `ZSTD_adjustCParams`
+  (`ZSTD_compressBegin_advanced`, `ZSTD_compress_advanced`).
+- A panic in a multi-threaded job is caught on the worker (native pool
+  and rayon), so the pool keeps its thread and the frame fails with an
+  error instead of hanging or aborting.
 
 ## Block-level decoding
 

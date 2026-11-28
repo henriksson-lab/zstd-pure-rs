@@ -2402,7 +2402,7 @@ fn run() -> Result<(), String> {
     let mut requested_level = if cli.max {
         ZSTD_maxCLevel()
     } else if let Some(fast) = cli.fast_level {
-        -(fast as i32)
+        -(fast.min(i32::MAX as u32) as i32) // i32::MIN has no negation
     } else {
         cli.level
     };

@@ -1513,6 +1513,18 @@ pub fn ZSTD_resetCCtx_internal(
         p.ldmEnable = ZSTD_resolveEnableLdm(p.ldmEnable, &p.cParams);
         p.ldmParams.enableLdm = p.ldmEnable;
         p.maxBlockSize = ZSTD_resolveMaxBlockSize(p.maxBlockSize);
+        // Rust: the row matcher's hashLog limit from
+        // `ZSTD_adjustCParams_internal`, for parameters that skipped it
+        // (`ZSTD_compressBegin_advanced`, `ZSTD_compress_advanced`).
+        // Upstream shifts by more than 32 bits there.
+        if crate::compress::match_state::ZSTD_rowMatchFinderUsed(
+            p.cParams.strategy,
+            p.useRowMatchFinder,
+        ) {
+            let rowLog = p.cParams.searchLog.clamp(4, 6);
+            let maxHashLog = 32 - crate::compress::zstd_lazy::ZSTD_ROW_HASH_TAG_BITS + rowLog;
+            p.cParams.hashLog = p.cParams.hashLog.min(maxHashLog);
+        }
     }
     if zc.appliedParams.ldmEnable == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
         // Adjust long distance matching parameters
@@ -3272,7 +3284,8 @@ pub(crate) fn ZSTD_CCtx_init_compressStream2(
         }
     }
     if endOp == ZSTD_EndDirective::ZSTD_e_end {
-        cctx.pledgedSrcSizePlusOne = inSize as u64 + 1; // auto-determine pledgedSrcSize
+        // auto-determine pledgedSrcSize (U64 wraps as upstream's does)
+        cctx.pledgedSrcSizePlusOne = (inSize as u64).wrapping_add(1);
     }
 
     {
@@ -4263,7 +4276,9 @@ pub fn ZSTD_adjustCParams_internal(
         let rowLog = cPar.searchLog.clamp(4, 6);
         let maxRowHashLog = 32 - crate::compress::zstd_lazy::ZSTD_ROW_HASH_TAG_BITS;
         let maxHashLog = maxRowHashLog + rowLog;
-        debug_assert!(cPar.hashLog >= rowLog);
+        // Upstream asserts `hashLog >= rowLog`; only invalid parameters
+        // (hashLog below ZSTD_HASHLOG_MIN) break it, and those are
+        // rejected by `ZSTD_checkCParams` before tables are built.
         if cPar.hashLog > maxHashLog {
             cPar.hashLog = maxHashLog;
         }
@@ -4283,14 +4298,15 @@ pub fn ZSTD_dictAndWindowLog(windowLog: u32, srcSize: u64, dictSize: u64) -> u32
     debug_assert!(windowLog <= max_wlog);
     let maxWindowSize: u64 = 1u64 << max_wlog;
     let windowSize: u64 = 1u64 << windowLog;
-    let dictAndWindowSize = dictSize + windowSize;
-    if windowSize >= dictSize + srcSize {
+    // U64 arithmetic wraps as upstream's does.
+    let dictAndWindowSize = dictSize.wrapping_add(windowSize);
+    if windowSize >= dictSize.wrapping_add(srcSize) {
         windowLog
     } else if dictAndWindowSize >= maxWindowSize {
         max_wlog
     } else {
         // highbit32((u32)(dictAndWindowSize - 1)) + 1
-        crate::common::bits::ZSTD_highbit32((dictAndWindowSize - 1) as u32) + 1
+        crate::common::bits::ZSTD_highbit32((dictAndWindowSize.wrapping_sub(1)) as u32) + 1
     }
 }
 
@@ -5548,6 +5564,11 @@ fn ZSTD_minStaticCCtxSize() -> usize {
 pub fn ZSTD_estimateCCtxSize_usingCParams(
     cParams: crate::compress::match_state::ZSTD_compressionParameters,
 ) -> usize {
+    // Rust: invalid parameters are an error (upstream asserts).
+    let rc = ZSTD_checkCParams(cParams);
+    if ERR_isError(rc) {
+        return rc;
+    }
     let params = ZSTD_makeCCtxParamsFromCParams(cParams);
     ZSTD_estimateCCtxSize_usingCCtxParams_internal(
         &cParams,
@@ -5583,7 +5604,9 @@ fn ZSTD_estimateCCtxSize_internal(compressionLevel: i32) -> usize {
 pub fn ZSTD_estimateCCtxSize(compressionLevel: i32) -> usize {
     let start = compressionLevel.min(1);
     let mut memBudget = 0usize;
-    for level in start..=compressionLevel {
+    // Rust: levels above the maximum use its parameters, so stop there
+    // (upstream's `level++` loop overflows for INT_MAX).
+    for level in start..=compressionLevel.min(ZSTD_MAX_CLEVEL) {
         let newMB = ZSTD_estimateCCtxSize_internal(level);
         if newMB > memBudget {
             memBudget = newMB;
@@ -5599,7 +5622,11 @@ pub fn ZSTD_estimateCStreamSize_usingCParams(
     cParams: crate::compress::match_state::ZSTD_compressionParameters,
 ) -> usize {
     use crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX;
-    ZSTD_estimateCCtxSize_usingCParams(cParams) + 2 * ZSTD_BLOCKSIZE_MAX
+    let cctxSize = ZSTD_estimateCCtxSize_usingCParams(cParams);
+    if ERR_isError(cctxSize) {
+        return cctxSize;
+    }
+    cctxSize + 2 * ZSTD_BLOCKSIZE_MAX
 }
 
 /// Port of `ZSTD_estimateCStreamSize_internal` (`zstd_compress.c:1872`).
@@ -5616,7 +5643,9 @@ fn ZSTD_estimateCStreamSize_internal(compressionLevel: i32) -> usize {
 pub fn ZSTD_estimateCStreamSize(compressionLevel: i32) -> usize {
     let start = compressionLevel.min(1);
     let mut memBudget = 0usize;
-    for level in start..=compressionLevel {
+    // Rust: levels above the maximum use its parameters, so stop there
+    // (upstream's `level++` loop overflows for INT_MAX).
+    for level in start..=compressionLevel.min(ZSTD_MAX_CLEVEL) {
         let newMB = ZSTD_estimateCStreamSize_internal(level);
         if newMB > memBudget {
             memBudget = newMB;
@@ -5960,7 +5989,7 @@ pub fn ZSTD_copyBlockSequences(
             if out.litLength != 0 {
                 repcodes.rep[(repcode - 1) as usize]
             } else if repcode == 3 {
-                repcodes.rep[0] - 1
+                repcodes.rep[0].wrapping_sub(1) // U32 wrap as upstream
             } else {
                 repcodes.rep[repcode as usize]
             }
@@ -6851,6 +6880,11 @@ pub fn ZSTD_estimateCDictSize_advanced(
     use crate::compress::huf_compress::HUF_WORKSPACE_SIZE;
     use crate::compress::match_state::ZSTD_resolveRowMatchFinderMode;
     use crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e;
+    // Rust: invalid parameters are an error (upstream asserts).
+    let rc = ZSTD_checkCParams(cParams);
+    if ERR_isError(rc) {
+        return rc;
+    }
     let useRowMatchFinder = ZSTD_resolveRowMatchFinderMode(
         crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_auto,
         &cParams,
@@ -6861,7 +6895,8 @@ pub fn ZSTD_estimateCDictSize_advanced(
     } else {
         dictSize
     };
-    core::mem::size_of::<ZSTD_CDict_s>() + HUF_WORKSPACE_SIZE + matchStateSize + owned_dict
+    (core::mem::size_of::<ZSTD_CDict_s>() + HUF_WORKSPACE_SIZE + matchStateSize)
+        .saturating_add(owned_dict)
 }
 
 /// Port of `ZSTD_estimateCDictSize`. Wrapper: picks cParams for
@@ -8664,7 +8699,7 @@ pub fn ZSTD_get1BlockSummary(seqs: &[ZSTD_Sequence]) -> BlockSummary {
             let mut litMatchLength = packed_lit_match_length(&seqs[n]);
             litMatchSize0 = litMatchSize0.wrapping_add(litMatchLength);
             if matchLengthHalfIsZero(litMatchLength) {
-                debug_assert_eq!(seqs[n].offset, 0);
+                // A non-zero offset here is rejected by `ZSTD_convertBlockSequences`.
                 found_terminator = true;
                 break;
             }
@@ -8673,7 +8708,7 @@ pub fn ZSTD_get1BlockSummary(seqs: &[ZSTD_Sequence]) -> BlockSummary {
             litMatchSize1 = litMatchSize1.wrapping_add(litMatchLength);
             if matchLengthHalfIsZero(litMatchLength) {
                 n += 1;
-                debug_assert_eq!(seqs[n].offset, 0);
+                // A non-zero offset here is rejected by `ZSTD_convertBlockSequences`.
                 found_terminator = true;
                 break;
             }
@@ -8682,7 +8717,7 @@ pub fn ZSTD_get1BlockSummary(seqs: &[ZSTD_Sequence]) -> BlockSummary {
             litMatchSize2 = litMatchSize2.wrapping_add(litMatchLength);
             if matchLengthHalfIsZero(litMatchLength) {
                 n += 2;
-                debug_assert_eq!(seqs[n].offset, 0);
+                // A non-zero offset here is rejected by `ZSTD_convertBlockSequences`.
                 found_terminator = true;
                 break;
             }
@@ -8691,7 +8726,7 @@ pub fn ZSTD_get1BlockSummary(seqs: &[ZSTD_Sequence]) -> BlockSummary {
             litMatchSize3 = litMatchSize3.wrapping_add(litMatchLength);
             if matchLengthHalfIsZero(litMatchLength) {
                 n += 3;
-                debug_assert_eq!(seqs[n].offset, 0);
+                // A non-zero offset here is rejected by `ZSTD_convertBlockSequences`.
                 found_terminator = true;
                 break;
             }
@@ -8704,7 +8739,7 @@ pub fn ZSTD_get1BlockSummary(seqs: &[ZSTD_Sequence]) -> BlockSummary {
         let litMatchLength = packed_lit_match_length(&seqs[n]);
         litMatchSize0 = litMatchSize0.wrapping_add(litMatchLength);
         if matchLengthHalfIsZero(litMatchLength) {
-            debug_assert_eq!(seqs[n].offset, 0);
+            // A non-zero offset here is rejected by `ZSTD_convertBlockSequences`.
             found_terminator = true;
             break;
         }
@@ -9095,13 +9130,21 @@ pub fn ZSTD_convertBlockSequences(
 
     let mut updatedRepcodes = Repcodes_t { rep: cctx.prev_rep };
 
+    // Rust: upstream asserts the rest of this (offsets that fit, at most
+    // one length beyond the 16-bit fields per block); Rust reports it.
+    let mut nbLongLengths = 0usize;
     for seq in &inSeqs[..nbSequences - 1] {
         if seq.matchLength != 0 && seq.offset == 0 {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
-        if seq.matchLength != 0 && seq.matchLength < MINMATCH {
+        if seq.matchLength < MINMATCH || !ZSTD_externalOffsetFits(seq.offset) {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
+        nbLongLengths += (seq.matchLength > 65535 + MINMATCH) as usize;
+        nbLongLengths += (seq.litLength > 65535) as usize;
+    }
+    if nbLongLengths > 1 {
+        return ERROR(ErrorCode::ExternalSequencesInvalid);
     }
 
     if !repcodeResolution {
@@ -9194,7 +9237,10 @@ fn ZSTD_transferSequences_wBlockDelim(
         if matchLength != 0 && inSeqs[idx].offset == 0 {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
-        if matchLength != 0 && matchLength < MINMATCH as usize {
+        // Rust: a zero match length with a non-zero offset is neither a
+        // sequence nor a delimiter (upstream asserts `matchLength >=
+        // MINMATCH` in `ZSTD_storeSeq`).
+        if matchLength < MINMATCH as usize || !ZSTD_externalOffsetFits(inSeqs[idx].offset) {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
         let offBase = if externalRepSearch == ZSTD_ParamSwitch_e::ZSTD_ps_disable {
@@ -9357,6 +9403,9 @@ fn ZSTD_transferSequences_noDelim(
         }
 
         if matchLength != 0 && rawOffset == 0 {
+            return ERROR(ErrorCode::ExternalSequencesInvalid);
+        }
+        if !ZSTD_externalOffsetFits(rawOffset) {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
         if matchLength == 0 {
@@ -9632,7 +9681,9 @@ pub fn ZSTD_mergeBlockDelimiters(sequences: &mut [ZSTD_Sequence]) -> usize {
         if sequences[input].offset == 0 && sequences[input].matchLength == 0 {
             if input != seqsSize - 1 {
                 let carry = sequences[input].litLength;
-                sequences[input + 1].litLength += carry;
+                // U32 wraps as upstream's does.
+                sequences[input + 1].litLength =
+                    sequences[input + 1].litLength.wrapping_add(carry);
             }
         } else {
             sequences[out] = sequences[input];
@@ -9853,6 +9904,14 @@ pub fn ZSTD_validateSequence(
     0
 }
 
+/// Rust-only: whether an external sequence's raw offset can be encoded.
+/// `OFFSET_TO_OFFBASE` adds `ZSTD_REP_NUM`, so larger offsets wrap into
+/// the repcode range (upstream then indexes `rep` out of bounds).
+#[inline]
+fn ZSTD_externalOffsetFits(offset: u32) -> bool {
+    offset <= u32::MAX - crate::decompress::zstd_decompress_block::ZSTD_REP_NUM as u32
+}
+
 /// Port of `ZSTD_finalizeOffBase`. Given a raw offset value, the
 /// current repcode history, and the litLength-zero flag, returns the
 /// offBase sumtype code to store — collapsing to `REPCODE1/2/3` when
@@ -9895,8 +9954,15 @@ pub fn ZSTD_sequenceBound(srcSize: usize) -> usize {
 /// and the streaming path doesn't buffer past `endStream`, so this
 /// returns 0 — upstream does the same on non-MT builds.
 #[inline]
-pub fn ZSTD_toFlushNow(_cctx: &ZSTD_CCtx) -> usize {
-    0
+pub fn ZSTD_toFlushNow(cctx: &ZSTD_CCtx) -> usize {
+    #[cfg(feature = "mt")]
+    if cctx.appliedParams.nbWorkers > 0 {
+        if let Some(mtctx) = cctx.mtctx.as_ref() {
+            return crate::compress::zstdmt_compress::ZSTDMT_toFlushNow(mtctx);
+        }
+    }
+    let _ = cctx;
+    0 // over-simplification; could also check if context is currently running in optimal mode
 }
 
 /// Port of `ZSTD_CCtx_params`. Cut-down version exposing the public
@@ -10207,9 +10273,9 @@ pub fn ZSTD_CCtxParams_init_internal(
     zstdParams: &ZSTD_parameters,
     compressionLevel: i32,
 ) {
-    debug_assert!(!crate::common::error::ERR_isError(ZSTD_checkCParams(
-        zstdParams.cParams
-    )));
+    // Upstream asserts valid cParams here; callers that take them from the
+    // public API (`ZSTD_compressBegin_advanced`, the estimates) check
+    // them themselves and return the error.
     use crate::compress::match_state::{
         ZSTD_resolveBlockSplitterMode, ZSTD_resolveEnableLdm, ZSTD_resolveExternalRepcodeSearch,
         ZSTD_resolveExternalSequenceValidation, ZSTD_resolveMaxBlockSize,

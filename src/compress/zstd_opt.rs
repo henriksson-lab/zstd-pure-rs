@@ -1136,7 +1136,10 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     let lastR = (ZSTD_REP_NUM as u32).wrapping_add(ll0);
     for repCode in ll0..lastR {
         let repOffset = if repCode == ZSTD_REP_NUM as u32 {
-            rep[0] - 1
+            // U32 wrap as upstream: rep[0] is 0 after
+            // `ZSTD_invalidateRepCodes` (MT jobs); the range checks below
+            // then discard it.
+            rep[0].wrapping_sub(1)
         } else {
             rep[repCode as usize]
         };

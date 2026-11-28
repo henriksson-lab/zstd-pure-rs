@@ -233,7 +233,12 @@ fn ZDICT_analyzeEntropy(
     let mut hufTable = vec![0 as HUF_CElt; 257];
     let mut offcodeCount = [0u32; OFFCODE_MAX as usize + 1];
     let mut offcodeNCount = [0i16; OFFCODE_MAX as usize + 1];
-    let offcodeMax = ZSTD_highbit32((dictBufferSize + 128 * 1024) as u32);
+    // Rust: a size whose u32 cast wraps (upstream truncates, and can pass 0
+    // to highbit32) is "too large dictionary" below.
+    let offcodeMax = match u32::try_from(dictBufferSize + 128 * 1024) {
+        Ok(v) => ZSTD_highbit32(v),
+        Err(_) => u32::MAX,
+    };
     let mut matchLengthCount = [0u32; MaxML as usize + 1];
     let mut matchLengthNCount = [0i16; MaxML as usize + 1];
     let mut litLengthCount = [0u32; MaxLL as usize + 1];

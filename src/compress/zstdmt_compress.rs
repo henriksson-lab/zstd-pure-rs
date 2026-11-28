@@ -1089,7 +1089,14 @@ fn ZSTDMT_spawnCompressionJob(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
     let queued_ptr = Box::into_raw(queued) as *mut core::ffi::c_void;
     if let Some(pool) = mtctx.rayonThreadPoolRef.as_ref() {
         let queued_addr = queued_ptr as usize;
-        pool.spawn(move || ZSTDMT_runQueuedJob(queued_addr as *mut core::ffi::c_void));
+        // A panic escaping a rayon `spawn` aborts the process; contain it
+        // so the job reports a failure (its completion sender is dropped
+        // while unwinding) like it does on the native pool.
+        pool.spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                ZSTDMT_runQueuedJob(queued_addr as *mut core::ffi::c_void)
+            }));
+        });
     } else {
         POOL_add(pool.expect("pool checked above"), ZSTDMT_runQueuedJob, queued_ptr);
     }

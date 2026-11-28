@@ -6996,7 +6996,8 @@ pub fn ZSTD_DCtx_setParameter(dctx: &mut ZSTD_DCtx, param: ZSTD_dParameter, valu
                 }
                 _ => ZSTD_format_e::ZSTD_f_zstd1,
             };
-            dctx.expected = ZSTD_startingInputLength(dctx.format);
+            // `expected` is set by `ZSTD_decompressBegin`, as upstream;
+            // resetting it here broke a bufferless frame in progress.
             0
         }
         ZSTD_dParameter::ZSTD_d_forceIgnoreChecksum => {
@@ -7166,7 +7167,12 @@ pub fn ZSTD_estimateDStreamSize(windowSize: usize) -> usize {
     let blockSize = windowSize.min(ZSTD_BLOCKSIZE_MAX);
     let inBuffSize = blockSize;
     let outBuffSize = ZSTD_decodingBufferSize_min(windowSize as u64, ZSTD_CONTENTSIZE_UNKNOWN);
-    ZSTD_estimateDCtxSize() + inBuffSize + outBuffSize
+    if crate::common::error::ERR_isError(outBuffSize) {
+        return outBuffSize;
+    }
+    ZSTD_estimateDCtxSize()
+        .saturating_add(inBuffSize)
+        .saturating_add(outBuffSize)
 }
 
 /// Port of `ZSTD_estimateDStreamSize_fromFrame`. Parses the frame
@@ -7953,7 +7959,13 @@ pub fn ZSTD_decodingBufferSize_internal(
     let blockSize = windowSize
         .min(ZSTD_BLOCKSIZE_MAX as u64)
         .min(blockSizeMax as u64) as usize;
-    let neededRBSize: u64 = windowSize + (blockSize as u64) * 2 + (WILDCOPY_OVERLENGTH as u64) * 2;
+    // Rust: overflow is "window too large" (upstream's u64 sum wraps to a
+    // small, wrong size).
+    let Some(neededRBSize) =
+        windowSize.checked_add((blockSize as u64) * 2 + (WILDCOPY_OVERLENGTH as u64) * 2)
+    else {
+        return ERROR(ErrorCode::FrameParameterWindowTooLarge);
+    };
     let neededSize = frameContentSize.min(neededRBSize);
     let minRBSize = neededSize as usize;
     if minRBSize as u64 != neededSize {
@@ -8097,6 +8109,18 @@ pub fn ZSTD_nextSrcSizeToDecompressWithInputSize(dctx: &ZSTD_DCtx, inputSize: us
     inputSize.clamp(1, dctx.expected)
 }
 
+/// Rust-only: a block stage with nothing left to read. A block that
+/// decodes moves on to the next stage, so this state only follows a
+/// failed block; upstream then reads past `src` (`*src` for RLE) or wraps
+/// `expected`, and Rust's `clamp(1, 0)` would panic. Callers reject it.
+#[inline]
+fn ZSTD_blockStageAfterError(dctx: &ZSTD_DCtx) -> bool {
+    matches!(
+        dctx.stage,
+        ZSTD_dStage::ZSTDds_decompressBlock | ZSTD_dStage::ZSTDds_decompressLastBlock
+    ) && dctx.expected == 0
+}
+
 /// Port of `ZSTD_isSkipFrame`.
 #[inline]
 pub fn ZSTD_isSkipFrame(dctx: &ZSTD_DCtx) -> i32 {
@@ -8199,6 +8223,9 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
         ZSTD_getcBlockSize,
     };
 
+    if ZSTD_blockStageAfterError(dctx) {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    }
     let expected_src_size = if matches!(
         dctx.stage,
         ZSTD_dStage::ZSTDds_decompressBlock | ZSTD_dStage::ZSTDds_decompressLastBlock
@@ -8444,6 +8471,9 @@ pub fn ZSTD_decompressContinue_into_history<'a>(
         return Ok(&[]);
     }
 
+    if ZSTD_blockStageAfterError(dctx) {
+        return Err(ERROR(ErrorCode::SrcSizeWrong));
+    }
     let expected_src_size = if dctx.bType == blockType_e::bt_raw {
         src.len().clamp(1, dctx.expected)
     } else {
@@ -8594,6 +8624,9 @@ pub fn ZSTD_decompressContinue_into_prefix(
         return Err(ERROR(ErrorCode::StageWrong));
     }
 
+    if ZSTD_blockStageAfterError(dctx) {
+        return Err(ERROR(ErrorCode::SrcSizeWrong));
+    }
     let expected_src_size = if dctx.bType == blockType_e::bt_raw {
         src.len().clamp(1, dctx.expected)
     } else {
@@ -9055,6 +9088,12 @@ pub fn ZSTD_decompressStream(
                 let header = zds.headerBuffer;
                 let lhSize = zds.lhSize;
                 let first = ZSTD_startingInputLength(zds.format);
+                // Upstream's `ZSTD_decompressBegin_usingDDict` here sets
+                // `expected` for the current format (`ZSTD_d_format` may
+                // have changed since the context was created or reset).
+                if zds.stage == ZSTD_dStage::ZSTDds_getFrameHeaderSize {
+                    zds.expected = first;
+                }
                 let rc = ZSTD_decompressContinue(zds, &mut [], &header[..first]);
                 if ERR_isError(rc) {
                     return rc;
@@ -9141,13 +9180,21 @@ pub fn ZSTD_decompressStream(
 
             ZSTD_dStreamStage::zdss_load => {
                 let neededInSize = ZSTD_nextSrcSizeToDecompress(zds);
-                let toLoad = neededInSize - zds.inPos;
+                // Rust: bufferless calls (`ZSTD_decompressBegin*`,
+                // `ZSTD_decompressContinue`) interleaved with streaming can
+                // shrink `neededInSize` below what is already loaded;
+                // upstream wraps `toLoad` and copies past `inBuff`.
+                let Some(toLoad) = neededInSize.checked_sub(zds.inPos) else {
+                    return ERROR(ErrorCode::StageWrong);
+                };
                 let isSkipFrame = ZSTD_isSkipFrame(zds) != 0;
                 let loadedSize;
                 if isSkipFrame {
                     loadedSize = toLoad.min(iend - ip);
                 } else {
-                    if toLoad > zds.stream_in_buffer.len() - zds.inPos {
+                    if zds.inPos > zds.stream_in_buffer.len()
+                        || toLoad > zds.stream_in_buffer.len() - zds.inPos
+                    {
                         return ERROR(ErrorCode::CorruptionDetected);
                     }
                     let inPos = zds.inPos;
@@ -9182,6 +9229,12 @@ pub fn ZSTD_decompressStream(
             }
 
             ZSTD_dStreamStage::zdss_flush => {
+                // Rust: `ZSTD_decompressBegin*` / `ZSTD_decompressBlock`
+                // called mid-stream can drop the history this range points
+                // into (upstream would read stale or freed memory).
+                if zds.outStart > zds.outEnd || zds.outEnd > zds.historyBuffer.len() {
+                    return ERROR(ErrorCode::StageWrong);
+                }
                 let toFlushSize = zds.outEnd - zds.outStart;
                 let flushedSize = ZSTD_limitCopy(
                     &mut output[op..oend],
@@ -9244,7 +9297,12 @@ pub fn ZSTD_decompressStream(
         }
         if zds.hostageByte == 0 {
             // output not fully flushed; keep last byte as hostage; will be
-            // released when all output is flushed
+            // released when all output is flushed. Upstream notes pos > 0
+            // here; only mixing in bufferless calls after an error breaks
+            // that, and Rust reports it instead of wrapping `pos`.
+            if *input_pos == 0 {
+                return ERROR(ErrorCode::StageWrong);
+            }
             *input_pos -= 1;
             zds.hostageByte = 1;
         }

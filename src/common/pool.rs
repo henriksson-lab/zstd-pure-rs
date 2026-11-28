@@ -76,7 +76,15 @@ fn pool_thread(shared: Arc<Shared>) {
             task
         };
 
-        (task.job)(task.opaque as *mut core::ffi::c_void);
+        // A panicking job must not take the worker (and its `active_jobs`
+        // slot) with it, or later `POOL_add` calls wait forever. The job's
+        // own completion channel is dropped while unwinding, so its owner
+        // sees the failure.
+        let job = task.job;
+        let opaque = task.opaque;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            job(opaque as *mut core::ffi::c_void)
+        }));
 
         let mut state = shared.state.lock().expect("pool mutex");
         state.active_jobs = state.active_jobs.saturating_sub(1);

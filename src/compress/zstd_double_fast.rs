@@ -624,11 +624,8 @@ pub fn ZSTD_compressBlock_doubleFast_dictMatchState_generic(
     let dictAndPrefixLength = istartIndex
         .wrapping_sub(prefixLowestIndex)
         .wrapping_add(dictEndIndex.wrapping_sub(dictStartIndex));
-    let maxDistance = if cParams.windowLog >= 31 {
-        u32::MAX
-    } else {
-        1u32 << cParams.windowLog
-    };
+    // Upstream: `1U << cParams->windowLog` (windowLog ≤ 31).
+    let maxDistance = 1u32 << cParams.windowLog.min(31);
 
     debug_assert!(ms.window.dictLimit.wrapping_add(maxDistance) >= endIndex);
     if ZSTD_window_hasExtDict(&ms.window) {

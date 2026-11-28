@@ -153,12 +153,13 @@ pub mod fastcover_c {
                 activeSegment.score += freqs[idx];
             }
             activeSegment.end += 1;
-            segmentFreqs[idx] += 1;
+            // U16 counters wrap as upstream's do (> 65535 hits in one window).
+            segmentFreqs[idx] = segmentFreqs[idx].wrapping_add(1);
             if activeSegment.end - activeSegment.begin == dmersInK + 1 {
                 let delIndex = unsafe {
                     FASTCOVER_hashPtrToIndex(ctx.samples.add(activeSegment.begin as usize), f, d)
                 };
-                segmentFreqs[delIndex] -= 1;
+                segmentFreqs[delIndex] = segmentFreqs[delIndex].wrapping_sub(1);
                 if segmentFreqs[delIndex] == 0 {
                     activeSegment.score -= freqs[delIndex];
                 }
@@ -174,7 +175,7 @@ pub mod fastcover_c {
             let delIndex = unsafe {
                 FASTCOVER_hashPtrToIndex(ctx.samples.add(activeSegment.begin as usize), f, d)
             };
-            segmentFreqs[delIndex] -= 1;
+            segmentFreqs[delIndex] = segmentFreqs[delIndex].wrapping_sub(1);
             activeSegment.begin += 1;
         }
 
@@ -703,12 +704,20 @@ pub mod fastcover_c {
                 p.shrinkDict = shrinkDict;
                 p.zParams.notificationLevel = ctx.displayLevel as u32;
                 if FASTCOVER_checkParameters(p, dictBufferCapacity, ctx.f, accel) == 0 {
-                    k += kStepSize;
+                    // Rust: stop at u32 overflow (upstream's U32 wraps and restarts from 0).
+                k = match k.checked_add(kStepSize) {
+                    Some(next) => next,
+                    None => break,
+                };
                     continue;
                 }
                 COVER_best_start(&mut best);
                 FASTCOVER_tryParameters(&ctx, &mut best, dictBufferCapacity, p);
-                k += kStepSize;
+                // Rust: stop at u32 overflow (upstream's U32 wraps and restarts from 0).
+                k = match k.checked_add(kStepSize) {
+                    Some(next) => next,
+                    None => break,
+                };
             }
             COVER_best_wait(&best);
             FASTCOVER_ctx_destroy(&mut ctx);

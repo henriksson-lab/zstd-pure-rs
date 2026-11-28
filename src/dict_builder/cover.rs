@@ -87,6 +87,9 @@ pub fn COVER_map_clear(map: &mut COVER_map_t) {
 
 /// Port of `COVER_map_init`. Returns 1 on success, 0 on failure.
 pub fn COVER_map_init(map: &mut COVER_map_t, size: u32) -> i32 {
+    if size == 0 || size >= COVER_MAP_MAX_SIZE {
+        return 0;
+    }
     map.sizeLog = ZSTD_highbit32(size) + 2;
     map.size = 1u32 << map.sizeLog;
     map.sizeMask = map.size - 1;
@@ -480,8 +483,16 @@ fn COVER_checkParameters(parameters: ZDICT_cover_params_t, maxDictSize: usize) -
     if parameters.splitPoint <= 0.0 || parameters.splitPoint > 1.0 {
         return 0;
     }
+    // Rust: the active-dmer map holds 4 << highbit(k - d + 1) slots, which
+    // must fit the u32 hash (upstream shifts by 32 or more past this).
+    if parameters.k - parameters.d + 1 >= COVER_MAP_MAX_SIZE {
+        return 0;
+    }
     1
 }
+
+/// Rust-only bound on `COVER_map_init`'s `size` (sizeLog ≤ 31).
+const COVER_MAP_MAX_SIZE: u32 = 1 << 29;
 
 /// Port of `COVER_ctx_destroy`.
 fn COVER_ctx_destroy(ctx: &mut COVER_ctx_t) {
@@ -603,7 +614,7 @@ pub fn COVER_computeEpochs(
     k: u32,
     passes: u32,
 ) -> COVER_epoch_info_t {
-    let minEpochSize = k * 10;
+    let minEpochSize = k.wrapping_mul(10); // upstream U32 arithmetic
     let mut epochs = COVER_epoch_info_t { num: 0, size: 0 };
     epochs.num = core::cmp::max(1, maxDictSize / k / passes);
     epochs.size = nbDmers / epochs.num;
@@ -1187,12 +1198,20 @@ pub fn ZDICT_optimizeTrainFromBuffer_cover(
             p.shrinkDict = shrinkDict;
             p.zParams.notificationLevel = ctx.displayLevel as u32;
             if COVER_checkParameters(p, dictBufferCapacity) == 0 {
-                k += kStepSize;
+                // Rust: stop at u32 overflow (upstream's U32 wraps and restarts from 0).
+                k = match k.checked_add(kStepSize) {
+                    Some(next) => next,
+                    None => break,
+                };
                 continue;
             }
             COVER_best_start(&mut best);
             COVER_tryParameters(&ctx, &mut best, dictBufferCapacity, p);
-            k += kStepSize;
+            // Rust: stop at u32 overflow (upstream's U32 wraps and restarts from 0).
+                k = match k.checked_add(kStepSize) {
+                    Some(next) => next,
+                    None => break,
+                };
         }
         COVER_best_wait(&best);
         COVER_ctx_destroy(&mut ctx);

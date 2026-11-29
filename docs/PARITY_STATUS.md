@@ -137,6 +137,13 @@ memory, the copies make Rust's output differ (it stays decodable):
   it and copies tables into a static context too small for them), and a
   failed reset leaves the context in the `created` stage so it cannot
   compress with tables that no longer match its parameters.
+- Allocations sized by parameters (match-finder and LDM tables of a context
+  or CDict, the streaming buffers, the multi-threaded round buffer and LDM
+  state) fail with `memory_allocation` as upstream's `malloc` failure does,
+  instead of aborting. A context whose reset fails this way is left in the
+  `created` stage (upstream has freed its workspace and would keep
+  compressing a bufferless frame into it). Other Rust allocations (e.g.
+  multi-threaded job buffers, dictionary copies) still abort on failure.
 - Public functions return an error where upstream asserts or reads out of
   bounds on bad input:
   - external sequences with an offset above `u32::MAX - 3`, a zero match

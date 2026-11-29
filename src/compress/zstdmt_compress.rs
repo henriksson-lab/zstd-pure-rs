@@ -594,7 +594,9 @@ pub fn ZSTDMT_serialState_reset(
     if params.ldmParams.enableLdm == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
         ZSTD_ldm_adjustParameters(&mut params.ldmParams, &params.cParams);
         ZSTDMT_setNbSeq(seqPool, ZSTD_ldm_getMaxNbSeq(params.ldmParams, jobSize));
-        let mut state = ldmState_t::new(&params.ldmParams);
+        let Some(mut state) = ldmState_t::try_new(&params.ldmParams) else {
+            return 1;
+        };
         // Reset the window
         crate::compress::match_state::ZSTD_window_init(&mut state.window);
         // Update window state and fill hash table with dict
@@ -1779,7 +1781,15 @@ pub fn ZSTDMT_initCStream_internal(
     let sectionsSize = mtctx.targetSectionSize.saturating_mul(nbWorkers);
     let roundBuffCapacity = windowSize.max(sectionsSize).saturating_add(slackSize);
     if mtctx.roundBuff.capacity < roundBuffCapacity {
-        mtctx.roundBuff.buffer = Buffer::from_vec(vec![0; roundBuffCapacity]);
+        // Upstream returns memory_allocation when this malloc fails.
+        let mut buffer = Vec::new();
+        if buffer.try_reserve_exact(roundBuffCapacity).is_err() {
+            mtctx.roundBuff.buffer = Buffer::default();
+            mtctx.roundBuff.capacity = 0;
+            return crate::common::error::ERROR(crate::common::error::ErrorCode::MemoryAllocation);
+        }
+        buffer.resize(roundBuffCapacity, 0);
+        mtctx.roundBuff.buffer = Buffer::from_vec(buffer);
         mtctx.roundBuff.capacity = roundBuffCapacity;
     }
     mtctx.jobReady = 0;

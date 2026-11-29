@@ -1608,6 +1608,15 @@ pub fn ZSTD_resetCCtx_internal(
         zc.stage = ZSTD_compressionStage_e::ZSTDcs_created;
         return ERROR(ErrorCode::MemoryAllocation);
     }
+    // Rust: upstream allocates one workspace and fails with
+    // memory_allocation when that malloc fails; reserve the buffers here so
+    // a failed allocation returns the same error instead of aborting.
+    if !ZSTD_reserve_buffer(&mut zc.inBuff, buffInSize)
+        || !ZSTD_reserve_buffer(&mut zc.outBuff, buffOutSize)
+    {
+        zc.stage = ZSTD_compressionStage_e::ZSTDcs_created;
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
     // Rust: tables are `Vec`s; a table whose size changes is reallocated,
     // which upstream does by resizing the workspace and resetting indexes.
     if let Some(ms) = zc.ms.as_ref() {
@@ -1619,7 +1628,7 @@ pub fn ZSTD_resetCCtx_internal(
     // init params
     let ms = zc
         .ms
-        .get_or_insert_with(|| crate::compress::match_state::ZSTD_MatchState_t::new(params.cParams));
+        .get_or_insert_with(|| crate::compress::match_state::ZSTD_MatchState_t::without_tables(params.cParams));
     ms.cParams = params.cParams;
     ms.prefetchCDictTables = params.prefetchCDictTables == ZSTD_ParamSwitch_e::ZSTD_ps_enable;
     zc.pledgedSrcSizePlusOne = pledgedSrcSize.wrapping_add(1);
@@ -1646,6 +1655,7 @@ pub fn ZSTD_resetCCtx_internal(
         ZSTD_resetTarget_e::ZSTD_resetTarget_CCtx,
     );
     if ERR_isError(rc) {
+        zc.stage = ZSTD_compressionStage_e::ZSTDcs_created;
         return rc;
     }
     // Rust: a reset window no longer references any memory.
@@ -1677,7 +1687,11 @@ pub fn ZSTD_resetCCtx_internal(
                 ldmState.bucketOffsets.fill(0);
             }
             _ => {
-                zc.ldmState = Some(crate::compress::zstd_ldm::ldmState_t::new(&params.ldmParams));
+                let Some(state) = crate::compress::zstd_ldm::ldmState_t::try_new(&params.ldmParams) else {
+                    zc.stage = ZSTD_compressionStage_e::ZSTDcs_created;
+                    return ERROR(ErrorCode::MemoryAllocation);
+                };
+                zc.ldmState = Some(state);
             }
         }
         if let Some(ldmState) = zc.ldmState.as_mut() {
@@ -6551,6 +6565,12 @@ pub enum ZSTD_resetTarget_e {
     ZSTD_resetTarget_CCtx = 1,
 }
 
+/// Rust-only: makes room for `size` elements without aborting when the
+/// allocation fails (upstream's workspace malloc returns NULL instead).
+fn ZSTD_reserve_buffer<T>(buffer: &mut Vec<T>, size: usize) -> bool {
+    buffer.try_reserve_exact(size.saturating_sub(buffer.len())).is_ok()
+}
+
 /// Port of `ZSTD_reset_matchState` (`zstd_compress.c:2011`).
 /// Re-sizes and clears the match-state tables for a fresh CCtx or
 /// CDict initialization while preserving the Rust port's owned-`Vec`
@@ -6588,6 +6608,16 @@ pub fn ZSTD_reset_matchState(
         0
     };
     let tagTableSize = if useRow { hashSize } else { 0 };
+
+    // Rust: the tables are separate `Vec`s; fail as upstream's workspace
+    // allocation does before changing any state.
+    if !ZSTD_reserve_buffer(&mut ms.hashTable, hashSize)
+        || !ZSTD_reserve_buffer(&mut ms.chainTable, chainSize)
+        || !ZSTD_reserve_buffer(&mut ms.hashTable3, hash3Size)
+        || !ZSTD_reserve_buffer(&mut ms.tagTable, tagTableSize)
+    {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
 
     if forceResetIndex == ZSTD_indexResetPolicy_e::ZSTDirp_reset {
         ZSTD_window_init(&mut ms.window);
@@ -6918,7 +6948,7 @@ pub fn ZSTD_createCDict_advanced_internal(
             rep: ZSTD_REP_START_VALUE,
             dedicatedDictSearch: _enableDedicatedDictSearch,
             matchState: {
-                let mut ms = crate::compress::match_state::ZSTD_MatchState_t::new(cParams);
+                let mut ms = crate::compress::match_state::ZSTD_MatchState_t::without_tables(cParams);
                 ms.dedicatedDictSearch = _enableDedicatedDictSearch as u32;
                 std::sync::Arc::new(ms)
             },
@@ -11369,7 +11399,7 @@ pub fn ZSTD_initStaticCDict<'a>(
                 dedicatedDictSearch: params.enableDedicatedDictSearch,
                 matchState: {
                     let mut ms =
-                        crate::compress::match_state::ZSTD_MatchState_t::new(params.cParams);
+                        crate::compress::match_state::ZSTD_MatchState_t::without_tables(params.cParams);
                     ms.dedicatedDictSearch = params.enableDedicatedDictSearch as u32;
                     std::sync::Arc::new(ms)
                 },

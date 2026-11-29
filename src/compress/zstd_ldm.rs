@@ -100,19 +100,29 @@ pub struct ldmState_t {
 }
 
 impl ldmState_t {
-    /// Allocate the LDM state tables according to `params`. Caller must
-    /// have already resolved `params` through `ZSTD_ldm_adjustParameters`.
+    #[cfg(test)]
     pub fn new(params: &ldmParams_t) -> Self {
-        let hSize = 1usize << params.hashLog;
-        let bucketSize = 1usize << (params.hashLog - params.bucketSizeLog);
-        Self {
+        Self::try_new(params).expect("allocate LDM tables")
+    }
+
+    /// Allocates tables for parameters resolved by `ZSTD_ldm_adjustParameters`.
+    pub(crate) fn try_new(params: &ldmParams_t) -> Option<Self> {
+        let hash_size = 1usize << params.hashLog;
+        let bucket_count = 1usize << (params.hashLog - params.bucketSizeLog);
+        let mut hash_table = Vec::new();
+        let mut bucket_offsets = Vec::new();
+        hash_table.try_reserve_exact(hash_size).ok()?;
+        bucket_offsets.try_reserve_exact(bucket_count).ok()?;
+        hash_table.resize(hash_size, ldmEntry_t::default());
+        bucket_offsets.resize(bucket_count, 0);
+        Some(Self {
             window: ZSTD_window_t::default(),
-            hashTable: vec![ldmEntry_t::default(); hSize],
+            hashTable: hash_table,
             loadedDictEnd: 0,
-            bucketOffsets: vec![0u8; bucketSize],
+            bucketOffsets: bucket_offsets,
             splitIndices: [0usize; LDM_BATCH_SIZE],
             matchCandidates: [ldmMatchCandidate_t::default(); LDM_BATCH_SIZE],
-        }
+        })
     }
 }
 

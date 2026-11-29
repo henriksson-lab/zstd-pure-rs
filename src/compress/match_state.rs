@@ -939,7 +939,13 @@ impl ZSTD_MatchState_t {
     /// are sized from `cParams.hashLog`; chain / tag tables stay empty
     /// until the matcher actually needs them.
     pub fn new(cParams: ZSTD_compressionParameters) -> Self {
-        let hashSize = 1usize << cParams.hashLog;
+        let mut state = Self::without_tables(cParams);
+        state.hashTable.resize(1usize << cParams.hashLog, 0);
+        state
+    }
+
+    /// Creates a state whose tables are allocated by the fallible reset path.
+    pub(crate) fn without_tables(cParams: ZSTD_compressionParameters) -> Self {
         Self {
             window: ZSTD_window_t {
                 base_offset: ZSTD_WINDOW_START_INDEX,
@@ -959,7 +965,7 @@ impl ZSTD_MatchState_t {
             loadedDictEnd: 0,
             forceNonContiguous: false,
             nextToUpdate: ZSTD_WINDOW_START_INDEX,
-            hashTable: vec![0u32; hashSize],
+            hashTable: Vec::new(),
             hashTable3: Vec::new(),
             hashLog3: 0,
             rowHashLog: 0,

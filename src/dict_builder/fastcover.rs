@@ -318,7 +318,11 @@ pub mod fastcover_c {
         }
 
         /* Initialize frequency array of size 2^f */
-        ctx.freqs = vec![0u32; 1usize << f];
+        let frequency_count = 1usize << f;
+        if ctx.freqs.try_reserve_exact(frequency_count).is_err() {
+            return ERROR(ErrorCode::MemoryAllocation);
+        }
+        ctx.freqs.resize(frequency_count, 0);
 
         /* Compute frequencies. `freqs` aliases `ctx.freqs` in C; move it out so
          * `&ctx` + `&mut freqs` don't conflict, then put it back. */
@@ -488,7 +492,12 @@ pub mod fastcover_c {
         }
         COVER_warnOnSmallCorpus(dictBufferCapacity, ctx.nbDmers, displayLevel);
         /* Build the dictionary */
-        let mut segmentFreqs = vec![0u16; 1usize << parameters.f];
+        let frequency_count = 1usize << parameters.f;
+        let mut segmentFreqs = Vec::new();
+        if segmentFreqs.try_reserve_exact(frequency_count).is_err() {
+            return ERROR(ErrorCode::MemoryAllocation);
+        }
+        segmentFreqs.resize(frequency_count, 0u16);
         let dictionarySize;
         {
             // freqs aliases ctx.freqs; move out / restore.
@@ -535,7 +544,16 @@ pub mod fastcover_c {
         };
 
         let totalCompressedSize = ERROR(ErrorCode::Generic);
-        let mut segmentFreqs = vec![0u16; 1usize << ctx.f];
+        let frequency_count = 1usize << ctx.f;
+        let mut segmentFreqs = Vec::new();
+        if segmentFreqs.try_reserve_exact(frequency_count).is_err() {
+            let error = crate::dict_builder::cover::COVER_dictSelectionError(
+                ERROR(ErrorCode::MemoryAllocation),
+            );
+            COVER_best_finish(best, parameters, &error);
+            return;
+        }
+        segmentFreqs.resize(frequency_count, 0u16);
         let mut dict = vec![0u8; dictBufferCapacity];
         /* Copy the frequencies because we need to modify them */
         let mut freqs = ctx.freqs.clone();

@@ -968,11 +968,6 @@ fn ZDICT_trainBuffer_legacy(
 ) -> usize {
     use crate::dict_builder::divsufsort::divsufsort;
 
-    // suffix0 has bufferSize+2 entries; suffix = suffix0[1..].
-    let mut suffix0 = vec![0i32; bufferSize + 2];
-    let mut reverseSuffix = vec![0u32; bufferSize];
-    let mut doneMarks = vec![0u8; bufferSize + 16]; /* +16 for overflow security */
-
     if minRatio < MINRATIO {
         minRatio = MINRATIO;
     }
@@ -982,6 +977,20 @@ fn ZDICT_trainBuffer_legacy(
         nbFiles -= 1;
         bufferSize -= fileSizes[nbFiles as usize];
     }
+
+    // suffix0 has a sentinel on either side of the sorted range.
+    let mut suffix0 = Vec::new();
+    let mut reverseSuffix = Vec::new();
+    let mut doneMarks = Vec::new();
+    if suffix0.try_reserve_exact(bufferSize + 2).is_err()
+        || reverseSuffix.try_reserve_exact(bufferSize).is_err()
+        || doneMarks.try_reserve_exact(bufferSize + 16).is_err()
+    {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
+    suffix0.resize(bufferSize + 2, 0i32);
+    reverseSuffix.resize(bufferSize, 0u32);
+    doneMarks.resize(bufferSize + 16, 0u8);
 
     /* sort */
     {
@@ -1073,7 +1082,7 @@ fn ZDICT_trainFromBuffer_unsafe_legacy(
     ZDICT_initDictItem(&mut dictList[0]);
 
     /* build dictionary */
-    ZDICT_trainBuffer_legacy(
+    let status = ZDICT_trainBuffer_legacy(
         &mut dictList,
         dictListSize,
         samplesBuffer,
@@ -1082,6 +1091,9 @@ fn ZDICT_trainFromBuffer_unsafe_legacy(
         nbSamples,
         minRep,
     );
+    if ERR_isError(status) {
+        return status;
+    }
 
     /* (display of best matches omitted — diagnostics only) */
 

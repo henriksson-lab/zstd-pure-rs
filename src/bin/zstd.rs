@@ -8,7 +8,7 @@ use clap::{error::ErrorKind, ArgAction, CommandFactory, Parser};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind as IoErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
@@ -19,14 +19,13 @@ use zstd_pure_rs::prelude::{
     ZSTD_compressBound, ZSTD_compressStream, ZSTD_compressStream2, ZSTD_createCCtx, ZSTD_endStream,
     ZSTD_forceIgnoreChecksum_e, ZSTD_maxCLevel, ZSTD_minCLevel,
 };
-use zstd_pure_rs::prelude::{ZSTD_DCtx, ZSTD_DCtx_setParameter, ZSTD_createDCtx, ZSTD_dParameter};
+use zstd_pure_rs::prelude::{ZSTD_DCtx_setParameter, ZSTD_createDCtx, ZSTD_dParameter};
 use zstd_pure_rs::prelude::{
-    ZSTD_DCtx_loadDictionary, ZSTD_DStreamOutSize, ZSTD_decompressStream, ZSTD_WINDOWLOG_MAX_64,
+    ZSTD_DCtx_loadDictionary, ZSTD_DStreamOutSize, ZSTD_decompressStream, ZSTD_WINDOWLOG_MAX_32,
+    ZSTD_WINDOWLOG_MAX_64,
 };
 use zstd_pure_rs::prelude::{
-    ZSTD_DCtx_setFormat, ZSTD_FrameHeader, ZSTD_decompressContinue_into_history,
-    ZSTD_findFrameSizeInfo, ZSTD_format_e,
-    ZSTD_getFrameHeader, ZSTD_initDStream, ZSTD_nextSrcSizeToDecompress, ZSTD_resetDStream,
+    ZSTD_DCtx_setFormat, ZSTD_findFrameSizeInfo, ZSTD_format_e,
     ZSTD_CONTENTSIZE_ERROR, ZSTD_MAGICNUMBER, ZSTD_MAGIC_SKIPPABLE_MASK,
     ZSTD_MAGIC_SKIPPABLE_START,
 };
@@ -36,7 +35,11 @@ use zstd_pure_rs::prelude::{ZSTD_getFrameContentSize, ZSTD_CONTENTSIZE_UNKNOWN};
 const UPSTREAM_ZSTD_VERSION: &str = "1.6.0";
 const UPSTREAM_ZSTD_VERSION_BANNER: &str = "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***";
 const FILE_OUTPUT_BUFFER_SIZE: usize = 1 << 20;
-const STREAM_DECODE_WINDOW_LIMIT: u64 = 4 << 20;
+const DECODE_WINDOW_LOG_MAX: i32 = if usize::BITS == 32 {
+    ZSTD_WINDOWLOG_MAX_32 as i32
+} else {
+    ZSTD_WINDOWLOG_MAX_64 as i32
+};
 
 /// Mirror of the most-used `zstd` flags. The subset is kept small on
 /// purpose — we add flags as the matching features land.
@@ -1185,23 +1188,6 @@ fn file_starts_like_zstd(input: &Path) -> io::Result<bool> {
         || (magic & ZSTD_MAGIC_SKIPPABLE_MASK) == ZSTD_MAGIC_SKIPPABLE_START)
 }
 
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..])? {
-            0 if filled == 0 => return Ok(false),
-            0 => {
-                return Err(io::Error::new(
-                    IoErrorKind::UnexpectedEof,
-                    "unexpected end of file",
-                ))
-            }
-            n => filled += n,
-        }
-    }
-    Ok(true)
-}
-
 fn configure_zstd_compressor(
     cctx: &mut zstd_pure_rs::prelude::ZSTD_CCtx,
     level: i32,
@@ -1484,8 +1470,11 @@ fn stream_buffered_compress_zstd_file(
                     .unwrap_or("out"),
                 std::process::id()
             ));
-            let mut file =
-                File::create(&tmp_path).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("{}: {e}", tmp_path.display()))?;
             match stream_buffered_compress_zstd_file_to_writer(
                 input,
                 &mut file,
@@ -1498,7 +1487,10 @@ fn stream_buffered_compress_zstd_file(
             ) {
                 Ok(sizes) => {
                     drop(file);
-                    fs::rename(&tmp_path, path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    if let Err(err) = fs::rename(&tmp_path, path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(format!("{}: {err}", path.display()));
+                    }
                     Ok(sizes)
                 }
                 Err(err) => {
@@ -1530,66 +1522,53 @@ fn stream_decompress_zstd_file_to_writer<W: Write>(
     writer: &mut W,
     ignore_checksum: bool,
 ) -> Result<(usize, usize), String> {
-    {
-        let mut header_prefix = [0u8; 18];
-        let mut probe = File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
-        let got = probe
-            .read(&mut header_prefix)
-            .map_err(|e| format!("{}: {e}", input.display()))?;
-        let mut frame_header = ZSTD_FrameHeader::default();
-        let header_rc = ZSTD_getFrameHeader(&mut frame_header, &header_prefix[..got]);
-        if header_rc == 0 && frame_header.windowSize > STREAM_DECODE_WINDOW_LIMIT {
-            let compressed = fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
-            let decoded = decompress_bytes(&compressed, None, false, ignore_checksum)?;
-            writer.write_all(&decoded).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
-            return Ok((compressed.len(), decoded.len()));
-        }
-    }
-
     let file = File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let mut reader = BufReader::new(file);
-    let mut dctx = ZSTD_DCtx::new();
-    ZSTD_initDStream(&mut dctx);
+    let mut dctx = ZSTD_createDCtx();
+    let rc = ZSTD_DCtx_setParameter(
+        &mut dctx,
+        ZSTD_dParameter::ZSTD_d_windowLogMax,
+        DECODE_WINDOW_LOG_MAX,
+    );
+    if ERR_isError(rc) {
+        return Err(ERR_getErrorName(rc).to_string());
+    }
     if ignore_checksum {
-        ZSTD_DCtx_setParameter(
+        let rc = ZSTD_DCtx_setParameter(
             &mut dctx,
             ZSTD_dParameter::ZSTD_d_forceIgnoreChecksum,
             ZSTD_forceIgnoreChecksum_e::ZSTD_d_ignoreChecksum as i32,
         );
+        if ERR_isError(rc) {
+            return Err(ERR_getErrorName(rc).to_string());
+        }
     }
     let mut total_in = 0usize;
     let mut total_out = 0usize;
-    let mut chunk = Vec::new();
+    let mut frame_complete = false;
+    let mut output = vec![0; ZSTD_DStreamOutSize()];
 
     loop {
-        let at_frame_boundary = total_in > 0 && ZSTD_nextSrcSizeToDecompress(&dctx) == 0;
-        let expected = if at_frame_boundary {
-            ZSTD_resetDStream(&mut dctx)
-        } else {
-            ZSTD_nextSrcSizeToDecompress(&dctx)
-        };
-        if expected == 0 {
+        let chunk = reader
+            .fill_buf()
+            .map_err(|e| format!("{}: {e}", input.display()))?;
+        if chunk.is_empty() && frame_complete {
             break;
         }
-
-        chunk.resize(expected, 0);
-        let got_chunk = read_exact_or_eof(&mut reader, &mut chunk)
-            .map_err(|e| format!("{}: {e}", input.display()))?;
-        if !got_chunk {
-            if at_frame_boundary {
-                break;
-            }
-            return Err(format!("{}: unexpected end of file ", input.display()));
+        let mut consumed = 0;
+        let mut produced = 0;
+        let rc = ZSTD_decompressStream(&mut dctx, &mut output, &mut produced, chunk, &mut consumed);
+        if ERR_isError(rc) {
+            return Err(ERR_getErrorName(rc).to_string());
         }
-        total_in = total_in.saturating_add(chunk.len());
-
-        let produced = ZSTD_decompressContinue_into_history(&mut dctx, &chunk)
-            .map_err(|e| ERR_getErrorName(e).to_string())?;
-        if !produced.is_empty() {
-            writer.write_all(produced).map_err(|e| e.to_string())?;
-            total_out = total_out.saturating_add(produced.len());
+        if consumed == 0 && produced == 0 && rc != 0 && chunk.is_empty() {
+            return Err(format!("{}: unexpected end of file", input.display()));
         }
+        reader.consume(consumed);
+        writer.write_all(&output[..produced]).map_err(|e| e.to_string())?;
+        total_in = total_in.saturating_add(consumed);
+        total_out = total_out.saturating_add(produced);
+        frame_complete = rc == 0;
     }
 
     writer.flush().map_err(|e| e.to_string())?;
@@ -1610,13 +1589,19 @@ fn stream_decompress_zstd_file(
                     .unwrap_or("out"),
                 std::process::id()
             ));
-            let file =
-                File::create(&tmp_path).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
+            let file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("{}: {e}", tmp_path.display()))?;
             let mut writer = BufWriter::with_capacity(FILE_OUTPUT_BUFFER_SIZE, file);
             match stream_decompress_zstd_file_to_writer(input, &mut writer, ignore_checksum) {
                 Ok(sizes) => {
                     drop(writer);
-                    fs::rename(&tmp_path, path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    if let Err(err) = fs::rename(&tmp_path, path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(format!("{}: {err}", path.display()));
+                    }
                     Ok(sizes)
                 }
                 Err(err) => {
@@ -1850,7 +1835,7 @@ fn decompress_bytes(
     let _ = ZSTD_DCtx_setParameter(
         &mut dctx,
         ZSTD_dParameter::ZSTD_d_windowLogMax,
-        ZSTD_WINDOWLOG_MAX_64 as i32,
+        DECODE_WINDOW_LOG_MAX,
     );
     if let Some(d) = dict {
         let rc = ZSTD_DCtx_loadDictionary(&mut dctx, d);

@@ -658,7 +658,14 @@ pub fn COVER_checkTotalCompressedSize(
         i += 1;
     }
     let dstCapacity = ZSTD_compressBound(maxSampleSize);
-    let mut dst = vec![0u8; dstCapacity];
+    if ERR_isError(dstCapacity) {
+        return dstCapacity;
+    }
+    let mut dst = Vec::new();
+    if dst.try_reserve_exact(dstCapacity).is_err() {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
+    dst.resize(dstCapacity, 0);
     /* Create the cctx and cdict. (Box-owned; freed on drop — the C
      * `_compressCleanup` goto becomes early-return / scope exit.) */
     let cctx = ZSTD_createCCtx();
@@ -680,7 +687,10 @@ pub fn COVER_checkTotalCompressedSize(
         if ERR_isError(size) {
             return size;
         }
-        totalCompressedSize += size;
+        let Some(total) = totalCompressedSize.checked_add(size) else {
+            return ERROR(ErrorCode::SrcSizeWrong);
+        };
+        totalCompressedSize = total;
         i += 1;
     }
     totalCompressedSize

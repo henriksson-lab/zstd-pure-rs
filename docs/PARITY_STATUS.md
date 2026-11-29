@@ -61,6 +61,11 @@ where upstream would keep referencing caller memory after a call:
   the caller's), so every frame starts from `ZSTD_decompressBegin` state
   plus that dictionary (`ZSTD_getDDict` + `ZSTD_decompressBegin_usingDDict`,
   as upstream).
+- decoder streaming (buffered output): blocks are decoded into the rolling
+  history instead of upstream's `outBuff`, but with upstream's capacity
+  `outBuffSize - outStart` (`outBuffPos` tracks upstream's `outStart`), so
+  a frame whose blocks overrun a content size smaller than the window
+  fails with `dstSize_tooSmall` at the same point as upstream.
 
 Where upstream's result depends on where the caller's buffers sit in
 memory, the copies make Rust's output differ (it stays decodable):
@@ -129,7 +134,13 @@ memory, the copies make Rust's output differ (it stays decodable):
     (`FrameParameterWindowTooLarge`);
   - COVER `k - d + 1 >= 2^29`, whose map would not fit the u32 hash;
   - a dictionary size whose u32 cast wraps in `ZDICT_finalizeDictionary`
-    (`DictionaryCreationFailed`).
+    (`DictionaryCreationFailed`);
+  - `ZSTD_DECOMPRESSION_MARGIN` with a zero block size (upstream's macro
+    divides by zero) or a margin that overflows (`ParameterOutOfBound` /
+    `SrcSizeWrong`).
+- `ZSTD_decompressBound` saturates at `u64::MAX` when the per-frame bounds
+  overflow (upstream's sum wraps, e.g. to 0 for two frames declaring
+  2^63 bytes each).
 - `ZSTD_d_format` no longer resets `expected` (upstream only stores the
   format); a stream sets it per frame, as upstream's
   `ZSTD_decompressBegin` does.

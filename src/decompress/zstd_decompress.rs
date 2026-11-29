@@ -3031,6 +3031,9 @@ mod tests {
         frame.extend_from_slice(payload);
 
         let mut zds = ZSTD_DCtx::default();
+        // The `outBuff` size `zdss_loadHeader` would set for this frame
+        // (blocks are decoded with upstream's `outBuffSize - outStart`).
+        zds.outBuffSize = payload.len();
         let mut out = vec![0u8; payload.len()];
         let mut ip = 0usize;
         let mut op = 0usize;
@@ -7574,15 +7577,31 @@ pub fn ZSTD_initDStream_usingDict(zds: &mut ZSTD_DCtx, dict: &[u8]) -> usize {
 /// `blockSize`. Useful when you know originalSize ahead of time and
 /// want a compile-time margin (matching upstream's preprocessor
 /// macro semantics).
+///
+/// Rust divergence: upstream's macro divides by zero for a zero
+/// `blockSize` and wraps on overflow; this returns an error code
+/// (`ParameterOutOfBound` / `SrcSizeWrong`) instead of panicking.
 #[inline]
 pub const fn ZSTD_DECOMPRESSION_MARGIN(originalSize: usize, blockSize: usize) -> usize {
     use crate::compress::zstd_compress::ZSTD_FRAMEHEADERSIZE_MAX;
-    let blocks = if originalSize == 0 {
+
+    let block_count = if originalSize == 0 {
         0
+    } else if blockSize == 0 {
+        return ERROR(ErrorCode::ParameterOutOfBound);
     } else {
-        3 * originalSize.div_ceil(blockSize)
+        originalSize.div_ceil(blockSize)
     };
-    ZSTD_FRAMEHEADERSIZE_MAX + 4 + blocks + blockSize
+    let Some(block_headers) = block_count.checked_mul(3) else {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    };
+    let Some(overhead) = block_headers.checked_add(ZSTD_FRAMEHEADERSIZE_MAX + 4) else {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    };
+    match overhead.checked_add(blockSize) {
+        Some(margin) if margin <= ERROR(ErrorCode::MaxCode) => margin,
+        _ => ERROR(ErrorCode::SrcSizeWrong),
+    }
 }
 
 /// Port of `ZSTD_decompressionMargin`. Returns an upper bound on the
@@ -7764,15 +7783,16 @@ pub fn ZSTD_initStaticDDict<'a>(
     }
 
     // Soundness divergence, as in `ZSTD_initStaticDCtx`.
-    let ddict: &mut ZSTD_DDict = Box::leak(Box::new(ZSTD_DDict::borrowed(dict)));
+    // Leak only on success: a failed load drops the box.
+    let mut ddict = Box::new(ZSTD_DDict::borrowed(dict));
     let rc = crate::decompress::zstd_ddict::ZSTD_loadEntropy_intoDDict(
-        ddict,
+        &mut ddict,
         ZSTD_dictContentType_e::ZSTD_dct_auto,
     );
     if crate::common::error::ERR_isError(rc) {
         return None;
     }
-    Some(ddict)
+    Some(Box::leak(ddict))
 }
 
 /// Port of `ZSTD_nextInputType_e`. Tells `ZSTD_decompressContinue`
@@ -8184,6 +8204,17 @@ pub fn ZSTD_decompressContinue_into_history<'a>(
     dctx: &'a mut ZSTD_DCtx,
     src: &[u8],
 ) -> Result<&'a [u8], usize> {
+    ZSTD_decompressContinue_into_history_limited(dctx, src, usize::MAX)
+}
+
+/// Rust-only: `ZSTD_decompressContinue_into_history` with the block
+/// decoded into at most `dstCapacity` bytes, as upstream's
+/// `ZSTD_decompressContinue(dctx, dst, dstCapacity, ...)` does.
+fn ZSTD_decompressContinue_into_history_limited<'a>(
+    dctx: &'a mut ZSTD_DCtx,
+    src: &[u8],
+    dstCapacity: usize,
+) -> Result<&'a [u8], usize> {
     use crate::common::error::{ErrorCode, ERROR};
     use crate::common::xxhash::XXH64_update;
     use crate::decompress::zstd_decompress_block::{
@@ -8235,7 +8266,7 @@ pub fn ZSTD_decompressContinue_into_history<'a>(
         blockType_e::bt_reserved => return Err(ERROR(ErrorCode::CorruptionDetected)),
     };
     let old_len = dctx.historyBuffer.len();
-    let dst_capacity = max_out.saturating_add(WILDCOPY_OVERLENGTH);
+    let dst_capacity = max_out.saturating_add(WILDCOPY_OVERLENGTH).min(dstCapacity);
     // Initialize the spare region the block decoder writes into (a slice
     // must cover initialized bytes), then restore the length: the bytes
     // stay initialized in the allocation, and ext-history lookups keep
@@ -8287,12 +8318,12 @@ pub fn ZSTD_decompressContinue_into_history<'a>(
     if crate::common::error::ERR_isError(rSize) {
         return Err(rSize);
     }
-    if rSize > dctx.fParams.blockSizeMax as usize || rSize > max_out {
+    if rSize > dctx.fParams.blockSizeMax as usize || rSize > max_out || rSize > dst_capacity {
         return Err(ERROR(ErrorCode::CorruptionDetected));
     }
 
-    // SAFETY: the decoder reported `rSize <= max_out`, so exactly this
-    // prefix of the spare region has been initialized.
+    // SAFETY: `rSize <= dst_capacity`, and the whole spare region was
+    // initialized above.
     unsafe {
         dctx.historyBuffer.set_len(old_len + rSize);
     }
@@ -8465,6 +8496,7 @@ pub fn ZSTD_copyDCtx(dst: &mut ZSTD_DCtx, src: &ZSTD_DCtx) {
         dst.outBuffSize,
         dst.outStart,
         dst.outEnd,
+        dst.outBuffPos,
         dst.lhSize,
         dst.hostageByte,
         dst.noForwardProgress,
@@ -8483,6 +8515,7 @@ pub fn ZSTD_copyDCtx(dst: &mut ZSTD_DCtx, src: &ZSTD_DCtx) {
         dst.outBuffSize,
         dst.outStart,
         dst.outEnd,
+        dst.outBuffPos,
         dst.lhSize,
         dst.hostageByte,
         dst.noForwardProgress,
@@ -8638,7 +8671,9 @@ pub fn ZSTD_decompressContinueStream(
         }
         0
     } else {
-        match ZSTD_decompressContinue_into_history(zds, &src[..srcSize]) {
+        // Upstream's `dstSize = outBuffSize - outStart`.
+        let dstSize = zds.outBuffSize.saturating_sub(zds.outBuffPos);
+        match ZSTD_decompressContinue_into_history_limited(zds, &src[..srcSize], dstSize) {
             Ok(produced) => produced.len(),
             Err(error) => return error,
         }
@@ -8648,6 +8683,7 @@ pub fn ZSTD_decompressContinueStream(
     } else {
         zds.outEnd = zds.historyBuffer.len();
         zds.outStart = zds.outEnd - decodedSize;
+        zds.outBuffPos += decodedSize;
         zds.streamStage = ZSTD_dStreamStage::zdss_flush;
     }
     0
@@ -8709,6 +8745,7 @@ pub fn ZSTD_decompressStream(
                 zds.inPos = 0;
                 zds.outStart = 0;
                 zds.outEnd = 0;
+                zds.outBuffPos = 0;
                 zds.hostageByte = 0;
                 zds.expectedOutBuffer = (output.as_ptr() as usize, output.len(), *output_pos);
                 // fall through to zdss_loadHeader
@@ -8972,10 +9009,11 @@ pub fn ZSTD_decompressStream(
                     // flush completed
                     zds.streamStage = ZSTD_dStreamStage::zdss_read;
                     if (zds.outBuffSize as u64) < zds.fParams.frameContentSize
-                        && zds.outStart + zds.fParams.blockSizeMax as usize > zds.outBuffSize
+                        && zds.outBuffPos + zds.fParams.blockSizeMax as usize > zds.outBuffSize
                     {
                         zds.outStart = 0;
                         zds.outEnd = 0;
+                        zds.outBuffPos = 0;
                     }
                     continue;
                 }

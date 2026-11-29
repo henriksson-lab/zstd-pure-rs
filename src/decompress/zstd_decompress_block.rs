@@ -1121,49 +1121,18 @@ unsafe fn ZSTD_execSequence_rawLit_fast(
     lit_base: *const u8,
     litPtr_offset: usize,
 ) -> usize {
-    let oLitEnd = op + litLength;
-    let sequenceLength = litLength + matchLength;
-
-    let dst_ptr = dst.as_mut_ptr();
-    let lit_src = lit_base.add(litPtr_offset);
-    let lit_dst = dst_ptr.add(op);
-    let v = (lit_src as *const [u8; 16]).read_unaligned();
-    (lit_dst as *mut [u8; 16]).write_unaligned(v);
-    if litLength > 16 {
-        let mut copied = 16usize;
-        while copied < litLength {
-            let v = (lit_src.add(copied) as *const [u8; 16]).read_unaligned();
-            (lit_dst.add(copied) as *mut [u8; 16]).write_unaligned(v);
-            copied += 16;
-        }
-    }
-    let match_src = oLitEnd - offset;
-    let mut match_idx = match_src;
-    let mut out_idx = oLitEnd;
-    if offset >= WILDCOPY_VECLEN {
-        let v = (dst_ptr.add(match_src) as *const [u8; 16]).read_unaligned();
-        (dst_ptr.add(oLitEnd) as *mut [u8; 16]).write_unaligned(v);
-        if matchLength > 16 {
-            let mut copied = 16usize;
-            while copied < matchLength {
-                let v = (dst_ptr.add(match_src + copied) as *const [u8; 16]).read_unaligned();
-                (dst_ptr.add(oLitEnd + copied) as *mut [u8; 16]).write_unaligned(v);
-                copied += 16;
-            }
-        }
-    } else {
-        ZSTD_overlapCopy8(dst, &mut out_idx, &mut match_idx, offset);
-        if matchLength > 8 {
-            let mut copied = 0usize;
-            let remaining = matchLength - 8;
-            while copied < remaining {
-                let v = (dst_ptr.add(match_idx + copied) as *const [u8; 8]).read_unaligned();
-                (dst_ptr.add(out_idx + copied) as *mut [u8; 8]).write_unaligned(v);
-                copied += 8;
-            }
-        }
-    }
-    sequenceLength
+    // Forward to the pointer twin: taking `dst.as_mut_ptr()` and then
+    // reborrowing `dst` for `ZSTD_overlapCopy8` invalidated that pointer
+    // before its later writes (Stacked/Tree Borrows UB, found by Miri).
+    ZSTD_execSequence_rawLit_fast_ptr(
+        dst.as_mut_ptr(),
+        op,
+        litLength,
+        matchLength,
+        offset,
+        lit_base,
+        litPtr_offset,
+    )
 }
 
 /// Rust-only helper: raw-pointer twin of `ZSTD_overlapCopy8`. Used by
@@ -1478,6 +1447,13 @@ pub struct ZSTD_DCtx {
     /// rolling `historyBuffer` here, so these index into it.
     pub(crate) outStart: usize,
     pub(crate) outEnd: usize,
+    /// Rust-only: upstream's `outStart` as a position in its `outBuff`
+    /// (`outBuffSize` bytes, wrapped as upstream does), which `outStart`
+    /// above no longer is. In buffered mode upstream decodes each block
+    /// into `outBuff + outStart` with capacity `outBuffSize - outStart`;
+    /// this keeps that capacity limit (e.g. a frame whose blocks overrun
+    /// a small declared content size fails with `dstSize_tooSmall`).
+    pub(crate) outBuffPos: usize,
     /// Upstream `outBuffSize` (accounting only; `historyBuffer` manages
     /// its own capacity).
     pub(crate) outBuffSize: usize,
@@ -1702,6 +1678,7 @@ impl Default for ZSTD_DCtx {
             inPos: 0,
             outStart: 0,
             outEnd: 0,
+            outBuffPos: 0,
             outBuffSize: 0,
             hostageByte: 0,
             noForwardProgress: 0,
@@ -6022,6 +5999,28 @@ mod tests {
             &dst[op + lit_len..op + lit_len + match_len],
             expected_match.as_slice()
         );
+    }
+
+    #[test]
+    fn exec_sequence_fast_short_offset_overlap_copy() {
+        // offset < WILDCOPY_VECLEN takes the overlap-copy branch, which
+        // then keeps writing through the base pointer (Miri-checked).
+        let op = 8usize;
+        let lit_len = 4usize;
+        let match_len = 29usize;
+        let offset = 3usize;
+        let mut dst = vec![0u8; op + lit_len + match_len + WILDCOPY_OVERLENGTH];
+        dst[..op].copy_from_slice(b"abcdefgh");
+        let lit = vec![b'x'; lit_len + 16];
+        let written = unsafe {
+            ZSTD_execSequence_rawLit_fast(&mut dst, op, lit_len, match_len, offset, lit.as_ptr(), 0)
+        };
+        assert_eq!(written, lit_len + match_len);
+        let out = &dst[op..op + lit_len + match_len];
+        assert_eq!(&out[..lit_len], b"xxxx");
+        for i in lit_len..out.len() {
+            assert_eq!(out[i], out[i - offset], "byte {i}");
+        }
     }
 
     #[test]

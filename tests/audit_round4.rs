@@ -4,6 +4,7 @@ use zstd_pure_rs::prelude::*;
 
 /// Slow-to-compress text followed by fast zeros, so the first job is still
 /// running when the round buffer wraps.
+#[cfg(feature = "mt")]
 fn skewed(head: usize, total: usize) -> Vec<u8> {
     let words = [&b"alpha "[..], b"beta ", b"gamma ", b"delta ", b"eps ", b"zeta ", b"eta ", b"theta "];
     let mut v = Vec::with_capacity(total);
@@ -39,6 +40,7 @@ fn compress_with_prefix(src: &[u8], dict: &[u8], setup: impl FnOnce(&mut ZSTD_CC
     out
 }
 
+#[cfg(feature = "mt")]
 fn assert_roundtrip(frame: &[u8], src: &[u8], dict: &[u8]) {
     let mut dctx = ZSTD_createDCtx();
     let mut back = vec![0u8; src.len()];

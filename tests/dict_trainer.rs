@@ -2,6 +2,7 @@
 //! Train a dictionary, validate its header, and round-trip a sample
 //! through it (compress with dict -> decompress with dict).
 
+#![allow(non_snake_case)]
 use zstd_pure_rs::prelude::*;
 
 /// Build a corpus of many small, repetitive-but-varied samples so the

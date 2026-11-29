@@ -1,4 +1,5 @@
 //! Public-interface lifetime and input-validation regressions.
+#![cfg(feature = "mt")]
 use zstd_pure_rs::prelude::*;
 
 #[cfg(feature = "mt")]

@@ -1719,7 +1719,6 @@ mod tests {
         st_shifted.window.lowLimit = st_shifted.window.base_offset;
         st_shifted.window.nextSrc = st_shifted.window.base_offset.wrapping_add(buf.len() as u32);
         let mut store_shifted = RawSeqStore_t::with_capacity(1024);
-        let lowest = st_shifted.window.dictLimit;
         let leftover_shifted = ZSTD_ldm_generateSequences_internal(&mut st_shifted, &mut store_shifted, &lp, &buf, &[], 0, buf.len());
 
         assert_eq!(leftover_shifted, leftover_zero);
@@ -1761,7 +1760,6 @@ mod tests {
         ZSTD_ldm_fillHashTable(&mut st, &buf[..dict.len()], 0, &lp);
 
         let mut store = RawSeqStore_t::with_capacity(1024);
-        let lowest = st.window.lowLimit;
         let leftover = ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, &[], dict.len(), buf.len());
 
         assert!(
@@ -1798,7 +1796,6 @@ mod tests {
             ZSTD_ldm_fillHashTable(&mut st, &buf[..dict.len()], dict_base, &lp);
 
             let mut store = RawSeqStore_t::with_capacity(1024);
-            let lowest = st.window.lowLimit;
             let leftover = ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, &buf, &[], dict.len(), buf.len());
             assert!(!crate::common::error::ERR_isError(leftover));
             (

@@ -52,16 +52,49 @@ fn row_matcher_with_attached_dict_matches_upstream() {
     assert_eq!(out, include_bytes!("fixtures/r5_rowdms.c.zst"));
 }
 
-/// The vendored C sources make a deterministic text corpus.
+/// A file of the vendored upstream sources (`zstd/`, not in the repository
+/// or the package); `None`, and the test is skipped, when absent.
+fn upstream_source(rel: &str) -> Option<Vec<u8>> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("zstd/lib").join(rel);
+    match std::fs::read(&path) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            eprintln!("skipping: {} not found", path.display());
+            None
+        }
+    }
+}
+
+/// The vendored C sources make a deterministic text corpus (the expected
+/// values below are upstream's for this corpus).
 #[cfg(feature = "mt")]
-fn source_corpus() -> Vec<u8> {
-    [
-        &include_bytes!("../zstd/lib/compress/zstd_compress.c")[..],
-        include_bytes!("../zstd/lib/compress/zstd_lazy.c"),
-        include_bytes!("../zstd/lib/compress/zstd_opt.c"),
-        include_bytes!("../zstd/lib/decompress/zstd_decompress.c"),
-    ]
-    .concat()
+fn source_corpus() -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    for f in ["compress/zstd_compress.c", "compress/zstd_lazy.c", "compress/zstd_opt.c", "decompress/zstd_decompress.c"] {
+        v.extend(upstream_source(f)?);
+    }
+    Some(v)
+}
+
+/// Deterministic source-like text, for tests that need no upstream values.
+fn synthetic_text(n: usize) -> Vec<u8> {
+    const WORDS: [&str; 16] = [
+        "static ", "size_t ", "const ", "BYTE* ", "ip", "op", " = ", "+= ", "if (", ") {\n", "}\n", "return ",
+        "ZSTD_", "matchLength", ";\n    ", "/* window */ ",
+    ];
+    let mut x: u32 = 0x9e37_79b9;
+    let mut v = Vec::with_capacity(n + 32);
+    while v.len() < n {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        v.extend_from_slice(WORDS[(x & 15) as usize].as_bytes());
+        if x & 0x300 == 0 {
+            v.extend_from_slice(format!("{}", x >> 20).as_bytes());
+        }
+    }
+    v.truncate(n);
+    v
 }
 
 // Multi-threaded with a dictionary (a CDict for the first job): upstream
@@ -71,7 +104,7 @@ fn source_corpus() -> Vec<u8> {
 fn mt_first_job_with_cdict_keeps_force_max_window() {
     use zstd_pure_rs::common::xxhash::XXH64;
     use ZSTD_cParameter::*;
-    let src = source_corpus();
+    let Some(src) = source_corpus() else { return };
     let dict = &src[..32768];
     for (level, want) in [(1, (158317, 0xcac45afa41e4b547)), (3, (148165, 0x2c1dceeed88949f2))] {
         let mut c = ZSTD_createCCtx().unwrap();
@@ -160,7 +193,8 @@ fn generate_sequences_with_block_splitter_matches_upstream() {
 // segment that later chunks still reference as extDict.
 #[test]
 fn compress_continue_with_empty_chunk_matches_upstream() {
-    let text = include_bytes!("../zstd/lib/compress/zstd_compress.c");
+    // The expected frame is upstream's for this file's first bytes.
+    let Some(text) = upstream_source("compress/zstd_compress.c") else { return };
     let x = text[..2289].to_vec(); // a separate buffer
     let b = text[..3648].to_vec();
     let mut c = ZSTD_createCCtx().unwrap();
@@ -206,7 +240,7 @@ fn reused_context_applies_the_current_sequence_limit() {
 // and more input than the window.
 #[test]
 fn block_api_after_cdict_with_noncontiguous_and_long_input() {
-    let text = include_bytes!("../zstd/lib/compress/zstd_compress.c");
+    let text = synthetic_text(400_000);
     let dict = &text[..20_000];
     for level in [1, 3, 10] {
         let cdict = ZSTD_createCDict(dict, level).unwrap();

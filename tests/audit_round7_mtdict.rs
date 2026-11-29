@@ -10,7 +10,7 @@ mod mt {
 
     /// Deterministic mixed corpus: source text, noise and runs.
     pub fn corpus(n: usize, seed: u64) -> Vec<u8> {
-        let text: &[u8] = include_bytes!("../zstd/lib/compress/zstd_compress.c");
+        let text = &source_like_text()[..];
         let mut x = seed | 1;
         let mut v = Vec::with_capacity(n);
         while v.len() < n {
@@ -28,6 +28,26 @@ mod mt {
             }
         }
         v.truncate(n);
+        v
+    }
+
+    /// Deterministic source-like text (no file reads, so Miri can run it).
+    fn source_like_text() -> Vec<u8> {
+        const WORDS: [&str; 16] = [
+            "static ", "size_t ", "const ", "BYTE* ", "ip", "op", " = ", "+= ", "if (", ") {\n", "}\n",
+            "return ", "ZSTD_", "matchLength", ";\n    ", "/* window */ ",
+        ];
+        let mut x: u32 = 0x9e37_79b9;
+        let mut v = Vec::with_capacity(368_000);
+        while v.len() < 368_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v.extend_from_slice(WORDS[(x & 15) as usize].as_bytes());
+            if x & 0x300 == 0 {
+                v.extend_from_slice(format!("{}", x >> 20).as_bytes());
+            }
+        }
         v
     }
 

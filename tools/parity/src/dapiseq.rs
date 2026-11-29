@@ -1132,7 +1132,8 @@ impl<'a> Driver<'a> {
     fn run(&mut self, op: Op, corrupt: bool) -> Option<Vec<Obs>> {
         self.nops += 1;
         self.steps.push(Step::Op(op.clone(), corrupt));
-        let co = self.pair.exec_c(&op);
+        let rust_only = std::env::var_os("DAPISEQ_RUST_ONLY").is_some();
+        let co = if rust_only { Vec::new() } else { self.pair.exec_c(&op) };
         let ro = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pair.exec_r(&op))) {
             Ok(v) => v,
             Err(e) => {
@@ -1144,6 +1145,7 @@ impl<'a> Driver<'a> {
                 vec![Obs::Panic(msg)]
             }
         };
+        let co = if rust_only { ro.clone() } else { co };
         let line = format!(
             "#{} {:?}{} -> C [{}]",
             self.log.len(),
@@ -1180,6 +1182,7 @@ impl<'a> Driver<'a> {
                 }
             }
             match sev {
+                _ if misuse() && sev != Sev::Panic => {}
                 Sev::ErrCode | Sev::ErrState => {
                     self.soft.push((sev, full));
                     self.tainted = true;
@@ -1488,7 +1491,7 @@ impl<'a> Driver<'a> {
     }
 
     fn stream_burst(&mut self, i: usize) -> bool {
-        if self.st[i].poisoned {
+        if self.st[i].poisoned && !misuse() {
             // documented: a stream does not resume after a one-shot /
             // bufferless call on the same context; zstd.h: a stream must be
             // reset after an error
@@ -1967,6 +1970,9 @@ pub fn main(args: &[String]) -> i32 {
                 if seed >= first + count {
                     break;
                 }
+                if std::env::var_os("DAPISEQ_TRACE_SEED").is_some() {
+                    eprintln!("seed {seed}");
+                }
                 let r = run_seed(corpus, seed, false);
                 ops.fetch_add(r.ops, Ordering::Relaxed);
                 if let Some(h) = r.hard {
@@ -2003,4 +2009,12 @@ pub fn main(args: &[String]) -> i32 {
 
 fn hex_head(v: &[u8]) -> String {
     v.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
+}
+
+/// `DAPISEQ_MISUSE=1`: also continue streams after errors and after one-shot
+/// / bufferless calls without a reset (upstream: undefined state); only
+/// Rust panics count then.
+fn misuse() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var_os("DAPISEQ_MISUSE").is_some())
 }

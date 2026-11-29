@@ -293,7 +293,8 @@ errors too).
   bufferless decoding, its ring buffer or the caller's buffer when
   streaming). Streaming and bufferless decoding here keep `windowSize`
   bytes of history, so such a frame fails with `corruption_detected` where
-  upstream can decode it. One-shot decoding matches upstream.
+  upstream can decode it (or, with a dictionary in front of that history,
+  decodes other bytes). One-shot decoding matches upstream.
 - The prefetching sequence decoder is chosen after a dictionary change
   (`ddictIsCold`), which upstream decides by comparing the context's
   dictionary end with the DDict's address; Rust's copies live elsewhere, so

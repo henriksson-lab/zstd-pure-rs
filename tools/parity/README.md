@@ -165,6 +165,13 @@ and the documented divergences (see `docs/PARITY_STATUS.md`).
 ./target/release/zstd-parity dapiseq -min <seed>   # reduce a diverging sequence
 ```
 
+`DAPISEQ_MISUSE=1` also keeps using a stream after an error or after a
+one-shot / bufferless call without a reset, and counts only Rust panics.
+Upstream's state is undefined there and it corrupts its heap within a few
+hundred sequences, so combine it with `DAPISEQ_RUST_ONLY=1` (Rust side only,
+its own results drive the sequence). `DAPISEQ_TRACE_SEED=1` prints each seed
+before it runs.
+
 ## seqdiff, blkdiff (debugging aids)
 
 ```sh

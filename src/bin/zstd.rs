@@ -1139,17 +1139,26 @@ fn require_user_confirmation(
     Ok(())
 }
 
+/// Asks before replacing an existing regular file (upstream's
+/// `UTIL_isRegularFile`, which follows symlinks); other existing entries
+/// (devices, pipes, dangling symlinks) are written without asking. Returns
+/// whether something already exists at `path`.
 fn prepare_output_path(
     path: Option<&Path>,
     force: bool,
     display_level: i32,
     has_stdin_input: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Some(path) = path else {
-        return Ok(());
+        return Ok(false);
     };
-    if force || !path.exists() {
-        return Ok(());
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    }
+    if force || !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(true);
     }
     if display_level <= 1 {
         if display_level >= 1 {
@@ -1163,14 +1172,101 @@ fn prepare_output_path(
         "Not overwritten  ",
         b"yY",
         has_stdin_input,
-    )
+    )?;
+    Ok(true)
 }
 
-fn write_output(path: Option<&Path>, data: &[u8]) -> io::Result<()> {
-    match path {
-        None => io::stdout().write_all(data),
-        Some(p) => fs::write(p, data),
+/// Upstream's `UTIL_setFDStat` + `UTIL_utime`: the output of a regular
+/// source file gets its group, permission bits, owner (best effort) and
+/// access/modification times.
+fn transfer_source_stat(file: &File, source: &fs::Metadata) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+
+        let _ = fchown(file, None, Some(source.gid()));
+        let _ = file.set_permissions(fs::Permissions::from_mode(source.mode() & 0o777));
+        let _ = fchown(file, Some(source.uid()), None);
     }
+    #[cfg(not(unix))]
+    let _ = file.set_permissions(source.permissions());
+    let mut times = fs::FileTimes::new();
+    if let Ok(accessed) = source.accessed() {
+        times = times.set_accessed(accessed);
+    }
+    if let Ok(modified) = source.modified() {
+        times = times.set_modified(modified);
+    }
+    let _ = file.set_times(times);
+}
+
+/// Writes the output file `path`. A regular file is written to a temporary
+/// file next to it and renamed over `path` only once `write` succeeded, so
+/// a failure leaves no partial output, and an existing symlink is replaced
+/// rather than written through (upstream unlinks an existing output before
+/// creating it). Devices and pipes are written directly, as upstream does.
+/// `replace` is `prepare_output_path`'s answer; `source` is the stat of a
+/// regular input file whose attributes the output takes over.
+fn with_output_file<T>(
+    path: &Path,
+    replace: bool,
+    source: Option<&fs::Metadata>,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<T, String>,
+) -> Result<T, String> {
+    let output_error = |err| format!("{}: {err}", path.display());
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => return Err(format!("{}: Is a directory", path.display())),
+        Ok(meta) if !meta.is_file() => {
+            let file = File::options().write(true).open(path).map_err(output_error)?;
+            if file.metadata().map_err(output_error)?.is_file() {
+                return Err(format!("{}: output type changed while opening", path.display()));
+            }
+            let mut writer = BufWriter::with_capacity(FILE_OUTPUT_BUFFER_SIZE, file);
+            let result = write(&mut writer)?;
+            writer.flush().map_err(output_error)?;
+            return Ok(result);
+        }
+        _ => {}
+    }
+    if !replace && fs::symlink_metadata(path).is_ok() {
+        // Appeared after `prepare_output_path` checked.
+        return Err(output_error(io::Error::from(io::ErrorKind::AlreadyExists)));
+    }
+
+    let tmp_path = path.with_extension(format!(
+        "{}.tmp.{}",
+        path.extension().and_then(|ext| ext.to_str()).unwrap_or("out"),
+        std::process::id()
+    ));
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if source.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // Upstream's TEMPORARY_FILE_PERMISSIONS until the source's are set.
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&tmp_path)
+        .map_err(|err| format!("{}: {err}", tmp_path.display()))?;
+    let mut writer = BufWriter::with_capacity(FILE_OUTPUT_BUFFER_SIZE, file);
+    let result = write(&mut writer).and_then(|result| {
+        writer.flush().map_err(output_error)?;
+        if let Some(source) = source {
+            transfer_source_stat(writer.get_ref(), source);
+        }
+        Ok(result)
+    });
+    drop(writer);
+    let result = result.and_then(|result| {
+        fs::rename(&tmp_path, path).map_err(output_error)?;
+        Ok(result)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 fn file_starts_like_zstd(input: &Path) -> io::Result<bool> {
@@ -1322,7 +1418,7 @@ fn read_exact_vec<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn stream_buffered_compress_zstd_file_to_writer<W: Write>(
+fn stream_buffered_compress_zstd_file_to_writer<W: Write + ?Sized>(
     input: &Path,
     writer: &mut W,
     level: i32,
@@ -1454,6 +1550,8 @@ fn stream_buffered_compress_zstd_file_to_writer<W: Write>(
 fn stream_buffered_compress_zstd_file(
     input: &Path,
     out_path: Option<&Path>,
+    replace: bool,
+    source: Option<&fs::Metadata>,
     level: i32,
     checksum: bool,
     content_size: bool,
@@ -1461,59 +1559,22 @@ fn stream_buffered_compress_zstd_file(
     job_size: usize,
     overlap_log: Option<i32>,
 ) -> Result<(usize, usize), String> {
-    match out_path {
-        Some(path) => {
-            let tmp_path = path.with_extension(format!(
-                "{}.tmp.{}",
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or("out"),
-                std::process::id()
-            ));
-            let mut file = File::options()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| format!("{}: {e}", tmp_path.display()))?;
-            match stream_buffered_compress_zstd_file_to_writer(
-                input,
-                &mut file,
-                level,
-                checksum,
-                content_size,
-                nb_workers,
-                job_size,
-                overlap_log,
-            ) {
-                Ok(sizes) => {
-                    drop(file);
-                    if let Err(err) = fs::rename(&tmp_path, path) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!("{}: {err}", path.display()));
-                    }
-                    Ok(sizes)
-                }
-                Err(err) => {
-                    drop(file);
-                    let _ = fs::remove_file(&tmp_path);
-                    Err(err)
-                }
-            }
-        }
-        None => {
-            let stdout = io::stdout();
-            let mut writer = stdout.lock();
-            stream_buffered_compress_zstd_file_to_writer(
-                input,
-                &mut writer,
-                level,
-                checksum,
-                content_size,
-                nb_workers,
-                job_size,
-                overlap_log,
-            )
-        }
+    let compress = |writer: &mut dyn Write| {
+        stream_buffered_compress_zstd_file_to_writer(
+            input,
+            writer,
+            level,
+            checksum,
+            content_size,
+            nb_workers,
+            job_size,
+            overlap_log,
+        )
+    };
+    if let Some(path) = out_path {
+        with_output_file(path, replace, source, |writer| compress(writer))
+    } else {
+        compress(&mut io::stdout().lock())
     }
 }
 
@@ -1525,24 +1586,7 @@ fn stream_decompress_zstd_file_to_writer<W: Write>(
     let file = File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let mut reader = BufReader::new(file);
     let mut dctx = ZSTD_createDCtx();
-    let rc = ZSTD_DCtx_setParameter(
-        &mut dctx,
-        ZSTD_dParameter::ZSTD_d_windowLogMax,
-        DECODE_WINDOW_LOG_MAX,
-    );
-    if ERR_isError(rc) {
-        return Err(ERR_getErrorName(rc).to_string());
-    }
-    if ignore_checksum {
-        let rc = ZSTD_DCtx_setParameter(
-            &mut dctx,
-            ZSTD_dParameter::ZSTD_d_forceIgnoreChecksum,
-            ZSTD_forceIgnoreChecksum_e::ZSTD_d_ignoreChecksum as i32,
-        );
-        if ERR_isError(rc) {
-            return Err(ERR_getErrorName(rc).to_string());
-        }
-    }
+    configure_zstd_decoder(&mut dctx, ZSTD_format_e::ZSTD_f_zstd1, ignore_checksum)?;
     let mut total_in = 0usize;
     let mut total_out = 0usize;
     let mut frame_complete = false;
@@ -1578,44 +1622,16 @@ fn stream_decompress_zstd_file_to_writer<W: Write>(
 fn stream_decompress_zstd_file(
     input: &Path,
     out_path: Option<&Path>,
+    replace: bool,
+    source: Option<&fs::Metadata>,
     ignore_checksum: bool,
 ) -> Result<(usize, usize), String> {
-    match out_path {
-        Some(path) => {
-            let tmp_path = path.with_extension(format!(
-                "{}.tmp.{}",
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or("out"),
-                std::process::id()
-            ));
-            let file = File::options()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| format!("{}: {e}", tmp_path.display()))?;
-            let mut writer = BufWriter::with_capacity(FILE_OUTPUT_BUFFER_SIZE, file);
-            match stream_decompress_zstd_file_to_writer(input, &mut writer, ignore_checksum) {
-                Ok(sizes) => {
-                    drop(writer);
-                    if let Err(err) = fs::rename(&tmp_path, path) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!("{}: {err}", path.display()));
-                    }
-                    Ok(sizes)
-                }
-                Err(err) => {
-                    drop(writer);
-                    let _ = fs::remove_file(&tmp_path);
-                    Err(err)
-                }
-            }
-        }
-        None => {
-            let stdout = io::stdout();
-            let mut writer = stdout.lock();
-            stream_decompress_zstd_file_to_writer(input, &mut writer, ignore_checksum)
-        }
+    if let Some(path) = out_path {
+        with_output_file(path, replace, source, |writer| {
+            stream_decompress_zstd_file_to_writer(input, writer, ignore_checksum)
+        })
+    } else {
+        stream_decompress_zstd_file_to_writer(input, &mut io::stdout().lock(), ignore_checksum)
     }
 }
 
@@ -1753,49 +1769,34 @@ fn decompressed_bound_for_format(src: &[u8], format: ZSTD_format_e) -> Result<us
     usize::try_from(bound).map_err(|_| "decompressed bound exceeds addressable memory".to_string())
 }
 
-fn strip_decode_checksums(src: &[u8], format: ZSTD_format_e) -> Result<Vec<u8>, String> {
-    let mut stripped = Vec::with_capacity(src.len());
-    let mut cursor = src;
-    while !cursor.is_empty() {
-        let info = ZSTD_findFrameSizeInfo(cursor, format);
-        if ERR_isError(info.compressedSize) || info.decompressedBound == ZSTD_CONTENTSIZE_ERROR {
-            return Err(format!(
-                "frame walk failed: {}",
-                ERR_getErrorName(info.compressedSize)
-            ));
-        }
-        let frame = &cursor[..info.compressedSize];
-        let is_skippable = format == ZSTD_format_e::ZSTD_f_zstd1
-            && frame.len() >= 4
-            && (u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]])
-                & ZSTD_MAGIC_SKIPPABLE_MASK)
-                == ZSTD_MAGIC_SKIPPABLE_START;
-        if is_skippable {
-            stripped.extend_from_slice(frame);
-        } else {
-            let fhd_index = if format == ZSTD_format_e::ZSTD_f_zstd1 {
-                4
-            } else {
-                0
-            };
-            if frame.len() <= fhd_index {
-                return Err("frame walk failed: Src size is incorrect".to_string());
-            }
-            let has_checksum = frame[fhd_index] & 0b0000_0100 != 0;
-            if has_checksum {
-                if frame.len() < 4 {
-                    return Err("frame walk failed: Src size is incorrect".to_string());
-                }
-                let frame_start = stripped.len();
-                stripped.extend_from_slice(&frame[..frame.len() - 4]);
-                stripped[frame_start + fhd_index] &= !0b0000_0100;
-            } else {
-                stripped.extend_from_slice(frame);
-            }
-        }
-        cursor = &cursor[info.compressedSize..];
+fn configure_zstd_decoder(
+    dctx: &mut zstd_pure_rs::prelude::ZSTD_DCtx,
+    format: ZSTD_format_e,
+    ignore_checksum: bool,
+) -> Result<(), String> {
+    let rc = ZSTD_DCtx_setFormat(dctx, format);
+    if ERR_isError(rc) {
+        return Err(ERR_getErrorName(rc).to_string());
     }
-    Ok(stripped)
+    let rc = ZSTD_DCtx_setParameter(
+        dctx,
+        ZSTD_dParameter::ZSTD_d_windowLogMax,
+        DECODE_WINDOW_LOG_MAX,
+    );
+    if ERR_isError(rc) {
+        return Err(ERR_getErrorName(rc).to_string());
+    }
+    if ignore_checksum {
+        let rc = ZSTD_DCtx_setParameter(
+            dctx,
+            ZSTD_dParameter::ZSTD_d_forceIgnoreChecksum,
+            ZSTD_forceIgnoreChecksum_e::ZSTD_d_ignoreChecksum as i32,
+        );
+        if ERR_isError(rc) {
+            return Err(ERR_getErrorName(rc).to_string());
+        }
+    }
+    Ok(())
 }
 
 fn decompress_bytes(
@@ -1814,13 +1815,6 @@ fn decompress_bytes(
     } else {
         ZSTD_format_e::ZSTD_f_zstd1
     };
-    let decoded_src;
-    let src = if ignore_checksum {
-        decoded_src = strip_decode_checksums(src, format)?;
-        decoded_src.as_slice()
-    } else {
-        src
-    };
     // Validates the frame layout (and gives the frame-walk error message
     // for malformed input) without trusting the sizes it declares.
     decompressed_bound_for_format(src, format)?;
@@ -1829,14 +1823,7 @@ fn decompress_bytes(
     // through many tiny blocks) far more output than the input produces,
     // so the output is not allocated up front from those sizes.
     let mut dctx = ZSTD_createDCtx();
-    if magicless {
-        let _ = ZSTD_DCtx_setFormat(&mut dctx, format);
-    }
-    let _ = ZSTD_DCtx_setParameter(
-        &mut dctx,
-        ZSTD_dParameter::ZSTD_d_windowLogMax,
-        DECODE_WINDOW_LOG_MAX,
-    );
+    configure_zstd_decoder(&mut dctx, format, ignore_checksum)?;
     if let Some(d) = dict {
         let rc = ZSTD_DCtx_loadDictionary(&mut dctx, d);
         if ERR_isError(rc) {
@@ -1894,19 +1881,26 @@ fn run_filter(command: &str, args: &[&str], src: &[u8], format: &str) -> Result<
         .stdin
         .take()
         .ok_or_else(|| format!("{format} support is unavailable: stdin pipe not opened"))?;
-    let src = src.to_vec();
-    let format_for_writer = format.to_string();
-    let writer = std::thread::spawn(move || {
-        stdin
-            .write_all(&src)
-            .map_err(|e| format!("{format_for_writer} encoder/decoder input failed: {e}"))
-    });
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{format} encoder/decoder failed: {e}"))?;
-    let write_result = writer
-        .join()
-        .map_err(|_| format!("{format} encoder/decoder input thread panicked"))?;
+    let (out, write_result) = std::thread::scope(|scope| {
+        let writer = match std::thread::Builder::new().spawn_scoped(scope, move || {
+            stdin
+                .write_all(src)
+                .map_err(|e| format!("{format} encoder/decoder input failed: {e}"))
+        }) {
+            Ok(writer) => writer,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{format} encoder/decoder input thread failed to start: {err}"));
+            }
+        };
+        let out = child.wait_with_output();
+        let write_result = writer
+            .join()
+            .map_err(|_| format!("{format} encoder/decoder input thread panicked"))?;
+        let out = out.map_err(|e| format!("{format} encoder/decoder failed: {e}"))?;
+        Ok((out, write_result))
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let detail = stderr.trim();
@@ -1973,6 +1967,10 @@ fn gzip_payload_bounds(src: &[u8]) -> Result<(usize, usize), String> {
         if pos + 2 > src.len() {
             return Err("gzip header is truncated".into());
         }
+        let expected = u16::from_le_bytes([src[pos], src[pos + 1]]);
+        if crc32_ieee(&src[..pos]) as u16 != expected {
+            return Err("gzip header checksum mismatch".into());
+        }
         pos += 2;
     }
     if pos + 8 > src.len() {
@@ -1981,34 +1979,23 @@ fn gzip_payload_bounds(src: &[u8]) -> Result<(usize, usize), String> {
     Ok((pos, src.len() - 8))
 }
 
-fn read_deflate_bits(src: &[u8], bit_pos: &mut usize, bits: usize) -> Result<u32, String> {
-    let mut value = 0u32;
-    for bit in 0..bits {
-        let byte_pos = *bit_pos / 8;
-        if byte_pos >= src.len() {
-            return Err("gzip deflate stream is truncated".into());
-        }
-        let bit_in_byte = *bit_pos % 8;
-        value |= u32::from((src[byte_pos] >> bit_in_byte) & 1) << bit;
-        *bit_pos += 1;
-    }
-    Ok(value)
-}
-
 fn gzip_decompress_stored_blocks(src: &[u8]) -> Result<Vec<u8>, String> {
     let (payload_start, trailer_start) = gzip_payload_bounds(src)?;
     let payload = &src[payload_start..trailer_start];
-    let mut bit_pos = 0usize;
+    let mut byte_pos = 0;
     let mut dst = Vec::new();
 
     loop {
-        let final_block = read_deflate_bits(payload, &mut bit_pos, 1)? != 0;
-        let block_type = read_deflate_bits(payload, &mut bit_pos, 2)?;
-        if block_type != 0 {
+        // Stored blocks end on byte boundaries. Their three header bits
+        // occupy the low bits of the next byte, followed by padding.
+        let header = *payload
+            .get(byte_pos)
+            .ok_or("gzip deflate stream is truncated")?;
+        let final_block = header & 1 != 0;
+        if header & 0b110 != 0 {
             return Err("gzip deflate stream uses unsupported compressed blocks".into());
         }
-        bit_pos = (bit_pos + 7) & !7;
-        let byte_pos = bit_pos / 8;
+        byte_pos += 1;
         if byte_pos + 4 > payload.len() {
             return Err("gzip stored block header is truncated".into());
         }
@@ -2022,11 +2009,16 @@ fn gzip_decompress_stored_blocks(src: &[u8]) -> Result<Vec<u8>, String> {
         if data_end > payload.len() {
             return Err("gzip stored block is truncated".into());
         }
+        dst.try_reserve(usize::from(len))
+            .map_err(|_| "cannot allocate memory for the decompressed output")?;
         dst.extend_from_slice(&payload[data_start..data_end]);
-        bit_pos = data_end * 8;
         if final_block {
+            if data_end != payload.len() {
+                return Err("gzip stream contains data after the final block".into());
+            }
             break;
         }
+        byte_pos = data_end;
     }
 
     let expected_crc = u32::from_le_bytes([
@@ -2102,6 +2094,13 @@ fn looks_like_zstd_input(src: &[u8], magicless: bool) -> bool {
     magic == ZSTD_MAGICNUMBER || (magic & ZSTD_MAGIC_SKIPPABLE_MASK) == ZSTD_MAGIC_SKIPPABLE_START
 }
 
+fn grow_compressed_output(dst: &mut Vec<u8>, additional: usize) -> Result<(), String> {
+    dst.try_reserve(additional)
+        .map_err(|_| "cannot allocate memory for the compressed output")?;
+    dst.resize(dst.len() + additional, 0);
+    Ok(())
+}
+
 fn compress_bytes(
     src: &[u8],
     level: i32,
@@ -2117,7 +2116,8 @@ fn compress_bytes(
     if ERR_isError(bound) {
         return Err(format!("compressBound error: {}", ERR_getErrorName(bound)));
     }
-    let mut dst = vec![0u8; bound.max(32)];
+    let mut dst = Vec::new();
+    grow_compressed_output(&mut dst, bound.max(32))?;
     let format = if magicless {
         ZSTD_format_e::ZSTD_f_zstd1_magicless
     } else {
@@ -2175,7 +2175,7 @@ fn compress_bytes(
                 break;
             }
             if src_pos < src.len() && dst_pos == dst.len() {
-                dst.resize(dst.len() + ZSTD_CStreamOutSize().max(32), 0);
+                grow_compressed_output(&mut dst, ZSTD_CStreamOutSize().max(32))?;
             }
         }
         loop {
@@ -2187,7 +2187,7 @@ fn compress_bytes(
                 break;
             }
             if dst_pos == dst.len() {
-                dst.resize(dst.len() + rc.max(ZSTD_CStreamOutSize()).max(32), 0);
+                grow_compressed_output(&mut dst, rc.max(ZSTD_CStreamOutSize()).max(32))?;
             }
         }
         dst.truncate(dst_pos);
@@ -2207,8 +2207,11 @@ fn crc32_ieee(src: &[u8]) -> u32 {
     !crc
 }
 
-fn gzip_stored_blocks(src: &[u8]) -> Vec<u8> {
-    let mut dst = Vec::with_capacity(src.len().saturating_add((src.len() / 65_535 + 1) * 5 + 18));
+fn gzip_stored_blocks(src: &[u8]) -> Result<Vec<u8>, String> {
+    let blocks = src.len().div_ceil(65_535).max(1);
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(src.len().saturating_add(blocks * 5 + 18))
+        .map_err(|_| "cannot allocate memory for the compressed output")?;
     dst.extend_from_slice(&[
         0x1f, 0x8b, // gzip magic
         0x08, // deflate
@@ -2236,7 +2239,7 @@ fn gzip_stored_blocks(src: &[u8]) -> Vec<u8> {
 
     dst.extend_from_slice(&crc32_ieee(src).to_le_bytes());
     dst.extend_from_slice(&(src.len() as u32).to_le_bytes());
-    dst
+    Ok(dst)
 }
 
 fn compress_bytes_for_format(
@@ -2270,7 +2273,7 @@ fn compress_bytes_for_format(
             if magicless {
                 return Err("--format=gzip does not support --magicless".into());
             }
-            Ok(gzip_stored_blocks(src))
+            gzip_stored_blocks(src)
         }
         "xz" | "lzma" | "lz4" => {
             if dict.is_some() {
@@ -2463,83 +2466,84 @@ fn run() -> Result<(), String> {
         if remove_src_file && display_level >= 2 {
             eprintln!("Since it's a destructive operation, input files will not be removed. ");
         }
-        prepare_output_path(Some(out_path), cli.force, display_level, has_stdin_input)?;
-        let file = File::create(out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;
-        let mut writer = BufWriter::with_capacity(FILE_OUTPUT_BUFFER_SIZE, file);
-        let mut total_src_size = 0usize;
-        let mut total_dst_size = 0usize;
         for input in &inputs {
-            let checksum = checksum_directive.unwrap_or(true);
-            if decompress
-                && input != Path::new("-")
-                && output_format == "zstd"
-                && dict_ref.is_none()
-                && !cli.magicless
-                && file_starts_like_zstd(input).map_err(|e| format!("{}: {e}", input.display()))?
-            {
-                let (src_len, dst_len) = stream_decompress_zstd_file_to_writer(
-                    input,
-                    &mut writer,
-                    checksum_directive == Some(false),
-                )?;
-                total_src_size = total_src_size.saturating_add(src_len);
-                total_dst_size = total_dst_size.saturating_add(dst_len);
-                continue;
-            }
-            if !decompress
-                && input != Path::new("-")
-                && output_format == "zstd"
-                && dict_ref.is_none()
-                && !cli.magicless
-                && window_log.is_none()
-            {
-                let (src_len, dst_len) = stream_buffered_compress_zstd_file_to_writer(
-                    input,
-                    &mut writer,
-                    effective_level,
-                    checksum,
-                    content_size,
-                    nb_workers,
-                    job_size,
-                    overlap_log,
-                )?;
-                total_src_size = total_src_size.saturating_add(src_len);
-                total_dst_size = total_dst_size.saturating_add(dst_len);
-                continue;
-            }
-            let src = read_input(input).map_err(|e| format!("{}: {e}", input.display()))?;
-            total_src_size = total_src_size.saturating_add(src.len());
-            let dst = if decompress {
-                decompress_or_passthrough_bytes(
-                    input,
-                    &src,
-                    dict_ref,
-                    cli.magicless,
-                    checksum_directive == Some(false),
-                    pass_through,
-                )?
-            } else {
-                compress_bytes_for_format(
-                    &src,
-                    effective_level,
-                    dict_ref,
-                    checksum,
-                    content_size,
-                    dict_id,
-                    cli.magicless,
-                    window_log,
-                    output_format,
-                    input != Path::new("-"),
-                )?
-            };
-            writer
-                .write_all(&dst)
-                .map_err(|e| format!("{}: {e}", out_path.display()))?;
-            total_dst_size = total_dst_size.saturating_add(dst.len());
+            reject_same_input_output(input, Some(out_path))?;
         }
-        writer
-            .flush()
-            .map_err(|e| format!("{}: {e}", out_path.display()))?;
+        let replace = prepare_output_path(Some(out_path), cli.force, display_level, has_stdin_input)?;
+        let (total_src_size, total_dst_size) = with_output_file(out_path, replace, None, |writer| {
+            let mut total_src_size = 0usize;
+            let mut total_dst_size = 0usize;
+            for input in &inputs {
+                let checksum = checksum_directive.unwrap_or(true);
+                if decompress
+                    && input != Path::new("-")
+                    && output_format == "zstd"
+                    && dict_ref.is_none()
+                    && !cli.magicless
+                    && file_starts_like_zstd(input).map_err(|e| format!("{}: {e}", input.display()))?
+                {
+                    let (src_len, dst_len) = stream_decompress_zstd_file_to_writer(
+                        input,
+                        writer,
+                        checksum_directive == Some(false),
+                    )?;
+                    total_src_size = total_src_size.saturating_add(src_len);
+                    total_dst_size = total_dst_size.saturating_add(dst_len);
+                    continue;
+                }
+                if !decompress
+                    && input != Path::new("-")
+                    && output_format == "zstd"
+                    && dict_ref.is_none()
+                    && !cli.magicless
+                    && window_log.is_none()
+                {
+                    let (src_len, dst_len) = stream_buffered_compress_zstd_file_to_writer(
+                        input,
+                        writer,
+                        effective_level,
+                        checksum,
+                        content_size,
+                        nb_workers,
+                        job_size,
+                        overlap_log,
+                    )?;
+                    total_src_size = total_src_size.saturating_add(src_len);
+                    total_dst_size = total_dst_size.saturating_add(dst_len);
+                    continue;
+                }
+                let src = read_input(input).map_err(|e| format!("{}: {e}", input.display()))?;
+                total_src_size = total_src_size.saturating_add(src.len());
+                let dst = if decompress {
+                    decompress_or_passthrough_bytes(
+                        input,
+                        &src,
+                        dict_ref,
+                        cli.magicless,
+                        checksum_directive == Some(false),
+                        pass_through,
+                    )?
+                } else {
+                    compress_bytes_for_format(
+                        &src,
+                        effective_level,
+                        dict_ref,
+                        checksum,
+                        content_size,
+                        dict_id,
+                        cli.magicless,
+                        window_log,
+                        output_format,
+                        input != Path::new("-"),
+                    )?
+                };
+                writer
+                    .write_all(&dst)
+                    .map_err(|e| format!("{}: {e}", out_path.display()))?;
+                total_dst_size = total_dst_size.saturating_add(dst.len());
+            }
+            Ok((total_src_size, total_dst_size))
+        })?;
         if should_remove_source(remove_concatenated_sources, Some(out_path)) {
             for input in &inputs {
                 remove_source_file(input)?;
@@ -2583,14 +2587,22 @@ fn run() -> Result<(), String> {
             )?
         };
         reject_same_input_output(input, out_path.as_deref())?;
-        if !test_mode {
+        let replace = if !test_mode {
             prepare_output_path(
                 out_path.as_deref(),
                 cli.force,
                 display_level,
                 has_stdin_input,
-            )?;
-        }
+            )?
+        } else {
+            false
+        };
+        // Upstream transfers the stat of regular source files only.
+        let source_stat = if input == Path::new("-") {
+            None
+        } else {
+            fs::metadata(input).ok().filter(|meta| meta.is_file())
+        };
         let output_is_stdout = out_path.is_none();
         let effective_pass_through = effective_decompress_pass_through(
             pass_through,
@@ -2617,6 +2629,8 @@ fn run() -> Result<(), String> {
                 stream_decompress_zstd_file(
                     input,
                     out_path.as_deref(),
+                    replace,
+                    source_stat.as_ref(),
                     checksum_directive == Some(false),
                 )?
             };
@@ -2656,6 +2670,8 @@ fn run() -> Result<(), String> {
             let (src_len, dst_len) = stream_buffered_compress_zstd_file(
                 input,
                 out_path.as_deref(),
+                replace,
+                source_stat.as_ref(),
                 effective_level,
                 checksum,
                 content_size,
@@ -2711,11 +2727,13 @@ fn run() -> Result<(), String> {
             }
             continue;
         }
-        let out_label = out_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<stdout>".into());
-        write_output(out_path.as_deref(), &dst).map_err(|e| format!("{out_label}: {e}"))?;
+        if let Some(path) = out_path.as_deref() {
+            with_output_file(path, replace, source_stat.as_ref(), |writer| {
+                writer.write_all(&dst).map_err(|e| format!("{}: {e}", path.display()))
+            })?;
+        } else {
+            io::stdout().write_all(&dst).map_err(|e| format!("<stdout>: {e}"))?;
+        }
         if should_remove_source(remove_src_file, out_path.as_deref()) {
             remove_source_file(input)?;
         }
@@ -3315,7 +3333,7 @@ mod tests {
     #[test]
     fn gzip_stored_blocks_roundtrip_and_validate_trailer() {
         let payload = b"stored gzip payload ".repeat(5000);
-        let gz = gzip_stored_blocks(&payload);
+        let gz = gzip_stored_blocks(&payload).unwrap();
         assert_eq!(gzip_decompress_stored_blocks(&gz).unwrap(), payload);
 
         let mut corrupted = gz.clone();
@@ -3325,6 +3343,45 @@ mod tests {
             gzip_decompress_stored_blocks(&corrupted).unwrap_err(),
             "gzip checksum mismatch"
         );
+    }
+
+    #[test]
+    fn gzip_stored_blocks_accept_valid_header_checksum() {
+        let payload = b"stored gzip payload with a header checksum";
+        let mut gz = gzip_stored_blocks(payload).unwrap();
+        gz[3] |= 0x02;
+        let header_checksum = (crc32_ieee(&gz[..10]) as u16).to_le_bytes();
+        gz.splice(10..10, header_checksum);
+
+        assert_eq!(gzip_decompress_stored_blocks(&gz).unwrap(), payload);
+
+        // zlib (upstream's gzip support) rejects a wrong header CRC ...
+        let mut bad = gz.clone();
+        bad[10] ^= 1;
+        assert!(gzip_decompress_stored_blocks(&bad).is_err());
+        // ... and bytes between the final block and the trailer.
+        let mut trailing = gzip_stored_blocks(payload).unwrap();
+        let trailer_start = trailing.len() - 8;
+        trailing.splice(trailer_start..trailer_start, [0, 0]);
+        assert!(gzip_decompress_stored_blocks(&trailing).is_err());
+    }
+
+    #[test]
+    fn output_is_committed_only_after_the_writer_succeeds() {
+        let path = env::temp_dir().join(format!("zstd-output-commit-{}.zst", std::process::id()));
+        with_output_file(&path, false, None, |writer| {
+            writer.write_all(b"previous output").map_err(|err| err.to_string())
+        })
+        .unwrap();
+
+        let result: Result<(), String> = with_output_file(&path, true, None, |writer| {
+            writer.write_all(b"partial output").map_err(|err| err.to_string())?;
+            Err("processing failed".into())
+        });
+
+        assert_eq!(result.unwrap_err(), "processing failed");
+        assert_eq!(fs::read(&path).unwrap(), b"previous output");
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

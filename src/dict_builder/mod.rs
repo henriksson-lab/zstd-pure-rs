@@ -18,6 +18,29 @@ pub use zdict::{
     ZDICT_trainFromBuffer_legacy,
 };
 
+use crate::common::error::{ErrorCode, ERROR};
+
+/// Rust: a trainer buffer that upstream mallocs and NULL-checks, so an
+/// allocation failure returns `memory_allocation` instead of aborting.
+fn training_vec<T: Clone>(count: usize, value: T) -> Result<Vec<T>, usize> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(count)
+        .map_err(|_| ERROR(ErrorCode::MemoryAllocation))?;
+    buffer.resize(count, value);
+    Ok(buffer)
+}
+
+/// `training_vec` for upstream's malloc + memcpy copies.
+fn training_copy<T: Copy>(source: &[T]) -> Result<Vec<T>, usize> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(source.len())
+        .map_err(|_| ERROR(ErrorCode::MemoryAllocation))?;
+    buffer.extend_from_slice(source);
+    Ok(buffer)
+}
+
 /// Check explicit C-style lengths before trainers turn samples into raw
 /// pointers. The checked sum also bounds every partial sample offset.
 pub(crate) fn validate_training_buffers(
@@ -27,8 +50,6 @@ pub(crate) fn validate_training_buffers(
     sizes: &[usize],
     count: u32,
 ) -> Result<usize, usize> {
-    use crate::common::error::{ErrorCode, ERROR};
-
     if capacity > dict.len() {
         return Err(ERROR(ErrorCode::DstSizeTooSmall));
     }

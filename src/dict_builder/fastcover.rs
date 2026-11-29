@@ -150,7 +150,8 @@ pub mod fastcover_c {
                 FASTCOVER_hashPtrToIndex(ctx.samples.add(activeSegment.end as usize), f, d)
             };
             if segmentFreqs[idx] == 0 {
-                activeSegment.score += freqs[idx];
+                // U32 arithmetic wraps as upstream's does.
+                activeSegment.score = activeSegment.score.wrapping_add(freqs[idx]);
             }
             activeSegment.end += 1;
             // U16 counters wrap as upstream's do (> 65535 hits in one window).
@@ -161,7 +162,7 @@ pub mod fastcover_c {
                 };
                 segmentFreqs[delIndex] = segmentFreqs[delIndex].wrapping_sub(1);
                 if segmentFreqs[delIndex] == 0 {
-                    activeSegment.score -= freqs[delIndex];
+                    activeSegment.score = activeSegment.score.wrapping_sub(freqs[delIndex]);
                 }
                 activeSegment.begin += 1;
             }
@@ -309,7 +310,10 @@ pub mod fastcover_c {
         ctx.accelParams = accelParams;
 
         /* The offsets of each file */
-        ctx.offsets = vec![0usize; nbSamples as usize + 1];
+        ctx.offsets = match crate::dict_builder::training_vec(nbSamples as usize + 1, 0usize) {
+            Ok(buffer) => buffer,
+            Err(error) => return error,
+        };
 
         /* Fill offsets from the samplesSizes */
         ctx.offsets[0] = 0;
@@ -556,13 +560,25 @@ pub mod fastcover_c {
             let error = crate::dict_builder::cover::COVER_dictSelectionError(
                 ERROR(ErrorCode::MemoryAllocation),
             );
-            COVER_best_finish(best, parameters, &error);
+            COVER_best_finish(best, parameters, error);
             return;
         }
         segmentFreqs.resize(frequency_count, 0u16);
-        let mut dict = vec![0u8; dictBufferCapacity];
+        let Ok(mut dict) = crate::dict_builder::training_vec(dictBufferCapacity, 0u8) else {
+            let error = crate::dict_builder::cover::COVER_dictSelectionError(
+                ERROR(ErrorCode::MemoryAllocation),
+            );
+            COVER_best_finish(best, parameters, error);
+            return;
+        };
         /* Copy the frequencies because we need to modify them */
-        let mut freqs = ctx.freqs.clone();
+        let Ok(mut freqs) = crate::dict_builder::training_copy(&ctx.freqs) else {
+            let error = crate::dict_builder::cover::COVER_dictSelectionError(
+                ERROR(ErrorCode::MemoryAllocation),
+            );
+            COVER_best_finish(best, parameters, error);
+            return;
+        };
         let selection = {
             let tail = FASTCOVER_buildDictionary(
                 ctx,
@@ -574,13 +590,12 @@ pub mod fastcover_c {
             );
             let nbFinalizeSamples =
                 (ctx.nbTrainSamples * ctx.accelParams.finalize as usize / 100) as u32;
-            let content = dict[tail..dictBufferCapacity].to_vec();
             let total_samples_size = ctx.offsets[ctx.nbSamples];
             let samples = unsafe { core::slice::from_raw_parts(ctx.samples, total_samples_size) };
             let samplesSizes =
                 unsafe { core::slice::from_raw_parts(ctx.samplesSizes, ctx.nbSamples) };
             let selection = COVER_selectDict(
-                &content,
+                &dict[tail..dictBufferCapacity],
                 dictBufferCapacity,
                 dictBufferCapacity - tail,
                 samples,
@@ -595,7 +610,7 @@ pub mod fastcover_c {
             let _ = COVER_dictSelectionIsError(&selection); /* C logs/cleanups; best_finish still called */
             selection
         };
-        COVER_best_finish(best, parameters, &selection);
+        COVER_best_finish(best, parameters, selection);
         // `selection` (and its Vec) drops here == COVER_dictSelectionFree.
     }
 

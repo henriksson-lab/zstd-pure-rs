@@ -133,3 +133,26 @@ fn dump_trained_dict_for_cross_check() {
     std::fs::write(".tmpccc/trained.dict", &dict).unwrap();
     std::fs::write(".tmpccc/sample.bin", &samples[..sizes[0] * 4]).unwrap();
 }
+
+/// One d-mer filling a 20 MB window: its 16-bit in-window counter wraps
+/// and the segment score passes u32::MAX, which upstream's U32 arithmetic
+/// wraps (overflow-checked builds panicked). Expected values from upstream.
+#[test]
+fn fastcover_segment_score_wraps_like_upstream() {
+    let nb = 10;
+    let samples = vec![0u8; 20_000_000];
+    let sizes = vec![samples.len() / nb; nb];
+    let k = 20_000_000u32;
+    let mut dict = vec![0u8; k as usize];
+    let params = ZDICT_fastCover_params_t {
+        k,
+        d: 8,
+        f: 20,
+        accel: 1,
+        splitPoint: 1.0,
+        ..Default::default()
+    };
+    let n = ZDICT_trainFromBuffer_fastCover(&mut dict, k as usize, &samples, &sizes, nb as u32, params);
+    assert_eq!(n, 13_959_318);
+    assert_eq!(zstd_pure_rs::common::xxhash::XXH64(&dict[..n], 0), 0x12bddad33e58f69a);
+}

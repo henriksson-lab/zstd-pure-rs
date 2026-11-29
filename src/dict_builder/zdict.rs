@@ -1055,7 +1055,7 @@ fn ZDICT_trainFromBuffer_unsafe_legacy(
         core::cmp::max(DICTLISTSIZE_DEFAULT, nbSamples),
         (maxDictSize / 16) as u32,
     );
-    let mut dictList = vec![dictItem::default(); dictListSize as usize];
+    let dictList = super::training_vec(dictListSize as usize, dictItem::default());
     let selectivity = if params.selectivityLevel == 0 {
         g_selectivity_default
     } else {
@@ -1071,6 +1071,9 @@ fn ZDICT_trainFromBuffer_unsafe_legacy(
     let dictSize;
 
     /* checks */
+    let Ok(mut dictList) = dictList else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
     if maxDictSize < ZDICT_DICTSIZE_MIN {
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
@@ -1169,7 +1172,10 @@ pub fn ZDICT_trainFromBuffer_legacy(
     if sBuffSize < ZDICT_MIN_SAMPLES_SIZE {
         return 0; /* not enough content => no dictionary */
     }
-    let mut newBuff = vec![0u8; sBuffSize + NOISELENGTH];
+    let mut newBuff = match super::training_vec(sBuffSize + NOISELENGTH, 0u8) {
+        Ok(buffer) => buffer,
+        Err(error) => return error,
+    };
     newBuff[..sBuffSize].copy_from_slice(&samplesBuffer[..sBuffSize]);
     ZDICT_fillNoise(&mut newBuff[sBuffSize..], NOISELENGTH); /* guard band */
     ZDICT_trainFromBuffer_unsafe_legacy(
@@ -1326,11 +1332,10 @@ pub fn ZDICT_finalizeDictionary(
     {
         let dictSize = hSize + paddingSize + dictContentSize;
 
-        /* header | padding | content. Content copied first because
-         * `customDictContent` and `dictBuffer` may overlap (use a temp). */
+        /* header | padding | content */
         let content_dst = hSize + paddingSize;
-        let content: Vec<u8> = customDictContent[..dictContentSize].to_vec();
-        dictBuffer[content_dst..content_dst + dictContentSize].copy_from_slice(&content);
+        dictBuffer[content_dst..content_dst + dictContentSize]
+            .copy_from_slice(&customDictContent[..dictContentSize]);
         dictBuffer[..hSize].copy_from_slice(&header[..hSize]);
         for b in &mut dictBuffer[hSize..hSize + paddingSize] {
             *b = 0;

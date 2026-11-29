@@ -93,14 +93,16 @@ pub fn COVER_map_init(map: &mut COVER_map_t, size: u32) -> i32 {
     map.sizeLog = ZSTD_highbit32(size) + 2;
     map.size = 1u32 << map.sizeLog;
     map.sizeMask = map.size - 1;
-    // malloc can't fail-soft in Rust; vec! aborts on OOM. Mirror success.
-    map.data = vec![
+    let Ok(data) = super::training_vec(
+        map.size as usize,
         COVER_map_pair_t {
             key: MAP_EMPTY_VALUE,
             value: MAP_EMPTY_VALUE
-        };
-        map.size as usize
-    ];
+        },
+    ) else {
+        return 0;
+    };
+    map.data = data;
     1
 }
 
@@ -289,14 +291,13 @@ unsafe fn COVER_cmp8(ctx: &COVER_ctx_t, lp: *const u8, rp: *const u8) -> i32 {
 
 /// Port of `stableSort`. Upstream uses `qsort_r` with `COVER_strict_cmp`
 /// (ties broken by element address); the documented intent (cover.c:695)
-/// is a stable sort by dmer content. We use Rust's stable `sort_by` on the
-/// content comparator — equal dmers keep their input-position order (the
-/// suffix array is initialized to `[0, 1, 2, …]`).
+/// is a stable sort by dmer content. Compare equal dmers by input position
+/// to get that ordering with an in-place sort.
 fn stableSort(ctx: &mut COVER_ctx_t) {
     let samples = ctx.samples;
     let d = ctx.d;
-    ctx.suffix.sort_by(|&a, &b| unsafe {
-        if d <= 8 {
+    ctx.suffix.sort_unstable_by(|&a, &b| unsafe {
+        let order = if d <= 8 {
             let mask: u64 = if d == 8 {
                 u64::MAX
             } else {
@@ -309,7 +310,8 @@ fn stableSort(ctx: &mut COVER_ctx_t) {
             let la = core::slice::from_raw_parts(samples.add(a as usize), d as usize);
             let lb = core::slice::from_raw_parts(samples.add(b as usize), d as usize);
             la.cmp(lb)
-        }
+        };
+        order.then_with(|| a.cmp(&b))
     });
 }
 
@@ -559,9 +561,18 @@ fn COVER_ctx_init(
     /* Partial suffix array */
     ctx.suffixSize =
         trainingSamplesSize - core::cmp::max(d as usize, core::mem::size_of::<u64>()) + 1;
-    ctx.suffix = vec![0u32; ctx.suffixSize];
-    ctx.dmerAt = vec![0u32; ctx.suffixSize];
-    ctx.offsets = vec![0usize; nbSamples as usize + 1];
+    let Ok(suffix) = super::training_vec(ctx.suffixSize, 0u32) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
+    let Ok(dmerAt) = super::training_vec(ctx.suffixSize, 0u32) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
+    let Ok(offsets) = super::training_vec(nbSamples as usize + 1, 0usize) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
+    ctx.suffix = suffix;
+    ctx.dmerAt = dmerAt;
+    ctx.offsets = offsets;
     ctx.freqs = Vec::new();
     ctx.d = d;
 
@@ -808,12 +819,12 @@ pub fn COVER_best_start(best: &mut COVER_best_t) {
 }
 
 /// Port of `COVER_best_finish`. If `selection` is the best so far, save its
-/// dictionary and parameters. (Takes `selection` by ref; the caller frees it
-/// afterwards, as in C.)
+/// dictionary and parameters (moving the selected buffer instead of copying
+/// it; the caller's `COVER_dictSelectionFree` is the drop).
 pub fn COVER_best_finish(
     best: &mut COVER_best_t,
     parameters: ZDICT_cover_params_t,
-    selection: &COVER_dictSelection_t,
+    selection: COVER_dictSelection_t,
 ) {
     let compressedSize = selection.totalCompressedSize;
     let dictSize = selection.dictSize;
@@ -824,7 +835,8 @@ pub fn COVER_best_finish(
     if compressedSize < best.compressedSize {
         /* Save the dictionary, parameters, and size (skip if dict is NULL). */
         if !selection.dictContent.is_empty() {
-            best.dict = selection.dictContent[..dictSize].to_vec();
+            best.dict = selection.dictContent;
+            best.dict.truncate(dictSize);
             best.dictSize = dictSize;
             best.parameters = parameters;
             best.compressedSize = compressedSize;
@@ -881,8 +893,13 @@ pub fn COVER_selectDict(
     let largestDict;
     let largestCompressed;
     let origContentSize = dictContentSize;
-    let mut largestDictbuffer = vec![0u8; dictBufferCapacity];
-    let mut candidateDictBuffer = vec![0u8; dictBufferCapacity];
+    let (mut largestDictbuffer, mut candidateDictBuffer) = match (
+        super::training_vec(dictBufferCapacity, 0u8),
+        super::training_vec(dictBufferCapacity, 0u8),
+    ) {
+        (Ok(largest), Ok(candidate)) => (largest, candidate),
+        _ => return COVER_dictSelectionError(dictContentSize),
+    };
     let regressionTolerance = (params.shrinkDictMaxRegression as f64 / 100.0) + 1.00;
 
     /* Initial dictionary size and compressed size */
@@ -1037,7 +1054,7 @@ pub fn ZDICT_trainFromBuffer_cover(
         ctx.freqs = freqs;
         // ZDICT_finalizeDictionary(dict, cap, dict + tail, cap - tail, ...).
         // `customDictContent` overlaps `dictBuffer`; copy it out to break the
-        // borrow (finalizeDictionary also copies internally to handle overlap).
+        // borrow.
         let content: Vec<u8> = dictBuffer[tail..dictBufferCapacity].to_vec();
         dictionarySize = ZDICT_finalizeDictionary(
             dictBuffer,
@@ -1069,10 +1086,20 @@ fn COVER_tryParameters(
 
     let totalCompressedSize = ERROR(ErrorCode::Generic);
     let mut activeDmers = COVER_map_t::default();
-    let mut dict = vec![0u8; dictBufferCapacity];
+    let Ok(mut dict) = super::training_vec(dictBufferCapacity, 0u8) else {
+        COVER_best_finish(
+            best,
+            parameters,
+            COVER_dictSelectionError(ERROR(ErrorCode::Generic)),
+        );
+        return;
+    };
     let mut selection = COVER_dictSelectionError(ERROR(ErrorCode::Generic));
     /* Copy the frequencies because we need to modify them */
-    let mut freqs = ctx.freqs.clone();
+    let Ok(mut freqs) = super::training_copy(&ctx.freqs) else {
+        COVER_best_finish(best, parameters, selection);
+        return;
+    };
     if COVER_map_init(&mut activeDmers, parameters.k - parameters.d + 1) != 0 {
         let tail = COVER_buildDictionary(
             ctx,
@@ -1082,12 +1109,11 @@ fn COVER_tryParameters(
             dictBufferCapacity,
             parameters,
         );
-        let content = dict[tail..dictBufferCapacity].to_vec();
         let total_samples_size = ctx.offsets[ctx.nbSamples];
         let samples = unsafe { core::slice::from_raw_parts(ctx.samples, total_samples_size) };
         let samplesSizes = unsafe { core::slice::from_raw_parts(ctx.samplesSizes, ctx.nbSamples) };
         selection = COVER_selectDict(
-            &content,
+            &dict[tail..dictBufferCapacity],
             dictBufferCapacity,
             dictBufferCapacity - tail,
             samples,
@@ -1101,9 +1127,8 @@ fn COVER_tryParameters(
         );
         let _ = COVER_dictSelectionIsError(&selection);
     }
-    COVER_best_finish(best, parameters, &selection);
+    COVER_best_finish(best, parameters, selection);
     COVER_map_destroy(&mut activeDmers);
-    // `selection` drops here == COVER_dictSelectionFree.
 }
 
 /// Port of `ZDICT_optimizeTrainFromBuffer_cover`. Grid search over (d, k)

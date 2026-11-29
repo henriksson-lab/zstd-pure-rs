@@ -373,6 +373,28 @@ fn build_corpus() -> Corpus {
     Corpus { dicts, frames, blkseqs }
 }
 
+const WINDOW_SHRUNK: &str = " (window shrunk)";
+
+/// Whether the mutation `m` of frame `orig` declares a smaller window than
+/// `orig` (window descriptor, or the content size of a single-segment frame).
+fn window_shrunk(orig: &[u8], m: &[u8], magicless: bool) -> bool {
+    let f = if magicless { ZSTD_format_e::ZSTD_f_zstd1_magicless } else { ZSTD_format_e::ZSTD_f_zstd1 };
+    let (mut a, mut b) = (ZSTD_FrameHeader::default(), ZSTD_FrameHeader::default());
+    ZSTD_getFrameHeader_advanced(&mut a, orig, f) == 0
+        && ZSTD_getFrameHeader_advanced(&mut b, m, f) == 0
+        && a.frameType == ZSTD_FrameType_e::ZSTD_frame
+        && b.frameType == ZSTD_FrameType_e::ZSTD_frame
+        && b.windowSize < a.windowSize
+}
+
+fn corrupt_desc(corrupt: bool, desc: &str) -> String {
+    match (corrupt, desc.ends_with(WINDOW_SHRUNK)) {
+        (false, _) => String::new(),
+        (true, false) => "corrupt".into(),
+        (true, true) => "window".into(),
+    }
+}
+
 fn mutate(rng: &mut Rng, v: &[u8]) -> (Vec<u8>, String) {
     let mut m = v.to_vec();
     if m.is_empty() {
@@ -470,6 +492,8 @@ enum Sev {
     Output,
     ErrCode,
     ErrState,
+    /// Documented: offsets beyond a window shrunk by the corruption.
+    Window,
 }
 
 fn classify(c: &[Obs], r: &[Obs]) -> Option<(Sev, String)> {
@@ -1104,6 +1128,8 @@ struct Driver<'a> {
     hard: Option<String>,
     nops: usize,
     tainted: bool,
+    /// The next op decodes an input whose corruption shrank the window.
+    window_shrunk: bool,
 }
 
 impl<'a> Driver<'a> {
@@ -1130,6 +1156,7 @@ impl<'a> Driver<'a> {
     }
 
     fn run(&mut self, op: Op, corrupt: bool) -> Option<Vec<Obs>> {
+        let window_shrunk = std::mem::take(&mut self.window_shrunk);
         self.nops += 1;
         self.steps.push(Step::Op(op.clone(), corrupt));
         let rust_only = std::env::var_os("DAPISEQ_RUST_ONLY").is_some();
@@ -1158,6 +1185,24 @@ impl<'a> Driver<'a> {
         }
         self.log.push(line);
         if let Some((sev, msg)) = classify(&co, &ro) {
+            // Documented (PARITY_STATUS.md, "Offsets beyond the frame's
+            // window"): the corruption shrank the frame's window (window
+            // descriptor or single-segment content size), so offsets beyond
+            // it read upstream's whole history but only `windowSize` bytes
+            // (preceded by the dictionary) here. Soft, and the sequence
+            // ends: the two streams are no longer in the same state.
+            let window_class = window_shrunk
+                && matches!(op, Op::Stream { .. } | Op::Continue { .. })
+                && match sev {
+                    Sev::Output => true,
+                    Sev::Status => matches!(
+                        (&co[0], &ro[0]),
+                        (Obs::Ret(x), Obs::Ret(y)) if !ERR_isError(*x)
+                            && ZSTD_getErrorCode(*y) == ErrorCode::CorruptionDetected
+                    ),
+                    _ => false,
+                };
+            let sev = if window_class { Sev::Window } else { sev };
             let ro_s = ro.iter().map(fmt_obs).collect::<Vec<_>>().join(", ");
             let full = format!(
                 "{sev:?}{}{} at op #{} {:?}: {msg}; Rust [{ro_s}]",
@@ -1183,6 +1228,10 @@ impl<'a> Driver<'a> {
             }
             match sev {
                 _ if misuse() && sev != Sev::Panic => {}
+                Sev::Window => {
+                    self.soft.push((sev, full));
+                    return None;
+                }
                 Sev::ErrCode | Sev::ErrState => {
                     self.soft.push((sev, full));
                     self.tainted = true;
@@ -1212,7 +1261,8 @@ impl<'a> Driver<'a> {
         let f = cands[self.rng.below(cands.len())];
         if self.rng.chance(30) {
             let (m, d) = mutate(&mut self.rng, &f.bytes);
-            (m, true, format!("{} {d}", f.name))
+            let w = if window_shrunk(&f.bytes, &m, f.magicless) { WINDOW_SHRUNK } else { "" };
+            (m, true, format!("{} {d}{w}", f.name))
         } else {
             (f.bytes.clone(), false, f.name.clone())
         }
@@ -1511,7 +1561,7 @@ impl<'a> Driver<'a> {
             s.sin_pos = 0;
             s.sin_size = 0;
             s.sin_done = false;
-            s.sin_desc = if corrupt { "corrupt".into() } else { String::new() };
+            s.sin_desc = corrupt_desc(corrupt, &desc);
         }
         let calls = 1 + self.rng.below(60);
         for _ in 0..calls {
@@ -1535,6 +1585,7 @@ impl<'a> Driver<'a> {
                 (size, pos)
             };
             let corrupt = !s.sin_desc.is_empty();
+            self.window_shrunk = s.sin_desc == "window";
             let Some(co) = self.run(Op::Stream { i, in_size, in_pos: s.sin_pos, out_size, out_pos }, corrupt) else {
                 return false;
             };
@@ -1615,7 +1666,7 @@ impl<'a> Driver<'a> {
             let dict = self.pair.corpus.frames.iter().find(|f| desc.starts_with(&f.name)).and_then(|f| f.dict);
             self.set_bin(i, input);
             self.st[i].bin_pos = 0;
-            self.st[i].bin_desc = if corrupt { "corrupt".into() } else { String::new() };
+            self.st[i].bin_desc = corrupt_desc(corrupt, &desc);
             match self.begin_op(i, dict) {
                 None => return false,
                 Some(false) => return true,
@@ -1676,6 +1727,7 @@ impl<'a> Driver<'a> {
             };
             let at = self.arena_pos;
             let corrupt = !self.st[i].bin_desc.is_empty();
+            self.window_shrunk = self.st[i].bin_desc == "window";
             let from = self.st[i].bin_pos;
             let Some(co) = self.run(Op::Continue { i, from, n: take, at, cap }, corrupt) else { return false };
             let Obs::Ret(rc) = co[0] else { unreachable!() };
@@ -1767,6 +1819,7 @@ fn run_seed(corpus: &Corpus, seed: u64, verbose: bool) -> SeqResult {
         hard: None,
         nops: 0,
         tainted: false,
+        window_shrunk: false,
     };
     let nsteps = 20 + d.rng.below(150);
     for _ in 0..nsteps {

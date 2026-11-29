@@ -157,7 +157,11 @@ Every return value, position and output byte is compared; differences are
 reported as hard (panic, success vs error, different values or output) or
 soft (error code only, bytes written before an error). The harness avoids
 call orders upstream does not support (a stream not reset after an error)
-and the documented divergences (see `docs/PARITY_STATUS.md`).
+and the documented divergences (see `docs/PARITY_STATUS.md`). A streaming
+or bufferless status or output difference on an input whose mutation
+shrank the frame's window (window descriptor, or single-segment content
+size) is the documented "offsets beyond the frame's window" class: it is
+reported as soft `Window` and ends the sequence.
 
 ```sh
 ./target/release/zstd-parity dapiseq <first seed> <count> <threads>

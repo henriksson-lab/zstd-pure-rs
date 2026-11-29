@@ -1943,7 +1943,8 @@ unsafe fn ZSTD_decompressSequences_body_rawLit(
 /// per-sequence decoders. Handles the seam where literals straddle
 /// the in-dst buffer and the extra-literal scratch.
 unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>(
-    dst: &mut [u8],
+    dst_ptr: *mut u8,
+    dst_len: usize,
     op_start: usize,
     dst_limit: usize,
     ext_history: &[u8],
@@ -1965,7 +1966,9 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
     let mut litPtr = 0usize;
     let mut extraPtr = 0usize;
     let mut using_extra = false;
-    let dst_ptr = dst.as_mut_ptr();
+    // Every access to `dst` goes through `dst_ptr` (or a slice re-derived
+    // from it): `lit_dst_base` points into the same buffer, and a `&mut`
+    // reborrow of the caller's slice would invalidate it.
 
     if nbSeq > 0 {
         let mut seqState = seqState_t {
@@ -2018,7 +2021,7 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
             };
             if !using_extra && litPtr + sequence.litLength > lit_dst_len {
                 let leftover = lit_dst_len.saturating_sub(litPtr);
-                if leftover > dst.len().saturating_sub(op) {
+                if leftover > dst_len.saturating_sub(op) {
                     return ERROR(ErrorCode::DstSizeTooSmall);
                 }
                 if leftover != 0 {
@@ -2051,8 +2054,10 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
                 remaining -= 1;
                 continue;
             };
+            // The literals now come from `lit_extra`; `lit_dst_base` is not
+            // used again, so a slice over all of `dst` is fine.
             let oneSeqSize = ZSTD_execSequence_rawLit(
-                dst,
+                std::slice::from_raw_parts_mut(dst_ptr, dst_len),
                 op,
                 sequence,
                 ext_history,
@@ -2078,7 +2083,7 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
 
     if !using_extra {
         let last = lit_dst_len - litPtr;
-        if op + last > dst.len() {
+        if op + last > dst_len {
             return ERROR(ErrorCode::DstSizeTooSmall);
         }
         if last != 0 {
@@ -2088,7 +2093,7 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
         extraPtr = 0;
     }
     let last = litSize - lit_dst_len - extraPtr;
-    if op + last > dst.len() {
+    if op + last > dst_len {
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
     if last != 0 {
@@ -2103,7 +2108,8 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
 /// scratch buffer when a single sequence's literals straddle them.
 #[inline(always)]
 unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
-    dst: &mut [u8],
+    dst_ptr: *mut u8,
+    dst_len: usize,
     dst_limit: usize,
     op: usize,
     sequence: &mut seq_t,
@@ -2119,13 +2125,13 @@ unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
     let mut op = op;
     if !*using_extra && *litPtr + sequence.litLength > lit_dst_len {
         let leftover = lit_dst_len.saturating_sub(*litPtr);
-        if leftover > dst.len().saturating_sub(op) {
+        if leftover > dst_len.saturating_sub(op) {
             return ERROR(ErrorCode::DstSizeTooSmall);
         }
         if leftover != 0 {
             std::ptr::copy(
                 lit_dst_base.add(*litPtr),
-                dst.as_mut_ptr().add(op),
+                dst_ptr.add(op),
                 leftover,
             );
             sequence.litLength -= leftover;
@@ -2136,8 +2142,9 @@ unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
     }
 
     let oneSeqSize = if *using_extra {
+        // `lit_dst_base` is not used once the extra buffer is in use.
         ZSTD_execSequence_rawLit(
-            dst,
+            std::slice::from_raw_parts_mut(dst_ptr, dst_len),
             op,
             *sequence,
             ext_history,
@@ -2147,7 +2154,7 @@ unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
             extraPtr,
         )
     } else {
-        let dst_ptr = dst.as_mut_ptr();
+        // Covers `dst[..dst_limit]` only; the literals lie at or after it.
         let dst_limited = std::slice::from_raw_parts_mut(dst_ptr, dst_limit);
         ZSTD_execSequence_rawLit(
             dst_limited,
@@ -2169,7 +2176,8 @@ unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
 /// Rust-only helper: portable specialization of
 /// `ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl::<false>`.
 unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw(
-    dst: &mut [u8],
+    dst_ptr: *mut u8,
+    dst_len: usize,
     op_start: usize,
     dst_limit: usize,
     ext_history: &[u8],
@@ -2186,7 +2194,8 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw(
     entropy_rep: &mut ZSTD_decoder_entropy_rep,
 ) -> usize {
     ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl::<false>(
-        dst,
+        dst_ptr,
+        dst_len,
         op_start,
         dst_limit,
         ext_history,
@@ -2209,7 +2218,8 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw(
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_bmi2_raw(
-    dst: &mut [u8],
+    dst_ptr: *mut u8,
+    dst_len: usize,
     op_start: usize,
     dst_limit: usize,
     ext_history: &[u8],
@@ -2226,7 +2236,8 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_bmi2_raw(
     entropy_rep: &mut ZSTD_decoder_entropy_rep,
 ) -> usize {
     ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl::<true>(
-        dst,
+        dst_ptr,
+        dst_len,
         op_start,
         dst_limit,
         ext_history,
@@ -3015,8 +3026,16 @@ pub fn ZSTD_decompressSequencesLong_body(
 /// const-generic `BMI2` flag picks between the portable and BMI2
 /// per-sequence decoders; ring-buffers 8 sequences ahead so the match
 /// loads have time to reach L1 before execution.
-fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>(
-    dst: &mut [u8],
+///
+/// # Safety
+/// `dst_ptr` must be valid for reads and writes of `dst_len` bytes, and
+/// `lit_dst_base` for reads of `lit_dst_len` bytes inside that buffer at or
+/// after `dst_limit`, both derived from the same pointer; the caller must
+/// not use another reference to the buffer during the call. The same holds
+/// for the other split-literal functions.
+unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>(
+    dst_ptr: *mut u8,
+    dst_len: usize,
     op_start: usize,
     dst_limit: usize,
     ext_history: &[u8],
@@ -3095,7 +3114,12 @@ fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>(
                     seqNb + 1 == total,
                 )
             };
-            prefetchPos = ZSTD_prefetchMatch_rust(prefetchPos, sequence, dst, ext_history);
+            prefetchPos = ZSTD_prefetchMatch_rust(
+                prefetchPos,
+                sequence,
+                std::slice::from_raw_parts(dst_ptr, dst_len),
+                ext_history,
+            );
             sequences[seqNb] = sequence;
             seqNb += 1;
         }
@@ -3131,7 +3155,8 @@ fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>(
             let mut queued = sequences[execute_idx];
             let oneSeqSize = unsafe {
                 ZSTD_execSequenceSplitLitBuffer_raw(
-                    dst,
+                    dst_ptr,
+                    dst_len,
                     dst_limit,
                     op,
                     &mut queued,
@@ -3147,7 +3172,12 @@ fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>(
             if crate::common::error::ERR_isError(oneSeqSize) {
                 return oneSeqSize;
             }
-            prefetchPos = ZSTD_prefetchMatch_rust(prefetchPos, sequence, dst, ext_history);
+            prefetchPos = ZSTD_prefetchMatch_rust(
+                prefetchPos,
+                sequence,
+                std::slice::from_raw_parts(dst_ptr, dst_len),
+                ext_history,
+            );
             sequences[seqNb & STORED_SEQS_MASK] = sequence;
             op += oneSeqSize;
             seqNb += 1;
@@ -3158,7 +3188,8 @@ fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>(
             let mut sequence = sequences[finish & STORED_SEQS_MASK];
             let oneSeqSize = unsafe {
                 ZSTD_execSequenceSplitLitBuffer_raw(
-                    dst,
+                    dst_ptr,
+                    dst_len,
                     dst_limit,
                     op,
                     &mut sequence,
@@ -3189,23 +3220,23 @@ fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>(
     unsafe {
         if !using_extra {
             let last = lit_dst_len - litPtr;
-            if op + last > dst.len() {
+            if op + last > dst_len {
                 return ERROR(ErrorCode::DstSizeTooSmall);
             }
             if last != 0 {
-                std::ptr::copy(lit_dst_base.add(litPtr), dst.as_mut_ptr().add(op), last);
+                std::ptr::copy(lit_dst_base.add(litPtr), dst_ptr.add(op), last);
                 op += last;
             }
             extraPtr = 0;
         }
         let last = litSize - lit_dst_len - extraPtr;
-        if op + last > dst.len() {
+        if op + last > dst_len {
             return ERROR(ErrorCode::DstSizeTooSmall);
         }
         if last != 0 {
             std::ptr::copy_nonoverlapping(
                 lit_extra.as_ptr().add(extraPtr),
-                dst.as_mut_ptr().add(op),
+                dst_ptr.add(op),
                 last,
             );
             op += last;
@@ -3742,6 +3773,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         // through `lit_base`: both ranges must lie in `dst`, the literals
         // at or after `out_limit`.
         assert!(out_limit <= lit_abs && lit_abs + lit_dst_len <= dst.len());
+        // `dst` is used only through `dst_ptr` from here on (passing `dst`
+        // itself as `&mut` would invalidate `lit_base`).
+        let dst_len = dst.len();
         let dst_ptr = dst.as_mut_ptr();
         let lit_base = unsafe { dst_ptr.add(lit_abs) as *const u8 };
         if usePrefetchDecoder {
@@ -3751,8 +3785,32 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
                 && std::is_x86_feature_detected!("bmi2")
                 && std::is_x86_feature_detected!("lzcnt")
             {
-                let rc = ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl::<true>(
-                    dst,
+                let rc = unsafe {
+                    ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl::<true>(
+                        dst_ptr,
+                        dst_len,
+                        op_start,
+                        out_limit,
+                        ext_history,
+                        &src[ip..ip + srcSize],
+                        nbSeq,
+                        lit_base,
+                        lit_dst_len,
+                        &dctx.litExtraBuffer[..ZSTD_LITBUFFEREXTRASIZE],
+                        litSize,
+                        isLongOffset,
+                        LL,
+                        OF,
+                        ML,
+                        entropy_rep,
+                    )
+                };
+                return finish_block(dctx, nbSeq, rc);
+            }
+            let rc = unsafe {
+                ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl::<false>(
+                    dst_ptr,
+                    dst_len,
                     op_start,
                     out_limit,
                     ext_history,
@@ -3767,26 +3825,8 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
                     OF,
                     ML,
                     entropy_rep,
-                );
-                return finish_block(dctx, nbSeq, rc);
-            }
-            let rc = ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl::<false>(
-                dst,
-                op_start,
-                out_limit,
-                ext_history,
-                &src[ip..ip + srcSize],
-                nbSeq,
-                lit_base,
-                lit_dst_len,
-                &dctx.litExtraBuffer[..ZSTD_LITBUFFEREXTRASIZE],
-                litSize,
-                isLongOffset,
-                LL,
-                OF,
-                ML,
-                entropy_rep,
-            );
+                )
+            };
             return finish_block(dctx, nbSeq, rc);
         }
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -3798,7 +3838,8 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         {
             let rc = unsafe {
                 ZSTD_decompressSequences_bodySplitLitBuffer_bmi2_raw(
-                    dst,
+                    dst_ptr,
+                    dst_len,
                     op_start,
                     out_limit,
                     ext_history,
@@ -3819,7 +3860,8 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         }
         let rc = unsafe {
             ZSTD_decompressSequences_bodySplitLitBuffer_raw(
-                dst,
+                dst_ptr,
+                dst_len,
                 op_start,
                 out_limit,
                 ext_history,
@@ -6024,6 +6066,57 @@ mod tests {
         for i in lit_len..out.len() {
             assert_eq!(out[i], out[i - offset], "byte {i}");
         }
+    }
+
+    #[test]
+    fn exec_sequence_split_lit_buffer_reads_in_dst_literals() {
+        // The split-literal executor reads literals stored in `dst` past the
+        // output limit, then switches to the extra buffer mid-sequence, as
+        // the caller sets it up (literal pointer derived from `dst`).
+        let dst_limit = 64usize;
+        let lit_at = 80usize;
+        let lit_dst_len = 12usize;
+        let mut buf = vec![0u8; 128];
+        buf[..8].copy_from_slice(b"abcdefgh");
+        for i in 0..lit_dst_len {
+            buf[lit_at + i] = b'A' + i as u8;
+        }
+        let mut lit_extra = vec![0u8; 64];
+        lit_extra[..4].copy_from_slice(b"wxyz");
+        let (mut litPtr, mut extraPtr, mut using_extra) = (0usize, 0usize, false);
+        // As the caller does: one pointer for the output and the literals
+        // (before the fix, `dst` was also passed on as `&mut [u8]`, which
+        // invalidated the literal pointer: Miri reported the read).
+        let dst: &mut [u8] = &mut buf;
+        let dst_len = dst.len();
+        let dst_ptr = dst.as_mut_ptr();
+        let lit_base = unsafe { dst_ptr.add(lit_at) as *const u8 };
+        let mut op = 8usize;
+        // 1: literals from dst; 2: straddles into the extra buffer.
+        for (ll, ml, off) in [(10usize, 5usize, 3usize), (4, 6, 9)] {
+            let mut seq = seq_t { litLength: ll, matchLength: ml, offset: off };
+            let n = unsafe {
+                ZSTD_execSequenceSplitLitBuffer_raw(
+                    dst_ptr, dst_len, dst_limit, op, &mut seq, &[], lit_base, lit_dst_len, &lit_extra,
+                    &mut litPtr, &mut extraPtr, &mut using_extra,
+                )
+            };
+            assert!(!crate::common::error::ERR_isError(n), "{}", crate::common::error::ERR_getErrorName(n));
+            assert_eq!(n, ll + ml);
+            op += n;
+        }
+        assert!(using_extra);
+        assert_eq!(extraPtr, 2);
+        let mut expect = b"abcdefgh".to_vec();
+        expect.extend_from_slice(b"ABCDEFGHIJ");
+        for _ in 0..5 {
+            expect.push(expect[expect.len() - 3]);
+        }
+        expect.extend_from_slice(b"KLwx");
+        for _ in 0..6 {
+            expect.push(expect[expect.len() - 9]);
+        }
+        assert_eq!(&buf[..op], &expect[..]);
     }
 
     #[test]

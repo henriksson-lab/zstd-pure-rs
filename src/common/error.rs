@@ -96,7 +96,7 @@ impl ErrorCode {
         }
     }
 
-    pub fn as_i32(self) -> i32 {
+    pub const fn as_i32(self) -> i32 {
         match self {
             Self::NoError => 0,
             Self::Generic => 1,
@@ -157,7 +157,7 @@ impl std::error::Error for ZstdError {}
 ///
 /// Counterpart to the `ZSTD_ERROR(name)` macro expansion.
 #[inline]
-pub fn ERROR(code: ErrorCode) -> usize {
+pub const fn ERROR(code: ErrorCode) -> usize {
     (0usize).wrapping_sub(code.as_i32() as usize)
 }
 

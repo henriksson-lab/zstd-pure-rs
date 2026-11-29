@@ -7,6 +7,8 @@
 //! `cargo run --release -- bench` reports Rust/C speed ratios.
 
 mod c;
+mod mtfuzz;
+mod dictfuzz;
 
 use core::ffi::{c_int, c_void};
 use std::time::Instant;
@@ -1581,6 +1583,31 @@ fn main() {
             );
         }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
+        Some("mtfuzz") => {
+            let rest: Vec<String> = args.collect();
+            let seed = rest.first().map_or(1, |s| s.parse().unwrap());
+            let count = rest.get(1).map_or(100, |s| s.parse().unwrap());
+            let max = rest.get(2).map_or(6_000_000, |s| s.parse().unwrap());
+            std::process::exit(if mtfuzz::mtfuzz(seed, count, max) == 0 { 0 } else { 1 });
+        }
+        Some("mtone") => {
+            let rest: Vec<String> = args.collect();
+            let seed = rest[0].parse().unwrap();
+            let reps = rest.get(1).map_or(3, |s| s.parse().unwrap());
+            let max = rest.get(2).map_or(6_000_000, |s| s.parse().unwrap());
+            mtfuzz::mtone(seed, reps, max);
+        }
+        Some("dictfuzz") => {
+            let rest: Vec<String> = args.collect();
+            let seed = rest.first().map_or(1, |s| s.parse().unwrap());
+            let count = rest.get(1).map_or(200, |s| s.parse().unwrap());
+            std::process::exit(if dictfuzz::dictfuzz(seed, count) == 0 { 0 } else { 1 });
+        }
+        Some("mtmem") => {
+            let rest: Vec<String> = args.collect();
+            mtfuzz::mtmem(rest[0].parse().unwrap(), rest[1].parse().unwrap(), rest[2].parse().unwrap(), &rest[3]);
+        }
+        Some("dictcheck") => dictfuzz::dictcheck(),
         Some("dicttrain") => std::process::exit(if dictlegacy() == 0 { 0 } else { 1 }),
         Some("blkdiff") => {
             let rest: Vec<String> = args.collect();

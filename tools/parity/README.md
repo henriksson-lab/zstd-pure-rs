@@ -78,6 +78,33 @@ Decoder parameters (`ZSTD_d_stableOutBuffer`, `ZSTD_d_refMultipleDDicts`,
 traces, including error cases, plus a byte check of
 `ZDICT_finalizeDictionary`.
 
+## mtfuzz, dictfuzz
+
+```sh
+./target/release/zstd-parity mtfuzz [seed] [count] [max input size]
+./target/release/zstd-parity mtone <seed> [reps]      # rerun one mtfuzz case, hashes per run
+./target/release/zstd-parity mtmem <MB> <workers> <ldm 0/1> <c|rust>   # peak RSS of a long MT stream
+./target/release/zstd-parity dictfuzz [seed] [count]
+./target/release/zstd-parity dictcheck                # upstream's results for the round-7 optimizer regressions
+```
+
+`mtfuzz` generates multi-threaded compression cases (1-8 workers, job size
+from the minimum to 1 GB, overlap log, rsyncable, LDM, window log,
+strategy, advanced parameters, the three dictionary modes, exact or wrong
+pledged sizes, stable buffers, a compression level changed mid-stream, and
+chunked streaming with flushes into small or large output buffers) and
+compares the bytes with upstream; identical frames are also decoded with
+upstream. Upstream's job boundaries depend on worker timing when a flush
+stops on a full output buffer, so for those cases only the Rust frame's
+validity is checked. `MTFUZZ_RUST_ONLY=1` skips upstream and checks the
+round trip with the Rust decoder (for sanitizer builds).
+
+`dictfuzz` runs every trainer, both optimizers, `ZDICT_finalizeDictionary`
+and `ZDICT_addEntropyTablesFromBuffer` on adversarial sample sets (none,
+one, identical, empty, tiny, periodic, random, thousands of tiny samples)
+with parameter extremes, and compares return codes and dictionary bytes.
+Divergences documented in `docs/PARITY_STATUS.md` are not counted.
+
 ## seqdiff, blkdiff (debugging aids)
 
 ```sh

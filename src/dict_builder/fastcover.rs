@@ -318,6 +318,12 @@ pub mod fastcover_c {
         }
 
         /* Initialize frequency array of size 2^f */
+        // Rust: upstream allocates `(U64)1 << f` entries unchecked (only the
+        // optimizer reaches here with f unchecked): a shift past 63 is UB and
+        // a few more bits than FASTCOVER_MAX_F exhaust memory.
+        if f > FASTCOVER_MAX_F {
+            return ERROR(ErrorCode::ParameterOutOfBound);
+        }
         let frequency_count = 1usize << f;
         if ctx.freqs.try_reserve_exact(frequency_count).is_err() {
             return ERROR(ErrorCode::MemoryAllocation);
@@ -615,11 +621,6 @@ pub mod fastcover_c {
             dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples,
         ) {
             return error;
-        }
-        if parameters.k as usize > dictBufferCapacity
-            || parameters.f > FASTCOVER_MAX_F
-        {
-            return ERROR(ErrorCode::ParameterOutOfBound);
         }
 
         let _nbThreads = parameters.nbThreads; // POOL collapsed to sequential

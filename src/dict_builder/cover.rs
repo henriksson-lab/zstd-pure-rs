@@ -1125,10 +1125,6 @@ pub fn ZDICT_optimizeTrainFromBuffer_cover(
     ) {
         return error;
     }
-    if parameters.k as usize > dictBufferCapacity {
-        return ERROR(ErrorCode::ParameterOutOfBound);
-    }
-
     let _nbThreads = parameters.nbThreads; // POOL collapsed to sequential
     let splitPoint = if parameters.splitPoint <= 0.0 {
         COVER_DEFAULT_SPLITPOINT

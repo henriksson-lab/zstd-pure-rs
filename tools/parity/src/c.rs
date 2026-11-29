@@ -161,6 +161,10 @@ extern "C" {
         nbSamples: c_uint,
         params: ZDICT_legacy_params_t,
     ) -> usize;
+    pub fn ZDICT_addEntropyTablesFromBuffer(
+        dict: *mut c_void, contentSize: usize, cap: usize, samples: *const c_void,
+        sampleSizes: *const usize, nbSamples: c_uint,
+    ) -> usize;
     pub fn ZDICT_finalizeDictionary(
         dst: *mut c_void,
         cap: usize,

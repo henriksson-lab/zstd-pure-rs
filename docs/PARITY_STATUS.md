@@ -176,9 +176,27 @@ memory, the copies make Rust's output differ (it stays decodable):
 - `ZSTD_initStaticCDict` applies the table-size limits
   `ZSTD_adjustCParams_internal` applies to other CDicts (tagged fast/dfast
   tables, row-matcher hashLog).
-- The dictionary optimizers reject `k` larger than the dictionary capacity
-  (`parameter_outOfBound`) before searching; upstream loops forever for
-  `k = UINT_MAX` and returns other errors otherwise.
+- The fastCover optimizer refuses `f > FASTCOVER_MAX_F`
+  (`parameter_outOfBound`) where upstream allocates `(U64)1 << f` counters
+  (memory exhaustion, and undefined for `f >= 64`). Other parameters are
+  checked in upstream's order, so a `k` larger than the capacity fails as
+  upstream's does (`dstSize_tooSmall`, `srcSize_wrong`, or `GENERIC` when no
+  `k` fits); only `k = UINT_MAX`, where upstream loops forever, ends early.
+- COVER / fastCover context init requires the training part of the samples
+  (`splitPoint < 1`) to hold one d-mer; upstream checks the total, then
+  computes a wrapped size from the training part and fails on the
+  allocation, or in fastCover reads out of bounds or (training part one
+  byte short, so zero d-mers) divides by zero in `COVER_computeEpochs`.
+  Rust returns `srcSize_wrong` there.
+- Multi-threaded jobs are always handed to the pool (`POOL_add` waits for a
+  free thread; upstream's `POOL_tryAdd` keeps a ready job and stops reading
+  input until it is accepted) and a job's output is flushed once it is
+  complete (upstream flushes finished blocks of running jobs). Output is the
+  same whenever upstream's is deterministic; upstream's own job boundaries
+  depend on worker timing when `ZSTD_e_flush` stops on a full output buffer
+  and more input arrives before the flush completes; there Rust's frames
+  can differ from upstream's (they stay valid; `tools/parity` `mtfuzz`
+  checks such cases only for validity).
 - `ZSTD_decompressBegin` (so also a one-shot or bufferless call) drops the
   output a stream in progress still holds (upstream's `outBuff` is separate
   from the bufferless history); such a stream then fails with `StageWrong`
@@ -227,6 +245,12 @@ errors too).
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.
 - Speed vs upstream: `tools/parity/BENCH_BASELINE.txt`.
+- Shared with upstream (same bytes, wrong result): a multi-threaded frame
+  of several jobs with a wrong pledged source size
+  (`ZSTD_CCtx_setPledgedSrcSize`) is completed without error, with the
+  pledged size in its header, and does not decode (upstream's
+  multi-threaded path only checks the size within the first job; one-job
+  frames and single-threaded compression fail with `srcSize_wrong`).
 - Shared with upstream (same bytes, wrong result): after
   `ZSTD_compressBegin_usingCDict` with an attached dictionary, a first
   `ZSTD_compressBlock` of 1-7 bytes (stored, not compressed) followed by

@@ -186,14 +186,19 @@ pub fn ZSTD_getDictID_fromDict(dict: &[u8]) -> u32 {
 /// footprint for a given dict size and load method. `ZSTD_dlm_byRef`
 /// saves the dict-copy bytes since the DDict would only reference
 /// the caller's buffer — v0.1 always copies, but the estimate
-/// honors the choice.
+/// honors the choice. Returns `SrcSizeWrong` if the estimate is too large.
 pub fn ZSTD_estimateDDictSize(dictSize: usize, dictLoadMethod: ZSTD_dictLoadMethod_e) -> usize {
     let copied = if dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef {
         0
     } else {
         dictSize
     };
-    core::mem::size_of::<ZSTD_DDict>() + copied
+    use crate::common::error::{ERR_isError, ErrorCode, ERROR};
+
+    match core::mem::size_of::<ZSTD_DDict>().checked_add(copied) {
+        Some(size) if !ERR_isError(size) => size,
+        _ => ERROR(ErrorCode::SrcSizeWrong),
+    }
 }
 
 /// Port of `ZSTD_sizeof_DDict`.

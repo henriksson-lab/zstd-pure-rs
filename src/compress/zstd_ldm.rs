@@ -281,8 +281,17 @@ pub fn ZSTD_ldm_getTableSize(params: ldmParams_t) -> usize {
     let ldmHSize = 1usize << params.hashLog;
     let ldmBucketSizeLog = params.bucketSizeLog.min(params.hashLog);
     let ldmBucketSize = 1usize << (params.hashLog - ldmBucketSizeLog);
-    ZSTD_ldm_cwksp_alloc_size(ldmBucketSize)
-        + ZSTD_ldm_cwksp_alloc_size(ldmHSize * core::mem::size_of::<ldmEntry_t>())
+    use crate::common::error::{ERR_isError, ErrorCode, ERROR};
+
+    let Some(entries_size) = ldmHSize.checked_mul(core::mem::size_of::<ldmEntry_t>()) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
+    match ZSTD_ldm_cwksp_alloc_size(ldmBucketSize)
+        .checked_add(ZSTD_ldm_cwksp_alloc_size(entries_size))
+    {
+        Some(size) if !ERR_isError(size) => size,
+        _ => ERROR(ErrorCode::MemoryAllocation),
+    }
 }
 
 /// Port of `ZSTD_ldm_getMaxNbSeq`. Returns the upper bound on the

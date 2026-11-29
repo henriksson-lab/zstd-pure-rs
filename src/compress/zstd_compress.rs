@@ -5490,6 +5490,12 @@ fn ZSTD_estimateCCtxSize_usingCCtxParams_internal(
     let matchStateSize = ZSTD_sizeof_matchState(cParams, useRowMatchFinder, false, true);
 
     let ldmSpace = crate::compress::zstd_ldm::ZSTD_ldm_getTableSize(*ldmParams);
+    if ERR_isError(matchStateSize) {
+        return matchStateSize;
+    }
+    if ERR_isError(ldmSpace) {
+        return ldmSpace;
+    }
     let maxNbLdmSeq = crate::compress::zstd_ldm::ZSTD_ldm_getMaxNbSeq(*ldmParams, blockSize);
     let ldmSeqSpace = if ldmParams.enableLdm == ZSTD_ParamSwitch_e::ZSTD_ps_enable {
         ZSTD_cwksp_aligned64_alloc_size(
@@ -5514,15 +5520,21 @@ fn ZSTD_estimateCCtxSize_usingCCtxParams_internal(
         0
     };
 
-    cctxSpace
-        + tmpWorkSpace
-        + blockStateSpace
-        + ldmSpace
-        + ldmSeqSpace
-        + matchStateSize
-        + tokenSpace
-        + bufferSpace
-        + externalSeqSpace
+    let components = [
+        cctxSpace,
+        tmpWorkSpace,
+        blockStateSpace,
+        ldmSpace,
+        ldmSeqSpace,
+        matchStateSize,
+        tokenSpace,
+        bufferSpace,
+        externalSeqSpace,
+    ];
+    match components.into_iter().try_fold(0usize, usize::checked_add) {
+        Some(size) if !ERR_isError(size) => size,
+        _ => ERROR(ErrorCode::MemoryAllocation),
+    }
 }
 
 pub(crate) const ZSTD_COMPRESS_SEQUENCES_WORKSPACE_SIZE: usize =
@@ -6361,7 +6373,13 @@ pub fn blockSize_explicitDelimiter(
     while spos < inSeqs.len() {
         let seq = inSeqs[spos];
         end = seq.offset == 0;
-        blockSize += seq.litLength as usize + seq.matchLength as usize;
+        let Some(size) = blockSize
+            .checked_add(seq.litLength as usize)
+            .and_then(|size| size.checked_add(seq.matchLength as usize))
+        else {
+            return ERROR(ErrorCode::ExternalSequencesInvalid);
+        };
+        blockSize = size;
         if end {
             if seq.matchLength != 0 {
                 return ERROR(ErrorCode::ExternalSequencesInvalid);
@@ -6450,7 +6468,10 @@ pub fn ZSTD_sizeof_matchState(
         0
     };
     let h3Size: usize = if hashLog3 != 0 { 1 << hashLog3 } else { 0 };
-    let tableSpace = (chainSize + hSize + h3Size) * core::mem::size_of::<u32>();
+    let Some(tableSpace) = (chainSize + hSize + h3Size).checked_mul(core::mem::size_of::<u32>())
+    else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
 
     let optPotentialSpace = {
         use crate::compress::zstd_cwksp::ZSTD_cwksp_aligned64_alloc_size as a64;
@@ -6475,7 +6496,10 @@ pub fn ZSTD_sizeof_matchState(
     };
     let slackSpace = crate::compress::zstd_cwksp::ZSTD_cwksp_slack_space_required();
 
-    tableSpace + optSpace + slackSpace + lazyAdditionalSpace
+    match tableSpace.checked_add(optSpace + slackSpace + lazyAdditionalSpace) {
+        Some(size) if !ERR_isError(size) => size,
+        _ => ERROR(ErrorCode::MemoryAllocation),
+    }
 }
 
 /// Upstream `ZSTD_HASHLOG3_MAX` (`zstd_compress_internal.h`). Max
@@ -7011,8 +7035,14 @@ pub fn ZSTD_estimateCDictSize_advanced(
     } else {
         dictSize
     };
-    (core::mem::size_of::<ZSTD_CDict_s>() + HUF_WORKSPACE_SIZE + matchStateSize)
-        .saturating_add(owned_dict)
+    if ERR_isError(matchStateSize) {
+        return matchStateSize;
+    }
+    let overhead = core::mem::size_of::<ZSTD_CDict_s>() + HUF_WORKSPACE_SIZE;
+    match matchStateSize.checked_add(overhead).and_then(|size| size.checked_add(owned_dict)) {
+        Some(size) if !ERR_isError(size) => size,
+        _ => ERROR(ErrorCode::MemoryAllocation),
+    }
 }
 
 /// Port of `ZSTD_estimateCDictSize`. Wrapper: picks cParams for
@@ -7171,7 +7201,7 @@ pub fn ZSTD_sizeof_CStream(zcs: &ZSTD_CStream) -> usize {
 /// the helper returns an error code. Exact constants match upstream's
 /// 32- vs. 64-bit limits.
 pub const ZSTD_MAX_INPUT_SIZE: usize = if core::mem::size_of::<usize>() == 8 {
-    0xFF00FF00FF00FF00
+    0xFF00FF00FF00FF00u64 as usize
 } else {
     0xFF00FF00
 };
@@ -9383,6 +9413,10 @@ fn ZSTD_transferSequences_wBlockDelim(
         if matchLength < MINMATCH as usize || !ZSTD_externalOffsetFits(inSeqs[idx].offset) {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
+        let available = iend.min(src.len()) - ip;
+        if litLength > available || matchLength > available - litLength {
+            return ERROR(ErrorCode::ExternalSequencesInvalid);
+        }
         let offBase = if externalRepSearch == ZSTD_ParamSwitch_e::ZSTD_ps_disable {
             OFFSET_TO_OFFBASE(inSeqs[idx].offset)
         } else {
@@ -9408,9 +9442,6 @@ fn ZSTD_transferSequences_wBlockDelim(
             }
         }
         if idx - seqPos.idx as usize >= seqStore.maxNbSeq {
-            return ERROR(ErrorCode::ExternalSequencesInvalid);
-        }
-        if ip + litLength + matchLength > iend || ip + litLength > src.len() {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
         ZSTD_storeSeq(seqStore, litLength, &src[ip..], offBase, matchLength);
@@ -9444,7 +9475,7 @@ fn ZSTD_transferSequences_wBlockDelim(
     cctx.next_rep = updatedRepcodes.rep;
     if inSeqs[idx].litLength != 0 {
         let lastLL = inSeqs[idx].litLength as usize;
-        if ip + lastLL != iend || ip + lastLL > src.len() {
+        if lastLL != iend - ip || lastLL > src.len() - ip {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
         ZSTD_storeLastLiterals(seqStore, &src[ip..ip + lastLL]);
@@ -9561,11 +9592,16 @@ fn ZSTD_transferSequences_noDelim(
         if matchLength < MINMATCH {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
+        let litLengthU = litLength as usize;
+        let matchLengthU = matchLength as usize;
+        if u64::from(litLength) + u64::from(matchLength) > (src.len().min(blockSize) - ip) as u64 {
+            return ERROR(ErrorCode::ExternalSequencesInvalid);
+        }
         let ll0 = (litLength == 0) as u32;
         let offBase = ZSTD_finalizeOffBase(rawOffset, &updatedRepcodes.rep, ll0);
         ZSTD_updateRep(&mut updatedRepcodes.rep, offBase, ll0);
         if cctx.appliedParams.validateSequences != 0 {
-            let posInSrc = seqPos.posInSrc + litLength as usize + matchLength as usize;
+            let posInSrc = seqPos.posInSrc + litLengthU + matchLengthU;
             let rc = ZSTD_validateSequence(
                 offBase,
                 matchLength,
@@ -9580,12 +9616,6 @@ fn ZSTD_transferSequences_noDelim(
             }
         }
         if idx - seqPos.idx as usize >= seqStore.maxNbSeq {
-            return ERROR(ErrorCode::ExternalSequencesInvalid);
-        }
-        let litLengthU = litLength as usize;
-        let matchLengthU = matchLength as usize;
-        if ip + litLengthU + matchLengthU > src.len() || ip + litLengthU + matchLengthU > blockSize
-        {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
         ZSTD_storeSeq(seqStore, litLengthU, &src[ip..], offBase, matchLengthU);
@@ -9756,6 +9786,13 @@ fn ZSTD_compressSequences_internal(
             return cBlockSize;
         }
         cSize += cBlockSize;
+
+        // Upstream stops after a block flagged last even when the sequence
+        // copier consumed less than `remaining` (no-delimiter mode with a
+        // sequence that runs past the end of `src`).
+        if lastBlock != 0 {
+            break;
+        }
         op += cBlockSize;
         ip += blockSize;
         remaining -= blockSize;
@@ -9886,13 +9923,22 @@ pub fn ZSTD_generateSequences(
         }
     }
 
-    let mut dst = vec![0u8; dstCapacity];
+    let max_sequences = outSeqs.len().min(ZSTD_sequenceBound(src.len()));
+    let mut dst = Vec::new();
+    let mut collected = Vec::new();
+    if dst.try_reserve_exact(dstCapacity).is_err()
+        || collected.try_reserve_exact(max_sequences).is_err()
+    {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
+    dst.resize(dstCapacity, 0);
+    collected.resize(max_sequences, ZSTD_Sequence::default());
     zc.seqCollector = SeqCollector {
         collectSequences: 1,
         seqIndex: 0,
-        maxSequences: outSeqs.len(),
+        maxSequences: max_sequences,
     };
-    zc.seqCollectorOut = vec![ZSTD_Sequence::default(); outSeqs.len()];
+    zc.seqCollectorOut = collected;
 
     let ret = ZSTD_compress2(zc, &mut dst, src);
     let seqIndex = zc.seqCollector.seqIndex;
@@ -9972,14 +10018,18 @@ pub fn ZSTD_assertEqualCParams(
 /// compute total input bytes the sequence stream describes.
 /// Upstream's simd-friendly no-early-exit variant; we mirror the
 /// shape for code-complexity-comparator.
+///
+/// Rust: the sums saturate (upstream's `size_t` sums can wrap on 32-bit
+/// targets, which would let an oversized sequence set pass the
+/// `seqLenSum > srcSize` check).
 pub fn ZSTD_fastSequenceLengthSum(seqs: &[ZSTD_Sequence]) -> usize {
     let mut lit = 0usize;
     let mut ml = 0usize;
     for s in seqs {
-        lit += s.litLength as usize;
-        ml += s.matchLength as usize;
+        lit = lit.saturating_add(s.litLength as usize);
+        ml = ml.saturating_add(s.matchLength as usize);
     }
-    lit + ml
+    lit.saturating_add(ml)
 }
 
 /// Port of `ZSTD_safecopyLiterals` (`zstd_compress_internal.h:706`).
@@ -10043,16 +10093,16 @@ pub fn ZSTD_validateSequence(
     let offsetBound = if posInSrc > windowSize {
         windowSize
     } else {
-        posInSrc + dictSize
+        posInSrc.saturating_add(dictSize)
     };
     let matchLenLowerBound = if minMatch == 3 || useSequenceProducer {
         3
     } else {
         4
     };
-    let maxOffBase = (offsetBound as u32)
-        .wrapping_add(crate::decompress::zstd_decompress_block::ZSTD_REP_NUM as u32);
-    if offBase > maxOffBase {
+    let maxOffBase =
+        offsetBound.saturating_add(crate::decompress::zstd_decompress_block::ZSTD_REP_NUM);
+    if offBase as usize > maxOffBase {
         return ERROR(ErrorCode::ExternalSequencesInvalid);
     }
     if matchLength < matchLenLowerBound {
@@ -11304,7 +11354,7 @@ pub fn ZSTD_initStaticCDict<'a>(
 
     // Soundness divergence, as in `ZSTD_initStaticCCtx`: the dictionary
     // lives in a leaked allocation rather than in the caller's bytes.
-    let cdict: &mut ZSTD_CDict = Box::leak(Box::new(ZSTD_CDict::from(ZSTD_CDict_s {
+    let mut cdict = Box::new(ZSTD_CDict::from(ZSTD_CDict_s {
                 dictContent: Vec::new(),
                 dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto,
                 compressionLevel: params.compressionLevel,
@@ -11321,9 +11371,9 @@ pub fn ZSTD_initStaticCDict<'a>(
                     std::sync::Arc::new(ms)
                 },
                 customMem: params.customMem,
-            })));
+            }));
     let rc = ZSTD_initCDict_internal(
-        cdict,
+        &mut cdict,
         dict,
         ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy,
         ZSTD_dictContentType_e::ZSTD_dct_auto,
@@ -11332,7 +11382,7 @@ pub fn ZSTD_initStaticCDict<'a>(
     if ERR_isError(rc) {
         return None;
     }
-    Some(cdict)
+    Some(Box::leak(cdict))
 }
 
 /// Port of `ZSTD_CCtx_setCParams` (`zstd_compress.c:1176`). Only updates

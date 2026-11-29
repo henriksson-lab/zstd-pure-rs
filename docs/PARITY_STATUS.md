@@ -114,6 +114,13 @@ memory, the copies make Rust's output differ (it stays decodable):
     block (`ExternalSequencesInvalid`);
   - invalid cParams in the size estimates and `ZSTD_compressBegin_advanced`
     (`ParameterOutOfBound`);
+  - size estimates whose sum overflows `size_t` (upstream wraps):
+    `ZSTD_estimateDDictSize` with a dictionary size near `SIZE_MAX`
+    (`SrcSizeWrong`), and on 32-bit targets the CCtx, CDict and LDM table
+    estimates (`MemoryAllocation`);
+  - on 32-bit targets, external sequences whose length sums overflow
+    `size_t` (`ExternalSequencesInvalid`; upstream wraps and can then read
+    past the source);
   - bufferless decoding calls after a failed block, and bufferless calls
     mixed into a stream in progress (`SrcSizeWrong` / `StageWrong`);
   - a bufferless frame-header chunk longer than the header of the

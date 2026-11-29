@@ -10,6 +10,7 @@ mod c;
 mod mtfuzz;
 mod dictfuzz;
 mod capiseq;
+mod dapiseq;
 
 use core::ffi::{c_int, c_void};
 use std::time::Instant;
@@ -1586,6 +1587,10 @@ fn main() {
                 (input.data.len() * reps) as f64 / t.elapsed().as_secs_f64() / 1e6,
                 input.data.len() as f64 / best / 1e6
             );
+        }
+        Some("dapiseq") => {
+            let rest: Vec<String> = args.collect();
+            std::process::exit(dapiseq::main(&rest));
         }
         Some("decparams") => std::process::exit(if decparams() == 0 { 0 } else { 1 }),
         Some("mtfuzz") => {

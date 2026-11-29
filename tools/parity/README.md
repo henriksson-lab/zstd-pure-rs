@@ -10,6 +10,7 @@ cd tools/parity
 cargo run --release -- parity                  # full grid (~1 h; debug assertions on)
 cargo run --release -- parity "level3 cdict"   # substring filter on the case label
 cargo run --release -- decparams               # decoder parameters vs upstream
+cargo run --release -- dapiseq 0 20000 32       # decoder API call sequences (seeds, count, threads)
 cargo build --profile perf && ./target/perf/zstd-parity bench --check BENCH_BASELINE.txt
 ```
 
@@ -138,6 +139,31 @@ by the generator or executor (see the comments in `src/capiseq.rs`).
 `CAPISEQ_ONLY=3,7,8` keeps only those calls; `V=1` prints each call;
 `CAPISEQ_TRACE=1` prints seed start/end on stderr (to find the seed that
 crashed upstream).
+
+
+## dapiseq
+
+Random seeded call sequences on one decoding context per side (two, for
+`ZSTD_copyDCtx`): `ZSTD_DCtx_setParameter` (all decoder parameters, valid
+and out of range), dictionaries (`loadDictionary*`, `refPrefix`, DDicts by
+copy / reference, raw / full / auto), resets, `initDStream*`, streaming
+with random input chunks and output sizes (including 0 and stable output),
+one-shot calls, bufferless (`decompressBegin*`, `decompressContinue`,
+`nextSrcSizeToDecompress`, `nextInputType`, non-contiguous `dst`) and
+block-level calls (`decompressBlock`, `insertBlock`), and frame queries.
+Inputs are ~130 frames of many shapes from both encoders, block sequences
+from `ZSTD_compressBlock`, and mutated / truncated versions of them.
+Every return value, position and output byte is compared; differences are
+reported as hard (panic, success vs error, different values or output) or
+soft (error code only, bytes written before an error). The harness avoids
+call orders upstream does not support (a stream not reset after an error)
+and the documented divergences (see `docs/PARITY_STATUS.md`).
+
+```sh
+./target/release/zstd-parity dapiseq <first seed> <count> <threads>
+./target/release/zstd-parity dapiseq -v <seed>     # call log of one sequence
+./target/release/zstd-parity dapiseq -min <seed>   # reduce a diverging sequence
+```
 
 ## seqdiff, blkdiff (debugging aids)
 

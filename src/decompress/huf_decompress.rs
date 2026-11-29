@@ -1944,16 +1944,31 @@ pub fn HUF_decompress4X_usingDTable<const BMI2: bool>(
     if dtd.tableLog == 0 {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::CorruptionDetected);
     }
+    // Upstream routes to `HUF_decompress4X{1,2}_usingDTable_internal`:
+    // the fast loop first (the zstd decoder never sets
+    // `HUF_flags_disableFast`), then the fallback body. The fast path's
+    // end checks differ from the body's (it does not require each
+    // bitstream to end exactly), so corrupted streams can decode there.
     if dtd.tableType != 0 {
+        let fast = HUF_decompress4X2_usingDTable_internal_fast(dst, cSrc, dtable);
+        if fast != 0 {
+            return fast;
+        }
         if BMI2 {
             HUF_decompress4X2_usingDTable_internal_bmi2(dst, cSrc, dtable)
         } else {
             HUF_decompress4X2_usingDTable_internal_default(dst, cSrc, dtable)
         }
-    } else if BMI2 {
-        HUF_decompress4X1_usingDTable_internal_bmi2(dst, cSrc, dtable)
     } else {
-        HUF_decompress4X1_usingDTable_internal_default(dst, cSrc, dtable)
+        let fast = HUF_decompress4X1_usingDTable_internal_fast(dst, cSrc, dtable);
+        if fast != 0 {
+            return fast;
+        }
+        if BMI2 {
+            HUF_decompress4X1_usingDTable_internal_bmi2(dst, cSrc, dtable)
+        } else {
+            HUF_decompress4X1_usingDTable_internal_default(dst, cSrc, dtable)
+        }
     }
 }
 

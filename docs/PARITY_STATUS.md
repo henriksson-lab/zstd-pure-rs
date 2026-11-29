@@ -13,6 +13,7 @@ port of the compression orchestration (`docs/COMPRESS_PORT_PLAN.md`).
 | panics / errors where upstream succeeds | 0 |
 | decoder call traces on identical frames | identical in all cases |
 | decoder parameters (stable output, multiple DDicts, max block size) | 26/26 identical traces |
+| stateful decoder call sequences, valid and corrupted input (`zstd-parity dapiseq`) | no differences outside the documented classes below (120,000 sequences, ~37M calls) |
 | `ZDICT_finalizeDictionary` | byte-identical |
 | dictionary trainers (legacy, COVER, fastCover, optimizers, default; `zstd-parity dicttrain`) | 55/55 byte-identical |
 | compressed bytes identical | 3507 of 3507 cases |
@@ -40,6 +41,28 @@ copy of upstream (see `tools/parity/README.md`):
   by the MT context (a raw prefix becomes the first job's prefix, other
   dictionaries a CDict for the first job) instead of falling back to one
   thread.
+
+## Decoder fixes from `dapiseq` (audit round 7)
+
+Random call sequences on one decoding context (parameters, dictionaries,
+resets, streaming with random chunking and output sizes, one-shot,
+bufferless and block-level calls, `ZSTD_copyDCtx`, frame queries) on
+valid and mutated frames, compared call by call with upstream:
+
+- bufferless decoding (`ZSTD_decompressContinue`) into a `dst` that does
+  not continue the previous output kept the whole history and the
+  dictionary; upstream keeps only the previous segment (as the block-level
+  API already did);
+- treeless (repeat-table) 4-stream literals went straight to the strict
+  Huffman decoder; upstream tries its fast loop first, which does not
+  require each bitstream to end exactly, so some corrupted blocks decode
+  there;
+- a session reset cleared the last frame's parameters; upstream keeps them,
+  and with `ZSTD_d_refMultipleDDicts` a stream selects its DDict from them
+  before the next header is complete;
+- a block that failed after the sequence decoder had saved its repcodes
+  (trailing literals not fitting `dst`) dropped them; upstream keeps them in
+  the context for the next block.
 
 ## Rust-specific representation (output identical to upstream)
 
@@ -130,6 +153,9 @@ memory, the copies make Rust's output differ (it stays decodable):
     past the source);
   - bufferless decoding calls after a failed block, and bufferless calls
     mixed into a stream in progress (`SrcSizeWrong` / `StageWrong`);
+  - `ZSTD_decompressContinue` with `srcSize` 0 where a frame header is
+    expected (upstream asserts, then reads the magic number past `src`;
+    `SrcSizeWrong`);
   - a bufferless frame-header chunk longer than the header of the
     current format, e.g. after switching to magicless (`SrcSizeWrong`);
   - window sizes whose decoding buffer size overflows
@@ -260,6 +286,30 @@ errors too).
   (relevant only for blocks larger than `blockSizeMax`, e.g. with
   `ZSTD_d_maxBlockSize`) is not applied; the in-`dst` placements, including
   copied raw literals, keep it.
+- Offsets beyond the frame's window (only in invalid frames, e.g. a
+  corrupted window descriptor, or a single-segment content size smaller
+  than the content): upstream does not check them against the window and
+  reads whatever its history holds (all output so far for one-shot and
+  bufferless decoding, its ring buffer or the caller's buffer when
+  streaming). Streaming and bufferless decoding here keep `windowSize`
+  bytes of history, so such a frame fails with `corruption_detected` where
+  upstream can decode it. One-shot decoding matches upstream.
+- The prefetching sequence decoder is chosen after a dictionary change
+  (`ddictIsCold`), which upstream decides by comparing the context's
+  dictionary end with the DDict's address; Rust's copies live elsewhere, so
+  the choice can differ. Valid data decodes the same; on a corrupted block
+  the error code can differ (`corruption_detected` / `dstSize_tooSmall`).
+- When a call fails, the bytes it has already written to `dst` differ
+  (upstream often writes decoded data before detecting the error, Rust
+  often decodes into its own buffers first). The API leaves them
+  unspecified.
+- Upstream bug: `ZSTD_decompressDCtx` (one-shot through the context's own
+  dictionary) with `ZSTD_d_refMultipleDDicts` and a dictionary loaded into
+  the context (`loadDictionary` / `refPrefix`) starts the frame from that
+  dictionary, then `ZSTD_decodeFrameHeader` selects the frame's DDict from
+  the set and frees the local one whose tables and content are still in
+  use. Upstream then decodes from freed memory (typically
+  `corruption_detected`); Rust decodes with the dictionary it started from.
 - `ZSTD_d_refMultipleDDicts` lookup probes the DDict set with wrap-around;
   upstream's probe treats a registered DDict with dictID 0 like an empty
   slot and can step past the table end.

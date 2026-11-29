@@ -6493,7 +6493,9 @@ fn ZSTD_DCtx_resetFrameState(dctx: &mut ZSTD_DCtx) {
     dctx.rleSize = 0;
     dctx.headerSize = 0;
     dctx.validateChecksum = 0;
-    dctx.fParams = ZSTD_FrameHeader::default();
+    // `fParams` is kept, as upstream's session reset keeps it: a stream
+    // with `ZSTD_d_refMultipleDDicts` selects its DDict from it before the
+    // next header is complete (`zdss_loadHeader`).
     dctx.headerBuffer.fill(0);
     dctx.historyBuffer.clear();
     crate::common::xxhash::XXH64_reset(&mut dctx.xxhState, 0);
@@ -6984,8 +6986,11 @@ pub fn ZSTD_decompressBlock(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8]) ->
         Some(&history),
     );
     dctx.historyBuffer = history;
+    // Upstream keeps the repcodes in the context: the sequence decoder
+    // saves them before its last checks (trailing literals, block size),
+    // so they stick even when the block then fails.
+    dctx.ddict_rep = entropy_rep.rep;
     if !crate::common::error::ERR_isError(decoded) {
-        dctx.ddict_rep = entropy_rep.rep;
         dctx.historyBuffer.extend_from_slice(&dst[..decoded]);
         dctx.previousDstEnd = Some(dst.as_ptr() as usize + decoded);
     }
@@ -7969,7 +7974,7 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
     use crate::common::xxhash::{XXH64_digest, XXH64_update};
     use crate::decompress::zstd_decompress_block::{
         blockProperties_t, blockType_e, streaming_operation, ZSTD_blockHeaderSize,
-        ZSTD_checkContinuity, ZSTD_decoder_entropy_rep, ZSTD_decompressBlock_internal,
+        ZSTD_decoder_entropy_rep, ZSTD_decompressBlock_internal,
         ZSTD_getcBlockSize,
     };
 
@@ -7989,7 +7994,11 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
         return ERROR(ErrorCode::SrcSizeWrong);
     }
 
-    ZSTD_checkContinuity(dctx, dst, dst.len());
+    // Upstream's history is the caller's earlier output, read by pointer:
+    // a `dst` that does not continue the previous one leaves only the
+    // previous segment (and drops the dictionary). Rust's copy of that
+    // history is cut the same way.
+    ZSTD_blockHistory_checkContinuity(dctx, dst, dst.len());
 
     dctx.processedCSize = dctx.processedCSize.wrapping_add(src.len() as u64);
 
@@ -8106,6 +8115,10 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
                 }
                 blockType_e::bt_reserved => return ERROR(ErrorCode::CorruptionDetected),
             };
+            // Upstream keeps the repcodes in the context: the sequence
+            // decoder saves them before its last checks, so they stick
+            // even when the block then fails.
+            dctx.ddict_rep = entropy_rep.rep;
             if crate::common::error::ERR_isError(rSize) {
                 return rSize;
             }
@@ -8113,7 +8126,6 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
                 return ERROR(ErrorCode::CorruptionDetected);
             }
             dctx.previousDstEnd = Some(dst.as_ptr() as usize + rSize);
-            dctx.ddict_rep = entropy_rep.rep;
             dctx.decodedSize = dctx.decodedSize.wrapping_add(rSize as u64);
             if dctx.validateChecksum != 0 && rSize > 0 {
                 XXH64_update(&mut dctx.xxhState, &dst[..rSize]);
@@ -8315,6 +8327,8 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
         }
         blockType_e::bt_reserved => return Err(ERROR(ErrorCode::CorruptionDetected)),
     };
+    // Upstream keeps the repcodes in the context (see ZSTD_decompressContinue).
+    dctx.ddict_rep = entropy_rep.rep;
     if crate::common::error::ERR_isError(rSize) {
         return Err(rSize);
     }
@@ -8329,7 +8343,6 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
     }
     dctx.previousDstEnd =
         Some(unsafe { dctx.historyBuffer.as_ptr().add(old_len + rSize) } as usize);
-    dctx.ddict_rep = entropy_rep.rep;
     dctx.decodedSize = dctx.decodedSize.wrapping_add(rSize as u64);
     if dctx.validateChecksum != 0 && rSize > 0 {
         XXH64_update(
@@ -8443,6 +8456,8 @@ pub fn ZSTD_decompressContinue_into_prefix(
         }
         blockType_e::bt_reserved => return Err(ERROR(ErrorCode::CorruptionDetected)),
     };
+    // Upstream keeps the repcodes in the context (see ZSTD_decompressContinue).
+    dctx.ddict_rep = entropy_rep.rep;
     if crate::common::error::ERR_isError(rSize) {
         return Err(rSize);
     }
@@ -8451,7 +8466,6 @@ pub fn ZSTD_decompressContinue_into_prefix(
     }
 
     dctx.previousDstEnd = Some(unsafe { dst.as_ptr().add(op_start + rSize) } as usize);
-    dctx.ddict_rep = entropy_rep.rep;
     dctx.decodedSize = dctx.decodedSize.wrapping_add(rSize as u64);
     if dctx.validateChecksum != 0 && rSize > 0 {
         XXH64_update(&mut dctx.xxhState, &dst[op_start..op_start + rSize]);

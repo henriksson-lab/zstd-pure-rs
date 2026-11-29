@@ -18,14 +18,15 @@ pub fn ZSTD_prefetchL1<T>(ptr: *const T) {
     unsafe {
         core::arch::x86::_mm_prefetch(ptr as *const i8, core::arch::x86::_MM_HINT_T0);
     }
-    #[cfg(target_arch = "aarch64")]
+    // Miri cannot run inline assembly.
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     unsafe {
         core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, readonly, preserves_flags));
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "sse"),
         all(target_arch = "x86", target_feature = "sse"),
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", not(miri)),
     )))]
     {
         let _ = ptr;
@@ -43,14 +44,15 @@ fn ZSTD_prefetchL2<T>(ptr: *const T) {
     unsafe {
         core::arch::x86::_mm_prefetch(ptr as *const i8, core::arch::x86::_MM_HINT_T1);
     }
-    #[cfg(target_arch = "aarch64")]
+    // Miri cannot run inline assembly.
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     unsafe {
         core::arch::asm!("prfm pldl2keep, [{0}]", in(reg) ptr, options(nostack, readonly, preserves_flags));
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "sse"),
         all(target_arch = "x86", target_feature = "sse"),
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", not(miri)),
     )))]
     {
         let _ = ptr;

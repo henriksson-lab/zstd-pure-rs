@@ -2338,7 +2338,8 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_rawLit(
         ZSTD_initFseState(&mut stateML, &mut DStream, MLTable);
 
         let mut remaining = nbSeq;
-        #[cfg(target_arch = "x86_64")]
+        // Code-alignment padding only (no effect on data); Miri cannot run asm.
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         core::arch::asm!(
             ".p2align 6",
             "nop",
@@ -2480,7 +2481,7 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_noExt_rawLit(
         );
 
         let mut remaining = nbSeq;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         core::arch::asm!(
             ".p2align 6",
             "nop",
@@ -2801,6 +2802,8 @@ fn ZSTD_prefetchMatch_rust(
             _mm_prefetch(ptr.wrapping_add(64) as *const i8, _MM_HINT_T0);
         }
     }
+    #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64")))]
+    let _ = (dst, ext_history);
 
     prefetchPos + sequence.matchLength
 }

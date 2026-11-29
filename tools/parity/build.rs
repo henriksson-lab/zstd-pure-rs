@@ -23,6 +23,14 @@ fn main() {
     } else {
         build.define("ZSTD_DISABLE_ASM", None);
     }
+    // ZSTD_PARITY_OCF=1 builds upstream with
+    // ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY (as its fuzzing builds do);
+    // pair it with RUSTFLAGS="--cfg zstd_overflow_correct_frequently" so
+    // both sides run index overflow correction on small inputs.
+    println!("cargo:rerun-if-env-changed=ZSTD_PARITY_OCF");
+    if std::env::var("ZSTD_PARITY_OCF").is_ok_and(|v| v == "1") {
+        build.define("ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY", "1");
+    }
     build
         .include(&lib)
         .define("ZSTD_MULTITHREAD", None)

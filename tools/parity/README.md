@@ -40,6 +40,37 @@ For each case it reports:
 `PARITY_DUMP=dir` writes `c.zst`, `rs.zst` (and `dict.bin`) for the last
 byte mismatch. `PARITY_TRACE=1` prints each streaming compression call.
 
+## extreme
+
+```sh
+./target/release/zstd-parity extreme [seed] [count] [filter]
+```
+
+Random configurations with parameters at their limits: every strategy,
+windowLog / hashLog / chainLog / searchLog at their minimum and maximum,
+minMatch 3..7, targetLength 0 and maximum, LDM with hash log / min match /
+bucket size / hash rate extremes, row match finder modes, tiny and huge
+`srcSizeHint`, pledged sizes, max block size, block splitter,
+targetCBlockSize, workers; raw and full dictionaries (loaded, CDict with
+forced attach or copy, prefix, dedicated dictionary search); one-shot or
+streamed with chunks down to 1 byte; inputs crossing small windows several
+times. Compressed bytes must equal upstream's and decode back with the
+Rust decoder. `EXTREME_VERBOSE=1` prints each case label to stderr.
+Multi-threaded cases do not flush (upstream's output then depends on thread
+timing).
+
+Index overflow correction normally starts near 3.5 GB of input. Building
+both sides with upstream's `ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY`
+(the C library with `ZSTD_PARITY_OCF=1`, the crate with
+`--cfg zstd_overflow_correct_frequently`) corrects as soon as
+`ZSTD_window_canOverflowCorrect` allows, so `parity` and `extreme` compare
+the correction paths on small inputs:
+
+```sh
+ZSTD_PARITY_OCF=1 RUSTFLAGS="--cfg zstd_overflow_correct_frequently" \
+    cargo run --release --target-dir target/ocf -- parity
+```
+
 ## decparams
 
 Decoder parameters (`ZSTD_d_stableOutBuffer`, `ZSTD_d_refMultipleDDicts`,

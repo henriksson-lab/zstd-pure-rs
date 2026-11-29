@@ -755,25 +755,38 @@ pub fn ZSTD_matchState_checkDictValidity(
     invalidated
 }
 
+/// Upstream `ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY`
+/// (zstd_compress_internal.h:1084): runs overflow correction as soon as
+/// `ZSTD_window_canOverflowCorrect` allows instead of near
+/// `ZSTD_CURRENT_MAX`. Upstream turns it on in fuzzing builds; here it is
+/// on with `RUSTFLAGS="--cfg zstd_overflow_correct_frequently"`, which
+/// `tools/parity` pairs with the same define for the C library so the
+/// correction paths can be compared byte for byte on small inputs.
+pub const ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY: bool = cfg!(zstd_overflow_correct_frequently);
+
 /// Port of `ZSTD_window_needOverflowCorrection`. Returns true when
 /// indices have grown large enough that we must correct now — either
-/// we've crossed `ZSTD_CURRENT_MAX`, or we're in "correct-frequently"
-/// diagnostic mode (not exposed here) and canOverflowCorrect agrees.
+/// we've crossed `ZSTD_CURRENT_MAX`, or (in
+/// `ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY` builds) canOverflowCorrect
+/// agrees.
 ///
 /// `srcEnd_abs` is the absolute-index value of the end of the current
 /// chunk (upstream `srcEnd - window.base`).
 pub fn ZSTD_window_needOverflowCorrection(
-    _window: &ZSTD_window_t,
-    _cycleLog: u32,
-    _maxDist: u32,
-    _loadedDictEnd: u32,
-    _src_abs: u32,
+    window: &ZSTD_window_t,
+    cycleLog: u32,
+    maxDist: u32,
+    loadedDictEnd: u32,
+    src_abs: u32,
     srcEnd_abs: u32,
 ) -> bool {
-    // We don't compile in `ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY`
-    // (fuzz-only diagnostic), so the canOverflowCorrect early-return
-    // is inert — collapse to the ZSTD_CURRENT_MAX check.
-    srcEnd_abs > ZSTD_CURRENT_MAX
+    let curr = srcEnd_abs;
+    if ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY
+        && ZSTD_window_canOverflowCorrect(window, cycleLog, maxDist, loadedDictEnd, src_abs)
+    {
+        return true;
+    }
+    curr > ZSTD_CURRENT_MAX
 }
 
 /// Port of `ZSTD_overflowCorrectIfNeeded` (`zstd_compress.c:4550`).
@@ -1007,6 +1020,31 @@ impl ZSTD_MatchState_t {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+
+    /// `ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY` builds really correct
+    /// (`RUSTFLAGS="--cfg zstd_overflow_correct_frequently" cargo test
+    /// overflow_correct_frequently`); `tools/parity` compares the bytes.
+    #[cfg(zstd_overflow_correct_frequently)]
+    #[test]
+    fn overflow_correct_frequently_corrects_and_roundtrips() {
+        use crate::prelude::*;
+        let src: Vec<u8> = (0..300_000u32)
+            .map(|i| b"abcdefgh"[(i.wrapping_mul(2654435761) >> 29) as usize])
+            .collect();
+        for strategy in 1..=9 {
+            let mut cctx = ZSTD_createCCtx().unwrap();
+            ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_windowLog, 10);
+            ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_strategy, strategy);
+            let mut comp = vec![0u8; ZSTD_compressBound(src.len())];
+            let n = ZSTD_compress2(&mut cctx, &mut comp, &src);
+            assert!(!ZSTD_isError(n));
+            let corrections = cctx.ms.as_ref().unwrap().window.nbOverflowCorrections;
+            assert!(corrections > 0, "strategy {strategy}");
+            let mut out = vec![0u8; src.len()];
+            assert_eq!(ZSTD_decompress(&mut out, &comp[..n]), src.len());
+            assert!(out == src, "strategy {strategy}");
+        }
+    }
 
     #[test]
     fn ZSTD_CURRENT_MAX_and_CHUNKSIZE_MAX_match_upstream_formula() {

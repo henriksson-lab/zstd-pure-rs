@@ -66,3 +66,8 @@ opt-level = 3
 [profile.bench]
 lto = true
 codegen-units = 1
+
+[lints.rust]
+# `--cfg zstd_overflow_correct_frequently`: test-only, see
+# `ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY` in src/compress/match_state.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zstd_overflow_correct_frequently)'] }

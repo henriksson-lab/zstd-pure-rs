@@ -16,6 +16,8 @@ port of the compression orchestration (`docs/COMPRESS_PORT_PLAN.md`).
 | `ZDICT_finalizeDictionary` | byte-identical |
 | dictionary trainers (legacy, COVER, fastCover, optimizers, default; `zstd-parity dicttrain`) | 55/55 byte-identical |
 | compressed bytes identical | 3507 of 3507 cases |
+| same, with overflow correction forced (`ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY` on both sides) | 3507 of 3507 cases |
+| extreme parameters (`zstd-parity extreme`, random limit values, also under ASan and with forced overflow correction) | 9500 of 9500 cases identical |
 
 History of the byte-identical count: 2550 of 2913 before the port, 2858
 after steps 1-2, 2895 after step 4, 2913 of 2913 after the fixes listed

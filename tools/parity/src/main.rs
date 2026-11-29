@@ -106,6 +106,8 @@ const MAXBLOCK: c_int = 1015;
 const BLOCKSPLITTER: c_int = 1017;
 const DDS: c_int = 1005;
 const MINMATCH: c_int = 105;
+/// Not a parameter: `extreme` uses it to call `ZSTD_CCtx_setPledgedSrcSize`.
+const PLEDGED: c_int = -1;
 
 fn cfg(name: impl Into<String>, params: &[(c_int, c_int)]) -> Config {
     Config { name: name.into(), params: params.to_vec(), big: false }
@@ -210,6 +212,15 @@ impl Api {
 
 // ---------------------------------------------------------------- C side
 
+/// Output capacity: the bound, plus room for a block header per flush
+/// (flushing every few bytes emits more than `ZSTD_compressBound`).
+fn stream_dst_size(bound: usize, len: usize, api: Api) -> usize {
+    match api {
+        Api::Stream { inc, flush: true, .. } => bound + 1024 + (len / inc + 1) * 8,
+        _ => bound + 1024,
+    }
+}
+
 fn c_compress(cfg: &Config, dict: &DictMode, api: Api, src: &[u8]) -> Result<Vec<u8>, String> {
     unsafe {
         let cctx = c::ZSTD_createCCtx();
@@ -223,6 +234,10 @@ fn c_compress(cfg: &Config, dict: &DictMode, api: Api, src: &[u8]) -> Result<Vec
         let mut cdict = core::ptr::null_mut();
         let result = (|| {
             for &(p, val) in &cfg.params {
+                if p == PLEDGED {
+                    check(c::ZSTD_CCtx_setPledgedSrcSize(cctx, val as u64), "setPledgedSrcSize")?;
+                    continue;
+                }
                 check(c::ZSTD_CCtx_setParameter(cctx, p, val), "setParameter")?;
             }
             match dict {
@@ -239,7 +254,7 @@ fn c_compress(cfg: &Config, dict: &DictMode, api: Api, src: &[u8]) -> Result<Vec
                     check(c::ZSTD_CCtx_refCDict(cctx, cdict), "refCDict")?
                 }
             }
-            let mut dst = vec![0u8; c::ZSTD_compressBound(src.len()) + 1024];
+            let mut dst = vec![0u8; stream_dst_size(c::ZSTD_compressBound(src.len()), src.len(), api)];
             match api {
                 Api::OneShot => {
                     let n = c::ZSTD_compress2(
@@ -361,6 +376,10 @@ fn rs_compress(cfg: &Config, dict: &DictMode, api: Api, src: &[u8]) -> Result<Ve
     };
     let mut cctx = ZSTD_createCCtx().unwrap();
     for &(p, val) in &cfg.params {
+        if p == PLEDGED {
+            check(ZSTD_CCtx_setPledgedSrcSize(&mut cctx, val as u64), "setPledgedSrcSize")?;
+            continue;
+        }
         check(ZSTD_CCtx_setParameter(&mut cctx, rs_cparam(p), val), "setParameter")?;
     }
     let cdict;
@@ -373,7 +392,7 @@ fn rs_compress(cfg: &Config, dict: &DictMode, api: Api, src: &[u8]) -> Result<Ve
             check(ZSTD_CCtx_refCDict(&mut cctx, &cdict), "refCDict")?
         }
     }
-    let mut dst = vec![0u8; ZSTD_compressBound(src.len()) + 1024];
+    let mut dst = vec![0u8; stream_dst_size(ZSTD_compressBound(src.len()), src.len(), api)];
     match api {
         Api::OneShot => {
             let n = ZSTD_compress2(&mut cctx, &mut dst, src);
@@ -1218,6 +1237,262 @@ fn blkdiff(args: &[String]) {
     println!("all {} chunks identical", couts.len());
 }
 
+
+// ---------------------------------------------------------------- extreme parameters
+
+/// `extreme [seed] [count] [filter]`: random configurations with parameters
+/// at their limits (strategy x windowLog/hashLog/chainLog/searchLog extremes,
+/// minMatch, targetLength, LDM parameters, row match finder, size hints,
+/// pledged sizes, dictionaries attached or copied, dedicated dictionary
+/// search, workers), one-shot and streamed down to 1-byte chunks, over
+/// inputs that cross the window. Compressed bytes must equal upstream's and
+/// decode back. Build with ZSTD_PARITY_OCF=1 and
+/// RUSTFLAGS="--cfg zstd_overflow_correct_frequently" to also exercise
+/// index overflow correction on both sides.
+fn cfg_has(p: &[(c_int, c_int)], param: c_int) -> bool {
+    p.iter().any(|&(q, _)| q == param)
+}
+
+fn extreme(seed: u64, count: usize, filter: Option<String>) -> usize {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rnd = move |n: u64| -> u64 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let csrc = cat_dir("zstd/lib/compress", "c");
+    let dsrc = cat_dir("zstd/lib/decompress", "c");
+    let samples: Vec<&[u8]> = csrc.chunks(4096).take(200).collect();
+    let full_dict = c_finalize_dict(&dsrc[..16 * 1024], &samples, 777);
+    let raw_dict = dsrc[..20 * 1024].to_vec();
+    let mut failures = 0usize;
+    let mut both_err = 0usize;
+    for iter in 0..count {
+        // Input: text, binary, zeros, random or a mix; sometimes long enough to
+        // cross small windows several times.
+        let len = match rnd(6) {
+            0 => rnd(40) as usize,
+            1 => rnd(2000) as usize,
+            2 => rnd(40_000) as usize,
+            3 => 100_000 + rnd(200_000) as usize,
+            4 => 128 * 1024 + rnd(3) as usize * 1024 - 1 + rnd(3) as usize,
+            _ => 300_000 + rnd(600_000) as usize,
+        };
+        let start = rnd(csrc.len() as u64 / 2) as usize;
+        let data: Vec<u8> = match rnd(5) {
+            0 => csrc.iter().cycle().skip(start).take(len).copied().collect(),
+            1 => vec![b'a'; len],
+            2 => xorshift(len, iter as u64 + 1),
+            3 => {
+                let mut v = Vec::with_capacity(len);
+                while v.len() < len {
+                    let n = 1 + rnd(3000) as usize;
+                    if rnd(3) == 0 {
+                        v.extend(xorshift(n, v.len() as u64 + 3));
+                    } else {
+                        let s = rnd(csrc.len() as u64 - 4000) as usize;
+                        v.extend_from_slice(&csrc[s..s + n]);
+                    }
+                }
+                v.truncate(len);
+                v
+            }
+            _ => {
+                // Short-period repeats (offsets < 8 and around 16).
+                let period = 1 + rnd(20) as usize;
+                let unit = xorshift(period, 9);
+                unit.iter().cycle().take(len).copied().collect()
+            }
+        };
+
+        let strategy = 1 + rnd(9) as c_int;
+        let pick = |r: u64, lo: c_int, hi: c_int, mid: c_int| match r {
+            0 => lo,
+            1 => hi,
+            _ => mid,
+        };
+        let mut p: Vec<(c_int, c_int)> = vec![(STRATEGY, strategy)];
+        let streaming = rnd(2) == 0;
+        let pledged = streaming && rnd(3) == 0;
+        // Without a known size, table sizes are not capped by the input.
+        let big_ok = !streaming || pledged;
+        let wmax = if big_ok { 31 } else { 25 };
+        let tmax = if big_ok { 30 } else { 24 };
+        let wlog = pick(rnd(3), 10, wmax, 10 + rnd(16) as c_int);
+        p.push((WINDOWLOG, wlog));
+        if rnd(4) != 0 {
+            p.push((102, pick(rnd(3), 6, tmax, 6 + rnd(19) as c_int)));
+        }
+        if rnd(4) != 0 {
+            p.push((103, pick(rnd(3), 6, tmax, 6 + rnd(19) as c_int)));
+        }
+        if rnd(4) != 0 {
+            p.push((104, pick(rnd(3), 1, 30, 1 + rnd(10) as c_int)));
+        }
+        if rnd(3) != 0 {
+            p.push((MINMATCH, 3 + rnd(5) as c_int));
+        }
+        if rnd(3) != 0 {
+            p.push((106, pick(rnd(3), 0, 131072, rnd(1000) as c_int)));
+        }
+        if rnd(3) == 0 {
+            p.push((LDM, 1));
+            if rnd(2) == 0 {
+                p.push((161, pick(rnd(3), 6, if big_ok { 24 } else { 22 }, 6 + rnd(16) as c_int)));
+            }
+            if rnd(2) == 0 {
+                p.push((162, pick(rnd(3), 4, 4096, 4 + rnd(200) as c_int)));
+            }
+            if rnd(2) == 0 {
+                p.push((163, pick(rnd(3), 1, 8, 1 + rnd(8) as c_int)));
+            }
+            if rnd(2) == 0 {
+                p.push((164, pick(rnd(3), 0, 25, rnd(25) as c_int)));
+            }
+        }
+        if rnd(3) == 0 {
+            p.push((ROWMF, rnd(3) as c_int));
+        }
+        if rnd(4) == 0 {
+            p.push((SRCSIZEHINT, pick(rnd(2), 1, 1 << 30, 0)));
+        }
+        if rnd(5) == 0 {
+            p.push((FORCEMAXWINDOW, 1));
+        }
+        if rnd(6) == 0 {
+            p.push((MAXBLOCK, pick(rnd(2), 1 << 10, 1 << 17, 0)));
+        }
+        if rnd(6) == 0 {
+            p.push((BLOCKSPLITTER, 1 + rnd(6) as c_int));
+        }
+        if rnd(6) == 0 {
+            p.push((TARGETCBLOCK, pick(rnd(3), 1340, 131072, 1340 + rnd(5000) as c_int)));
+        }
+        if rnd(6) == 0 {
+            p.push((LITMODE, rnd(3) as c_int));
+        }
+        if rnd(5) == 0 {
+            p.push((CHECKSUM, 1));
+        }
+        if rnd(6) == 0 {
+            p.push((NBWORKERS, 1 + rnd(3) as c_int));
+            if rnd(2) == 0 {
+                p.push((JOBSIZE, pick(rnd(2), 512 * 1024, 1 << 20, 0)));
+            }
+            if rnd(2) == 0 {
+                p.push((OVERLAP, rnd(10) as c_int));
+            }
+        }
+        let dict = match rnd(6) {
+            0 => DictMode::Load(raw_dict.clone()),
+            1 => DictMode::Load(full_dict.clone()),
+            2 => DictMode::CDict(full_dict.clone(), 1 + rnd(19) as c_int),
+            3 => DictMode::Prefix(raw_dict.clone()),
+            _ => DictMode::None,
+        };
+        if !matches!(dict, DictMode::None) {
+            if rnd(2) == 0 {
+                p.push((FORCEATTACH, rnd(4) as c_int));
+            }
+            if rnd(3) == 0 {
+                p.push((DDS, 1));
+            }
+        }
+        // Long searches (up to 2^searchLog candidates per position) over a
+        // long input take hours on both sides: keep those inputs short.
+        let mut data = data;
+        if p.iter().any(|&(q, v)| q == 104 && v > 12) {
+            data.truncate(20_000);
+        }
+        if pledged {
+            p.push((PLEDGED, data.len() as c_int));
+        }
+        let api = if streaming {
+            let inc = match rnd(4) {
+                0 => 1,
+                1 => 1 + rnd(100) as usize,
+                2 => 1 + rnd(70_000) as usize,
+                _ => 1 << 20,
+            };
+            let outc = match rnd(3) {
+                0 => 1 + rnd(50) as usize,
+                _ => 1 << 20,
+            };
+            // 1-byte chunks over large inputs take long on both sides.
+            let inc = if inc < 64 && data.len() > 100_000 { 64 + inc } else { inc };
+            // Upstream's multi-threaded output depends on thread timing when
+            // flushing (a flush cuts the job wherever the input reached).
+            let mt = cfg_has(&p, NBWORKERS);
+            Api::Stream { inc, outc, flush: rnd(4) == 0 && !mt }
+        } else {
+            Api::OneShot
+        };
+        let cfg = Config { name: format!("{p:?}"), params: p, big: false };
+        let label = format!(
+            "extreme#{iter} seed {seed} {} {} len {} {}",
+            dict.name(),
+            api.name(),
+            data.len(),
+            cfg.name
+        );
+        if let Some(f) = &filter {
+            if !label.contains(f.as_str()) {
+                continue;
+            }
+        }
+        if std::env::var_os("EXTREME_VERBOSE").is_some() {
+            eprintln!("{label}");
+        }
+        let cres = c_compress(&cfg, &dict, api, &data);
+        let rres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rs_compress(&cfg, &dict, api, &data)
+        }))
+        .unwrap_or_else(|_| Err("Rust PANIC".into()));
+        match (&cres, &rres) {
+            (Ok(a), Ok(b)) if a == b => {
+                let (_, dec) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rs_decode_trace(b, &dict, false, usize::MAX / 2, 1 << 24)
+                }))
+                .unwrap_or_else(|_| (Vec::new(), Err("Rust PANIC".into())));
+                if dec.as_deref() != Ok(data.as_slice()) {
+                    failures += 1;
+                    println!("ROUNDTRIP FAILED {label}: {:?}", dec.map(|v| v.len()));
+                }
+            }
+            (Ok(a), Ok(b)) => {
+                failures += 1;
+                let (_, dec) = c_decode_trace(b, &dict, false, usize::MAX / 2, 1 << 24);
+                let valid = dec.as_deref() == Ok(data.as_slice());
+                println!(
+                    "COMPRESS MISMATCH {label}: {}{}",
+                    first_diff(a, b),
+                    if valid { " (Rust frame decodes correctly)" } else { " ** RUST FRAME CORRUPT **" }
+                );
+            }
+            (Err(a), Err(_)) => {
+                both_err += 1;
+                if std::env::var_os("EXTREME_VERBOSE").is_some() {
+                    eprintln!("both error: {a}");
+                }
+            }
+            _ => {
+                failures += 1;
+                let short = |r: &Result<Vec<u8>, String>| match r {
+                    Ok(v) => format!("Ok({} bytes)", v.len()),
+                    Err(e) => format!("Err({e})"),
+                };
+                println!("COMPRESS RESULT MISMATCH {label}: C {} Rust {}", short(&cres), short(&rres));
+            }
+        }
+        if iter % 20 == 19 {
+            eprintln!("extreme: {} done, {failures} failures", iter + 1);
+        }
+    }
+    println!("extreme seed {seed}: {count} cases ({both_err} rejected by both), {failures} failures");
+    failures
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -1314,6 +1589,12 @@ fn main() {
         Some("seqdiff") => {
             let rest: Vec<String> = args.collect();
             seqdiff(&rest);
+        }
+        Some("extreme") => {
+            let seed = args.next().map_or(1, |s| s.parse().unwrap());
+            let count = args.next().map_or(500, |s| s.parse().unwrap());
+            let failures = extreme(seed, count, args.next());
+            std::process::exit(if failures == 0 { 0 } else { 1 });
         }
         Some("parity") | None => {
             let failures = parity(args.next());

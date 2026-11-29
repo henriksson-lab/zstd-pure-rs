@@ -1,6 +1,12 @@
 //! Small inputs through the unsafe-heavy paths, sized for Miri:
 //! `cargo +nightly miri test --test miri_paths -- --test-threads=1`
 //! (about 20 minutes). Natively it is a quick round-trip check.
+//!
+//! Under Miri, runtime CPU detection reports no BMI2, so the decoder's
+//! BMI2-compiled bodies (the sequence decoders, including the no-extDict
+//! fast executor, and the Huffman fast loops) only run when the features
+//! are enabled at compile time:
+//! `RUSTFLAGS="-C target-feature=+bmi1,+bmi2,+lzcnt" cargo +nightly miri test --test miri_paths`
 use zstd_pure_rs::prelude::*;
 
 fn data(n: usize, seed: u32) -> Vec<u8> {

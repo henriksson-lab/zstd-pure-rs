@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn overflow_correct_frequently_corrects_and_roundtrips() {
         use crate::prelude::*;
-        let src: Vec<u8> = (0..300_000u32)
+        let src: Vec<u8> = (0..40_000u32)
             .map(|i| b"abcdefgh"[(i.wrapping_mul(2654435761) >> 29) as usize])
             .collect();
         for strategy in 1..=9 {

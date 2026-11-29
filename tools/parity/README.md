@@ -105,6 +105,40 @@ one, identical, empty, tiny, periodic, random, thousands of tiny samples)
 with parameter extremes, and compares return codes and dictionary bytes.
 Divergences documented in `docs/PARITY_STATUS.md` are not counted.
 
+## capiseq
+
+```sh
+cargo run --release -- capiseq [start] [count] [threads]   # seeds start..start+count
+./target/release/zstd-parity capiseq one <seed> [min [dumpdir]]
+```
+
+Random, seeded sequences (3-42 calls) of the stateful compression API on one
+context, run identically on a Rust and an upstream `ZSTD_CCtx`:
+`ZSTD_CCtx_setParameter` / `getParameter` (every parameter, extreme and
+invalid values; `nbWorkers` 0 only), `ZSTD_CCtx_setParametersUsingCCtxParams`,
+`setCParams` / `setFParams` / `setParams`, `setPledgedSrcSize`, `reset`,
+`loadDictionary[_advanced]`, `refPrefix[_advanced]`, `refCDict` (CDicts from
+`createCDict`, `_byReference`, `_advanced`, `_advanced2`, all load methods
+and content types), `compress2`, `compressCCtx`, `compress_usingDict`,
+`compress_usingCDict[_advanced]`, `compress_advanced`, the bufferless API
+(`compressBegin*`, `compressContinue`, `compressEnd`, `compressBlock`),
+streaming (`compressStream2` with continue/flush/end and growing or tiny
+buffers, `compressStream`, `flushStream`, `endStream`, `initCStream*`,
+`resetCStream`, with `getFrameProgression` / `toFlushNow` after each call),
+`copyCCtx`, `compressSequences`, `compressSequencesAndLiterals` and
+`generateSequences`. Return values (error codes included), stream positions
+and output bytes must be identical, and every frame must decode back to its
+input with both decoders. Rust panics are reported as failures (run the dev
+build too: debug assertions count; it uses smaller inputs unless
+`CAPISEQ_BIG` is set).
+
+Upstream behaviour that is undefined or documented as different is avoided
+by the generator or executor (see the comments in `src/capiseq.rs`).
+`one <seed> min` greedily removes calls while the failure stays the same;
+`CAPISEQ_ONLY=3,7,8` keeps only those calls; `V=1` prints each call;
+`CAPISEQ_TRACE=1` prints seed start/end on stderr (to find the seed that
+crashed upstream).
+
 ## seqdiff, blkdiff (debugging aids)
 
 ```sh

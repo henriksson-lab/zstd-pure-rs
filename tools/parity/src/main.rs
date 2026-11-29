@@ -9,6 +9,7 @@
 mod c;
 mod mtfuzz;
 mod dictfuzz;
+mod capiseq;
 
 use core::ffi::{c_int, c_void};
 use std::time::Instant;
@@ -1501,6 +1502,10 @@ fn main() {
         Some("bench") => {
             let rest: Vec<String> = args.collect();
             std::process::exit(bench_cmd(&rest));
+        }
+        Some("capiseq") => {
+            let rest: Vec<String> = args.collect();
+            std::process::exit(capiseq::main(&rest));
         }
         Some("contprof") => {
             // `contprof <level> <chunk> <reps>`: Rust block-level API only,

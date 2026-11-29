@@ -205,6 +205,28 @@ memory, the copies make Rust's output differ (it stays decodable):
 - `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
   (upstream relies on the noise guard band and reads past it when the
   samples repeat that noise).
+- Upstream memory errors on API misuse or small buffers, found by
+  `zstd-parity capiseq` (Rust returns an error instead):
+  - `ZSTD_compressBlock` with a block larger than the block size a small
+    pledged size gave the context (e.g. `ZSTD_compressBegin_usingCDict_advanced`
+    with `pledgedSrcSize = 0`): upstream's buffers are sized for the pledged
+    size and the optimal parser writes through a NULL pointer; Rust returns
+    `srcSize_wrong`.
+  - With `ZSTD_c_targetCBlockSize`, a `dstCapacity` too small for a
+    sub-block's Huffman table description: `ZSTD_compressSubBlock_literal`
+    copies it past the end of `dst` (heap overflow); Rust treats the
+    literals as not compressible there (the frame then fails with
+    `dstSize_tooSmall`).
+  - `ZSTD_compressSequencesAndLiterals` with `dstCapacity` below the frame
+    header size: upstream ignores the frame-header error and advances its
+    output pointer by the error code; Rust returns `dstSize_tooSmall`.
+- Upstream reads uninitialized memory when an accepted dictionary's
+  match-length (or literal-length / offset) table does not cover every
+  symbol and the optimal parser seeds its prices from the dictionary
+  (`ZSTD_rescaleFreqs` reads `symbolTT` past the table's
+  `maxSymbolValue`; found with a corrupted trained dictionary and
+  MemorySanitizer). Upstream's output then depends on heap contents; Rust's
+  matches upstream with zeroed memory.
 
 ## Block-level decoding
 

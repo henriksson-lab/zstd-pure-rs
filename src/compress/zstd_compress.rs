@@ -2948,9 +2948,9 @@ pub fn ZSTD_initCStream(zcs: &mut ZSTD_CCtx, compressionLevel: i32) -> usize {
 /// Port of `ZSTD_nextInputSizeHint` (`zstd_compress.c:6118`).
 pub(crate) fn ZSTD_nextInputSizeHint(cctx: &ZSTD_CCtx) -> usize {
     if cctx.appliedParams.inBufferMode == ZSTD_bufferMode_e::ZSTD_bm_stable {
-        // Upstream wraps when the pending input exceeds a block size
+        // Wraps as upstream's when the pending input exceeds a block size
         // applied by an earlier frame.
-        return cctx.blockSizeMax.saturating_sub(cctx.stableIn_notConsumed);
+        return cctx.blockSizeMax.wrapping_sub(cctx.stableIn_notConsumed);
     }
     debug_assert!(cctx.appliedParams.inBufferMode == ZSTD_bufferMode_e::ZSTD_bm_buffered);
     let mut hintInSize = cctx.inBuffTarget - cctx.inBuffPos;
@@ -2989,6 +2989,9 @@ pub(crate) fn ZSTD_compressStream_generic(
         if *input_pos < zcs.stableIn_notConsumed {
             return ERROR(ErrorCode::StabilityConditionNotRespected);
         }
+        // Upstream rewinds the caller's position here, so an error below
+        // leaves it at the first byte not compressed yet.
+        *input_pos -= zcs.stableIn_notConsumed;
         ip -= zcs.stableIn_notConsumed;
         zcs.stableIn_notConsumed = 0;
     }
@@ -11612,9 +11615,6 @@ fn ZSTD_compressSequencesAndLiterals_internal(
         if block.litSize > lits.len() {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
-        if block.blockSize > remaining {
-            return ERROR(ErrorCode::ExternalSequencesInvalid);
-        }
         let block_literals = &lits[..block.litSize];
         let seqStore = cctx.seqStore.get_or_insert_with(|| {
             SeqStore_t::with_capacity(ZSTD_BLOCKSIZE_MAX / 3, ZSTD_BLOCKSIZE_MAX)
@@ -11628,7 +11628,9 @@ fn ZSTD_compressSequencesAndLiterals_internal(
         }
         seqs = &seqs[block.nbSequences..];
         lits = &lits[block_literals.len()..];
-        remaining -= block.blockSize;
+        // Upstream lets this wrap; the final `remaining != 0` check
+        // reports it after any earlier block error.
+        remaining = remaining.wrapping_sub(block.blockSize);
 
         if dst.len() - op < ZSTD_blockHeaderSize {
             return ERROR(ErrorCode::DstSizeTooSmall);
@@ -11908,7 +11910,7 @@ mod local_streaming_static_tests {
     }
 
     #[test]
-    fn compress_sequences_and_literals_internal_rejects_overlong_block_total() {
+    fn compress_sequences_and_literals_internal_overlong_block_total_checked_last() {
         let mut cctx = ZSTD_CCtx::default();
         let seqs = [ZSTD_Sequence {
             offset: 0,
@@ -11922,7 +11924,10 @@ mod local_streaming_static_tests {
         let rc =
             ZSTD_compressSequencesAndLiterals_internal(&mut cctx, &mut dst, &seqs, literals, 1);
 
-        assert_eq!(rc, ERROR(ErrorCode::ExternalSequencesInvalid));
+        // As upstream: the block total is compared with srcSize only after
+        // the blocks; here the block fails first (a default context has
+        // blockSizeMax 0).
+        assert_eq!(rc, ERROR(ErrorCode::CannotProduceUncompressedBlock));
     }
 
     #[test]

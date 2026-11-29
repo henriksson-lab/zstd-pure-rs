@@ -1673,6 +1673,15 @@ pub fn main(args: &[String]) -> i32 {
         };
         PANIC_MSG.with(|p| *p.borrow_mut() = format!("{} at {}", msg, loc));
     }));
+    // Upstream's optimal parser reads uninitialized CDict workspace with the
+    // damaged dictionary (dictionary 5; ZSTD_rescaleFreqs, see
+    // docs/PARITY_STATUS.md), so its output would depend on what earlier
+    // sequences left in the heap. Compare against upstream with zeroed
+    // allocations, the state Rust reproduces. CAPISEQ_DIRTY_HEAP=1 keeps
+    // upstream's plain malloc.
+    if std::env::var("CAPISEQ_DIRTY_HEAP").is_err() {
+        unsafe { c::zstd_parity_zero_alloc = 1 };
+    }
     if args.first().map(|s| s.as_str()) == Some("one") {
         let seed: u64 = args[1].parse().unwrap();
         let scn = gen_scn(seed, small());

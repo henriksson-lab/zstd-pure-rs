@@ -259,7 +259,13 @@ memory, the copies make Rust's output differ (it stays decodable):
   (`ZSTD_rescaleFreqs` reads `symbolTT` past the table's
   `maxSymbolValue`; found with a corrupted trained dictionary and
   MemorySanitizer). Upstream's output then depends on heap contents; Rust's
-  matches upstream with zeroed memory.
+  matches upstream with zeroed memory. `zstd-parity capiseq` hits this
+  through its damaged dictionary (scenario dictionary 5) in a CDict used
+  with btopt..btultra2 (e.g. seeds 906156, 909617, 915854: a size
+  mismatch that showed up only in multi-threaded runs, where the C CDict's
+  workspace reused freed heap). capiseq therefore zeroes upstream's
+  allocations; `CAPISEQ_DIRTY_HEAP=1 MALLOC_PERTURB_=170 zstd-parity
+  capiseq one <seed>` shows the divergence.
 
 ## Block-level decoding
 

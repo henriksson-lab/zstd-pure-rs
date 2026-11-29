@@ -140,6 +140,12 @@ by the generator or executor (see the comments in `src/capiseq.rs`).
 `CAPISEQ_TRACE=1` prints seed start/end on stderr (to find the seed that
 crashed upstream).
 
+Upstream's optimal parser reads uninitialized CDict memory with a damaged
+dictionary (see `docs/PARITY_STATUS.md`), so its output would depend on
+earlier heap use. capiseq makes upstream's `ZSTD_malloc` zero its memory
+(`csrc/parity_alloc.c`, the state Rust reproduces); `CAPISEQ_DIRTY_HEAP=1`
+keeps plain `malloc` (with e.g. `MALLOC_PERTURB_=170` to expose it).
+
 
 ## dapiseq
 

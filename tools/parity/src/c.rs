@@ -32,6 +32,10 @@ pub enum CDict {}
 pub enum DDict {}
 
 extern "C" {
+    /// csrc/parity_alloc.c: nonzero makes upstream's ZSTD_malloc zero its
+    /// allocations. Set it before any upstream call, from one thread.
+    pub static mut zstd_parity_zero_alloc: c_int;
+
     pub fn ZSTD_isError(code: usize) -> c_uint;
     pub fn ZSTD_getErrorName(code: usize) -> *const c_char;
     pub fn ZSTD_compressBound(srcSize: usize) -> usize;

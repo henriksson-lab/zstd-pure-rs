@@ -31,6 +31,12 @@ fn main() {
     if std::env::var("ZSTD_PARITY_OCF").is_ok_and(|v| v == "1") {
         build.define("ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY", "1");
     }
+    // Upstream allocates through zstd_parity_malloc (csrc/parity_alloc.c),
+    // which can zero its allocations.
+    let csrc = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
+    println!("cargo:rerun-if-changed={}", csrc.display());
+    build.file(csrc.join("parity_alloc.c"));
+    build.flag("-include").flag(csrc.join("parity_alloc.h").to_str().unwrap());
     build
         .include(&lib)
         .define("ZSTD_MULTITHREAD", None)

@@ -2866,6 +2866,50 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
     MLTable: &[ZSTD_seqSymbol],
     entropy_rep: &mut ZSTD_decoder_entropy_rep,
 ) -> usize {
+    // SAFETY: `litBuf` is a separate borrow, readable for `litSize` bytes.
+    unsafe {
+        ZSTD_decompressSequencesLong_body_rawLit_impl::<BMI2>(
+            dst,
+            op_start,
+            ext_history,
+            seqSrc,
+            nbSeq,
+            litBuf.as_ptr(),
+            litSize.min(litBuf.len()),
+            isLongOffset,
+            LLTable,
+            OFTable,
+            MLTable,
+            entropy_rep,
+        )
+    }
+}
+
+/// Rust-only helper: raw-literal-pointer core of
+/// `ZSTD_decompressSequencesLong_body_impl`, as
+/// `ZSTD_decompressSequences_body_rawLit` is for the regular body, so the
+/// literals may also lie in `dst` (`ZSTD_in_dst`).
+///
+/// # Safety
+/// `lit_base` must be readable for `litSize` bytes that do not overlap
+/// `dst` and stay valid while `dst` is written (when they lie in the same
+/// buffer, both must come from one raw pointer, see
+/// `ZSTD_decompressBlock_internal_with_ext_history`). With `BMI2`, the CPU
+/// must support `bmi1`, `bmi2` and `lzcnt`.
+unsafe fn ZSTD_decompressSequencesLong_body_rawLit_impl<const BMI2: bool>(
+    dst: &mut [u8],
+    op_start: usize,
+    ext_history: &[u8],
+    seqSrc: &[u8],
+    nbSeq: i32,
+    lit_base: *const u8,
+    litSize: usize,
+    isLongOffset: ZSTD_longOffset_e,
+    LLTable: &[ZSTD_seqSymbol],
+    OFTable: &[ZSTD_seqSymbol],
+    MLTable: &[ZSTD_seqSymbol],
+    entropy_rep: &mut ZSTD_decoder_entropy_rep,
+) -> usize {
     use crate::common::bitstream::{BIT_DStream_t, BIT_endOfDStream, BIT_initDStream};
 
     const STORED_SEQS: usize = 8;
@@ -2905,7 +2949,7 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
         while seqNb < seqAdvance {
             let sequence = if BMI2 {
                 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-                unsafe {
+                {
                     ZSTD_decodeSequence_bmi2(
                         &mut seqState,
                         isLongOffset,
@@ -2937,7 +2981,7 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
         while seqNb < total {
             let sequence = if BMI2 {
                 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-                unsafe {
+                {
                     ZSTD_decodeSequence_bmi2(
                         &mut seqState,
                         isLongOffset,
@@ -2962,12 +3006,13 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
                 )
             };
             let execute_idx = (seqNb - STORED_SEQS) & STORED_SEQS_MASK;
-            let oneSeqSize = ZSTD_execSequence(
+            let oneSeqSize = ZSTD_execSequence_rawLit(
                 dst,
                 op,
                 sequences[execute_idx],
                 ext_history,
-                litBuf,
+                lit_base,
+                litSize,
                 litPtr,
                 &mut litPtr,
             );
@@ -2988,8 +3033,16 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
         let mut finish = total - seqAdvance;
         while finish < total {
             let sequence = sequences[finish & STORED_SEQS_MASK];
-            let oneSeqSize =
-                ZSTD_execSequence(dst, op, sequence, ext_history, litBuf, litPtr, &mut litPtr);
+            let oneSeqSize = ZSTD_execSequence_rawLit(
+                dst,
+                op,
+                sequence,
+                ext_history,
+                lit_base,
+                litSize,
+                litPtr,
+                &mut litPtr,
+            );
             if crate::common::error::ERR_isError(oneSeqSize) {
                 return oneSeqSize;
             }
@@ -3007,13 +3060,7 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
     if lastLLSize > 0 {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                litBuf.as_ptr().add(litPtr),
-                dst.as_mut_ptr().add(op),
-                lastLLSize,
-            );
-        }
+        std::ptr::copy_nonoverlapping(lit_base.add(litPtr), dst.as_mut_ptr().add(op), lastLLSize);
         op += lastLLSize;
     }
 
@@ -3902,12 +3949,51 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         let dst_ptr = dst.as_mut_ptr();
         let lit_base = unsafe { dst_ptr.add(lit_abs) as *const u8 };
         let dst_limited = unsafe { std::slice::from_raw_parts_mut(dst_ptr, out_limit) };
-        // In-`dst` literals have no prefetching (long) body here: a
-        // prefetch request (e.g. a cold dictionary, `ddictIsCold`) uses the
-        // scalar body below, which decodes the same output.
+        if usePrefetchDecoder {
+            #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+            if ZSTD_DCtx_get_bmi2(dctx) != 0
+                && std::is_x86_feature_detected!("bmi1")
+                && std::is_x86_feature_detected!("bmi2")
+                && std::is_x86_feature_detected!("lzcnt")
+            {
+                let rc = unsafe {
+                    ZSTD_decompressSequencesLong_body_rawLit_impl::<true>(
+                        dst_limited,
+                        op_start,
+                        ext_history,
+                        &src[ip..ip + srcSize],
+                        nbSeq,
+                        lit_base,
+                        litSize,
+                        isLongOffset,
+                        LL,
+                        OF,
+                        ML,
+                        entropy_rep,
+                    )
+                };
+                return finish_block(dctx, nbSeq, rc);
+            }
+            let rc = unsafe {
+                ZSTD_decompressSequencesLong_body_rawLit_impl::<false>(
+                    dst_limited,
+                    op_start,
+                    ext_history,
+                    &src[ip..ip + srcSize],
+                    nbSeq,
+                    lit_base,
+                    litSize,
+                    isLongOffset,
+                    LL,
+                    OF,
+                    ML,
+                    entropy_rep,
+                )
+            };
+            return finish_block(dctx, nbSeq, rc);
+        }
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
         if ZSTD_DCtx_get_bmi2(dctx) != 0
-            && !usePrefetchDecoder
             && std::is_x86_feature_detected!("bmi1")
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
@@ -6433,5 +6519,69 @@ mod tests {
         assert_eq!(&dst[..4], &[1, 2, 3, 4]);
         ZSTD_copy8(&mut dst, &src);
         assert_eq!(&dst, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    /// A 300-byte frame (zstd -1 of skewed text) whose 4-stream Huffman
+    /// literals (279 bytes) got one unused leading byte in the first stream.
+    /// Upstream's fast 4-stream loop accepts it (it checks only that each
+    /// output segment is filled) and its fallback body rejects it (every
+    /// bitstream must end exactly). A runtime-dispatch build (`DYNAMIC_BMI2`:
+    /// x86 compiled without BMI2) runs the fast loop only with
+    /// `HUF_flags_bmi2`, i.e. on a BMI2 CPU: a C program against `zstd/lib`
+    /// decodes the frame with `dctx->bmi2 = 1` and reports
+    /// `corruption_detected` with `dctx->bmi2 = 0`.
+    #[test]
+    fn huf4x_fast_loop_runs_only_with_bmi2_on_dynamic_bmi2_builds() {
+        use crate::decompress::huf_decompress::{
+            HUF_decompress4X_hufOnly_wksp, HUF_DECOMPRESS_WORKSPACE_SIZE_U32,
+            HUF_DTABLE_SIZE_U32, HUF_TABLELOG_MAX,
+        };
+        const FRAME: [u8; 160] = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x2c, 0x00, 0xb5, 0x04, 0x00, 0x76, 0x51, 0x21,
+            0x12, 0xb0, 0xa5, 0x90, 0x0e, 0xc0, 0xa6, 0x46, 0x90, 0x9b, 0x10, 0x0e, 0x96,
+            0x2c, 0x98, 0x24, 0x49, 0x02, 0x5c, 0x1e, 0x00, 0x1a, 0x00, 0x1b, 0x00, 0x00,
+            0x21, 0x80, 0xa8, 0xc4, 0x69, 0x06, 0xe2, 0x00, 0x24, 0x6c, 0xa4, 0xd7, 0x7a,
+            0xa0, 0x4e, 0x38, 0x0e, 0x9b, 0x2d, 0xae, 0x70, 0x93, 0x48, 0x2d, 0x0b, 0xa8,
+            0xa8, 0xb4, 0x0c, 0xaf, 0x7f, 0xed, 0x60, 0xba, 0xbd, 0xa5, 0xa4, 0x56, 0x0a,
+            0xd8, 0xad, 0x20, 0x49, 0xfa, 0x19, 0x58, 0x54, 0xab, 0xbc, 0x40, 0x01, 0xf3,
+            0x94, 0x12, 0x7a, 0x1e, 0x61, 0x6d, 0xa7, 0x66, 0xc2, 0x46, 0x35, 0x99, 0x61,
+            0x60, 0x82, 0x19, 0xd0, 0xf0, 0xaf, 0x42, 0x25, 0x94, 0x3e, 0x5b, 0x59, 0xde,
+            0xad, 0xe1, 0x93, 0x11, 0xda, 0x62, 0x16, 0x6e, 0xcc, 0x61, 0xde, 0xc9, 0xf7,
+            0x7e, 0xc5, 0xa1, 0xdd, 0xa5, 0x5f, 0x4a, 0x80, 0xaa, 0xf1, 0x52, 0x45, 0x46,
+            0x84, 0x30, 0x14, 0x04, 0x00, 0xd5, 0x43, 0x1e, 0xa3, 0xb9, 0xd5, 0xd1, 0xb9,
+            0x2c, 0xf5, 0x0a, 0x68
+        ];
+        const LIT_SIZE: usize = 279;
+        let huf_section = &FRAME[13..13 + 133];
+        let fast_available = cfg!(target_endian = "little") && cfg!(target_pointer_width = "64");
+        let dynamic_bmi2 = cfg!(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(target_feature = "bmi2")
+        ));
+        for bmi2 in [1, 0] {
+            let expect_ok = fast_available && (bmi2 == 1 || !dynamic_bmi2);
+
+            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
+            dtable[0] = HUF_TABLELOG_MAX * 0x0100_0001;
+            let mut wksp = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
+            let mut lits = vec![0u8; LIT_SIZE];
+            let flags = if bmi2 == 1 { HUF_flags_bmi2 } else { 0 };
+            let r = HUF_decompress4X_hufOnly_wksp(&mut dtable, &mut lits, huf_section, &mut wksp, flags);
+            assert_eq!(!crate::common::error::ERR_isError(r), expect_ok, "HUF flags {flags}: {r:#x}");
+
+            let mut dctx = ZSTD_DCtx::new();
+            dctx.bmi2 = bmi2;
+            let mut out = vec![0u8; 1024];
+            let r = crate::decompress::zstd_decompress::ZSTD_decompressDCtx(&mut dctx, &mut out, &FRAME);
+            if expect_ok {
+                assert_eq!(r, 300, "bmi2 {bmi2}");
+            } else {
+                assert_eq!(
+                    crate::common::error::ERR_getErrorCode(r),
+                    ErrorCode::CorruptionDetected,
+                    "bmi2 {bmi2}"
+                );
+            }
+        }
     }
 }

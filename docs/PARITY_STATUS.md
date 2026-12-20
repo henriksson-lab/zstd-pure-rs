@@ -64,6 +64,22 @@ valid and mutated frames, compared call by call with upstream:
   (trailing literals not fitting `dst`) dropped them; upstream keeps them in
   the context for the next block.
 
+## Decoder fixes from audit round 8
+
+Block and entropy decoders, checked against small C programs on
+`zstd/lib` and with `fuzz/` target `decompress_cap` (caller-chosen output
+capacities, dictionaries, block-level API):
+
+- 4-stream Huffman literals: an upstream build that dispatches BMI2 at run
+  time (`DYNAMIC_BMI2`: x86 compiled without BMI2, the default) runs the
+  fast loop only when the context's `bmi2` flag is set, so on a CPU
+  without BMI2 a corrupted stream that only the fast loop accepts fails;
+  the port always tried the fast loop;
+- the prefetching sequence decoder (cold DDict, many long offsets) was
+  replaced by the regular one when the literals sat in `dst`; the two
+  check the end of the bitstream at different points, so a corrupted block
+  could report `dstSize_tooSmall` instead of `corruption_detected`.
+
 ## Rust-specific representation (output identical to upstream)
 
 Upstream's window holds pointers into memory owned by others; Rust records
@@ -285,7 +301,10 @@ streaming decoding against upstream on arbitrary input; `roundtrip`
 compresses arbitrary data with arbitrary level, window, strategy, LDM,
 dictionary, chunking and flushes, and requires the frame to decode back with
 both upstream and our decoder (an error is accepted only where upstream
-errors too).
+errors too); `decompress_cap` decodes arbitrary input one-shot into a `dst`
+of arbitrary size, with a dictionary cut from the input, and as a sequence
+of blocks through `ZSTD_decompressBlock`, and requires upstream's return
+values (error codes included) and output.
 
 ## Other open items
 

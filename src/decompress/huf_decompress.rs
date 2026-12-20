@@ -1709,19 +1709,38 @@ fn HUF_decompress4X1_usingDTable_internal_body_impl(
     dstSize
 }
 
+/// Upstream `DYNAMIC_BMI2` (`portability_macros.h`): x86 builds compiled
+/// without BMI2 dispatch on the CPU at run time, and the 4-stream decoders
+/// then take their fast loop only when `HUF_flags_bmi2` is set.
+const HUF_DYNAMIC_BMI2: bool = cfg!(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "bmi2")
+));
+
 /// Port of `HUF_decompress4X1_usingDTable_internal`. Tries the guarded
-/// fast loop first; on opt-out (returns 0) falls back to the body
-/// decoder.
+/// fast loop first (unless `HUF_flags_disableFast`, or a `DYNAMIC_BMI2`
+/// build without `HUF_flags_bmi2`); on opt-out (returns 0) falls back to
+/// the body decoder.
 pub fn HUF_decompress4X1_usingDTable_internal(
     dst: &mut [u8],
     cSrc: &[u8],
     dtable: &[HUF_DTable],
+    flags: i32,
 ) -> usize {
-    let fast_ret = HUF_decompress4X1_usingDTable_internal_fast_impl(dst, cSrc, dtable);
-    if fast_ret != 0 {
-        return fast_ret;
+    if HUF_DYNAMIC_BMI2 && (flags & HUF_flags_bmi2) == 0 {
+        return HUF_decompress4X1_usingDTable_internal_default(dst, cSrc, dtable);
     }
-    HUF_decompress4X1_usingDTable_internal_body_impl(dst, cSrc, dtable)
+    if (flags & HUF_flags_disableFast) == 0 {
+        let ret = HUF_decompress4X1_usingDTable_internal_fast(dst, cSrc, dtable);
+        if ret != 0 {
+            return ret;
+        }
+    }
+    if (flags & HUF_flags_bmi2) != 0 {
+        HUF_decompress4X1_usingDTable_internal_bmi2(dst, cSrc, dtable)
+    } else {
+        HUF_decompress4X1_usingDTable_internal_default(dst, cSrc, dtable)
+    }
 }
 
 /// Port-name wrapper for `HUF_decompress4X1_usingDTable_internal_body`.
@@ -1955,31 +1974,14 @@ pub fn HUF_decompress4X_usingDTable<const BMI2: bool>(
     if dtd.tableLog == 0 {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::CorruptionDetected);
     }
-    // Upstream routes to `HUF_decompress4X{1,2}_usingDTable_internal`:
-    // the fast loop first (the zstd decoder never sets
-    // `HUF_flags_disableFast`), then the fallback body. The fast path's
-    // end checks differ from the body's (it does not require each
-    // bitstream to end exactly), so corrupted streams can decode there.
+    // The fast loop's end checks differ from the body's (it does not
+    // require each bitstream to end exactly), so which one runs is
+    // observable on corrupted streams.
+    let flags = if BMI2 { HUF_flags_bmi2 } else { 0 };
     if dtd.tableType != 0 {
-        let fast = HUF_decompress4X2_usingDTable_internal_fast(dst, cSrc, dtable);
-        if fast != 0 {
-            return fast;
-        }
-        if BMI2 {
-            HUF_decompress4X2_usingDTable_internal_bmi2(dst, cSrc, dtable)
-        } else {
-            HUF_decompress4X2_usingDTable_internal_default(dst, cSrc, dtable)
-        }
+        HUF_decompress4X2_usingDTable_internal(dst, cSrc, dtable, flags)
     } else {
-        let fast = HUF_decompress4X1_usingDTable_internal_fast(dst, cSrc, dtable);
-        if fast != 0 {
-            return fast;
-        }
-        if BMI2 {
-            HUF_decompress4X1_usingDTable_internal_bmi2(dst, cSrc, dtable)
-        } else {
-            HUF_decompress4X1_usingDTable_internal_default(dst, cSrc, dtable)
-        }
+        HUF_decompress4X1_usingDTable_internal(dst, cSrc, dtable, flags)
     }
 }
 
@@ -2169,15 +2171,7 @@ pub fn HUF_decompress4X1_DCtx_wksp(
     if hSize >= cSrc.len() {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::SrcSizeWrong);
     }
-    if (flags & HUF_flags_disableFast) != 0 {
-        if (flags & HUF_flags_bmi2) != 0 {
-            HUF_decompress4X1_usingDTable_internal_bmi2(dst, &cSrc[hSize..], dctx)
-        } else {
-            HUF_decompress4X1_usingDTable_internal_default(dst, &cSrc[hSize..], dctx)
-        }
-    } else {
-        HUF_decompress4X1_usingDTable_internal(dst, &cSrc[hSize..], dctx)
-    }
+    HUF_decompress4X1_usingDTable_internal(dst, &cSrc[hSize..], dctx, flags)
 }
 
 /// Rust-only helper: fast-loop body of
@@ -2526,18 +2520,28 @@ fn HUF_decompress4X2_usingDTable_internal_body_impl(
     dstSize
 }
 
-/// Port of `HUF_decompress4X2_usingDTable_internal`. Tries the guarded
-/// fast loop first; on opt-out falls back to the body decoder.
+/// Port of `HUF_decompress4X2_usingDTable_internal`. Same dispatch as
+/// `HUF_decompress4X1_usingDTable_internal`.
 pub fn HUF_decompress4X2_usingDTable_internal(
     dst: &mut [u8],
     cSrc: &[u8],
     dtable: &[HUF_DTable],
+    flags: i32,
 ) -> usize {
-    let fast_ret = HUF_decompress4X2_usingDTable_internal_fast_impl(dst, cSrc, dtable);
-    if fast_ret != 0 {
-        return fast_ret;
+    if HUF_DYNAMIC_BMI2 && (flags & HUF_flags_bmi2) == 0 {
+        return HUF_decompress4X2_usingDTable_internal_default(dst, cSrc, dtable);
     }
-    HUF_decompress4X2_usingDTable_internal_body_impl(dst, cSrc, dtable)
+    if (flags & HUF_flags_disableFast) == 0 {
+        let ret = HUF_decompress4X2_usingDTable_internal_fast(dst, cSrc, dtable);
+        if ret != 0 {
+            return ret;
+        }
+    }
+    if (flags & HUF_flags_bmi2) != 0 {
+        HUF_decompress4X2_usingDTable_internal_bmi2(dst, cSrc, dtable)
+    } else {
+        HUF_decompress4X2_usingDTable_internal_default(dst, cSrc, dtable)
+    }
 }
 
 /// Port-name wrapper for `HUF_decompress4X2_usingDTable_internal_body`.
@@ -2754,15 +2758,7 @@ pub fn HUF_decompress4X2_DCtx_wksp(
     if hSize >= cSrc.len() {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::SrcSizeWrong);
     }
-    if (flags & HUF_flags_disableFast) != 0 {
-        if (flags & HUF_flags_bmi2) != 0 {
-            HUF_decompress4X2_usingDTable_internal_bmi2(dst, &cSrc[hSize..], dctx)
-        } else {
-            HUF_decompress4X2_usingDTable_internal_default(dst, &cSrc[hSize..], dctx)
-        }
-    } else {
-        HUF_decompress4X2_usingDTable_internal(dst, &cSrc[hSize..], dctx)
-    }
+    HUF_decompress4X2_usingDTable_internal(dst, &cSrc[hSize..], dctx, flags)
 }
 
 /// Port of `HUF_decompress4X_hufOnly_wksp` (huf_decompress.c:1933).
@@ -2887,7 +2883,7 @@ mod tests {
         );
         let mut dst = [0u8; 4];
         let short = [0u8; 1];
-        let expected = HUF_decompress4X1_usingDTable_internal(&mut dst, &short, &dtable);
+        let expected = HUF_decompress4X1_usingDTable_internal(&mut dst, &short, &dtable, 0);
         assert_eq!(
             HUF_decompress4X1_usingDTable_internal_default(&mut dst, &short, &dtable),
             expected
@@ -2905,7 +2901,7 @@ mod tests {
             expected
         );
 
-        let expected = HUF_decompress4X2_usingDTable_internal(&mut dst, &short, &dtable);
+        let expected = HUF_decompress4X2_usingDTable_internal(&mut dst, &short, &dtable, 0);
         assert_eq!(
             HUF_decompress4X2_usingDTable_internal_default(&mut dst, &short, &dtable),
             expected

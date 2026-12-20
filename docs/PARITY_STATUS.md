@@ -251,7 +251,11 @@ memory, the copies make Rust's output differ (it stays decodable):
   output a stream in progress still holds (upstream's `outBuff` is separate
   from the bufferless history); such a stream then fails with `StageWrong`
   or `SrcSizeWrong` instead of resuming from stale state. A session reset
-  also puts the bufferless stage back to "frame header".
+  also puts the bufferless stage back to "frame header" and drops the
+  history kept for bufferless and block-level calls (upstream reads the
+  caller's earlier output by pointer, so a block-level call after the
+  reset can still reference it). The entropy tables, repeat offsets and
+  dictionary content stay, as upstream's do.
 - `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
   (upstream relies on the noise guard band and reads past it when the
   samples repeat that noise).

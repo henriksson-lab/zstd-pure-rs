@@ -744,11 +744,14 @@ mod tests {
         assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &dict), 0);
         assert_eq!(ZSTD_decompressBegin_usingDDict(&mut dctx, &dict), 0);
         assert!(dctx.hufDict.is_some());
+        let table = dict.huffman_table().unwrap().to_vec();
         drop(dict);
 
+        // Upstream's session reset keeps the literal decoding state.
         assert_eq!(ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only), 0);
         assert!(dctx.hufDict.is_none());
-        assert_eq!(dctx.litEntropy, 0);
+        assert_eq!(dctx.litEntropy, 1);
+        assert_eq!(dctx.hufTable, table);
         let configured = dctx.ddict.clone().unwrap();
         assert_eq!(ZSTD_decompressBegin_usingDDict(&mut dctx, &configured), 0);
         drop(configured);

@@ -6701,8 +6701,16 @@ fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
 /// `ZSTD_decompressBegin_usingDDict`, as upstream.
 fn ZSTD_DCtx_resetFrameState(dctx: &mut ZSTD_DCtx) {
     dctx.isFrameDecompression = 1;
-    if dctx.hufDict.take().is_some() {
-        dctx.litEntropy = 0;
+    // Release the DDict the literal decoder references, keeping its
+    // Huffman table: upstream's reset leaves `HUFptr` and `litEntropy`
+    // alone, so treeless literals still decode afterwards.
+    if let Some(ddict) = dctx.hufDict.take() {
+        match ddict.huffman_table() {
+            Some(table) if table.len() == dctx.hufTable.len() => {
+                dctx.hufTable.copy_from_slice(table);
+            }
+            _ => dctx.litEntropy = 0,
+        }
     }
     dctx.expected = ZSTD_startingInputLength(dctx.format);
     dctx.stage = ZSTD_dStage::ZSTDds_getFrameHeaderSize;

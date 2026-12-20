@@ -259,18 +259,22 @@ pub mod fastcover_c {
         } else {
             totalSamplesSize
         };
+        let readLength = core::cmp::max(d as usize, core::mem::size_of::<u64>());
         ctx.displayLevel = displayLevel;
 
         /* Checks */
-        if trainingSamplesSize < core::cmp::max(d as usize, core::mem::size_of::<u64>())
-            || totalSamplesSize >= FASTCOVER_MAX_SAMPLES_SIZE
-        {
+        if totalSamplesSize < readLength || totalSamplesSize >= FASTCOVER_MAX_SAMPLES_SIZE {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
         if nbTrainSamples < 5 {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
         if nbTestSamples < 1 {
+            return ERROR(ErrorCode::SrcSizeWrong);
+        }
+
+        /* Check the training set can hold at least one dmer, otherwise nbDmers underflows below */
+        if trainingSamplesSize < readLength {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
 
@@ -282,8 +286,7 @@ pub mod fastcover_c {
         ctx.nbSamples = nbSamples as usize;
         ctx.nbTrainSamples = nbTrainSamples as usize;
         ctx.nbTestSamples = nbTestSamples as usize;
-        ctx.nbDmers =
-            trainingSamplesSize - core::cmp::max(d as usize, core::mem::size_of::<u64>()) + 1;
+        ctx.nbDmers = trainingSamplesSize - readLength + 1;
         ctx.d = d;
         ctx.f = f;
         ctx.accelParams = accelParams;

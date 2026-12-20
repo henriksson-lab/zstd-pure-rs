@@ -128,13 +128,13 @@ only: check whether the prelude is affected), `deferred`, `**security**`.
 
 | Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
 |---|---|---|---|---|---|---|
-| S18 | `c3e2c0d4c` | 2026-11-11 | dictBuilder | `c3e2c0d4c` Fix out-of-bounds read in FASTCOVER on small training samples (#4710) | todo | |
-| S19 | `39ec35413` | 2026-11-11 | dictBuilder | `39ec35413` Fix size_t underflow in COVER_ctx_init for small training sets (#4690) | todo | |
-| S20 | `ac5660ce3` | 2026-11-10 | dictBuilder | `ac5660ce3` dictBuilder: break COVER sort ties by position, not by address (#4765) | todo | |
-| S21 | `35a056ae0` | 2026-11-10 | dictBuilder | `35a056ae0` Revert "Fix size_t underflow in COVER_ctx_init for small training sets (#4690)" (#491 | todo | |
-| S22 | `01136999e` | 2026-06-05 | dictBuilder | `01136999e` Fix size_t underflow in COVER_ctx_init for small training sets | todo | |
-| S23 | `8fcf03f95` | 2026-11-10 | dictBuilder | `8fcf03f95` Factor out COVER read length calculation | todo | |
-| S24 | `4dde8bf8c` | 2026-11-10 | legacy | `4dde8bf8c` Fix legacy dictionary magic out-of-bounds reads | n/a | |
+| S18 | `c3e2c0d4c` | 2026-11-11 | dictBuilder | `c3e2c0d4c` Fix out-of-bounds read in FASTCOVER on small training samples (#4710) | ported | `FASTCOVER_ctx_init`: first check back to `totalSamplesSize < readLength`, separate `trainingSamplesSize < readLength` check after the sample-count checks, `nbDmers` from `readLength`. Behaviour already: since 0a44c6f the first check tested `trainingSamplesSize` (never larger than the total) instead, so `nbDmers` could not underflow and the same `srcSize_wrong` came back; now in upstream's shape. Upstream test ported: `tests/upstream_sync.rs` `S18_fastcover_rejects_training_set_smaller_than_a_dmer` (plus a case with k and d set) |
+| S19 | `39ec35413` | 2026-11-11 | dictBuilder | `39ec35413` Fix size_t underflow in COVER_ctx_init for small training sets (#4690) | ported | translated together with S21–S23; final state ported (see S22) |
+| S20 | `ac5660ce3` | 2026-11-10 | dictBuilder | `ac5660ce3` dictBuilder: break COVER sort ties by position, not by address (#4765) | already | `cover.rs` `stableSort` already sorts by the key (dmer, position): `COVER_compareDmers`, then the stored position, which is what the fixed `COVER_strict_cmp{,8}` compute. The key is unique, so the arrangement does not depend on the sort algorithm; trained dictionaries unchanged (`dicttrain`, `dictfuzz`). Comment updated. Upstream test ported: `tests/upstream_sync.rs` `S20_cover_orders_equal_dmers_by_position` (with a test-local port of `RDG_genBuffer`; matches upstream's hashes for d=8 and d=16) |
+| S21 | `35a056ae0` | 2026-11-10 | dictBuilder | `35a056ae0` Revert "Fix size_t underflow in COVER_ctx_init for small training sets (#4690)" (#491 | ported | revert of S19, re-applied by S22/S23; final state ported (see S22) |
+| S22 | `01136999e` | 2026-06-05 | dictBuilder | `01136999e` Fix size_t underflow in COVER_ctx_init for small training sets | ported | `COVER_ctx_init`: first check back to `totalSamplesSize < readLength`, then upstream's separate `trainingSamplesSize < MAX(d, 8)` check before the sample-count checks. Behaviour already: 0a44c6f tested `trainingSamplesSize` in the first check (same `srcSize_wrong`). Upstream test ported: `tests/upstream_sync.rs` `S22_cover_rejects_training_set_smaller_than_a_dmer` (plus a case with k and d set); upstream error codes checked with `w3_check.c` against S24 |
+| S23 | `8fcf03f95` | 2026-11-10 | dictBuilder | `8fcf03f95` Factor out COVER read length calculation | ported | `readLength` local in `COVER_ctx_init`, used by the first check and `suffixSize` |
+| S24 | `4dde8bf8c` | 2026-11-10 | legacy | `4dde8bf8c` Fix legacy dictionary magic out-of-bounds reads | n/a | legacy (v0.5/v0.6 decoders are not ported) |
 
 #### W4: S25–S35
 

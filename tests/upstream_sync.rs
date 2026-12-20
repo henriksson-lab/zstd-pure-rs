@@ -305,3 +305,141 @@ fn S16_abandon_mt_frame_with_job_in_progress() {
         ZSTD_freeThreadPool(pool);
     }
 }
+
+/// Port of upstream's `RDG_genBuffer` (`programs/datagen.c`), which the
+/// upstream dictionary-builder tests use for their training data.
+fn RDG_genBuffer(size: usize, matchProba: f64, litProba: f64, seed: u32) -> Vec<u8> {
+    const LTLOG: u32 = 13;
+    const LTSIZE: usize = 1 << LTLOG;
+    const LTMASK: u32 = (LTSIZE - 1) as u32;
+    fn rand(src: &mut u32) -> u32 {
+        let mut r = src.wrapping_mul(2654435761);
+        r ^= 2246822519;
+        r = r.rotate_left(13);
+        *src = r;
+        r >> 5
+    }
+    fn randLength(seed: &mut u32) -> u32 {
+        if rand(seed) & 7 != 0 {
+            return rand(seed) & 0xF;
+        }
+        (rand(seed) & 0x1FF) + 0xF
+    }
+    let mut seed32 = seed;
+    let mut ldt = [b'0'; LTSIZE];
+    let litProba = if litProba <= 0.0 { matchProba / 4.5 } else { litProba };
+    // RDG_fillLiteralDistrib
+    {
+        let ld = (litProba * 256.0 + 0.001) as u32;
+        let (firstChar, lastChar, mut character) =
+            if ld == 0 { (0u8, 255u8, 0u8) } else { (b'(', b'}', b'0') };
+        let mut u = 0usize;
+        while u < LTSIZE {
+            let weight = ((((LTSIZE - u) as u32).wrapping_mul(ld)) >> 8) as usize + 1;
+            let end = (u + weight).min(LTSIZE);
+            while u < end {
+                ldt[u] = character;
+                u += 1;
+            }
+            character = character.wrapping_add(1);
+            if character > lastChar {
+                character = firstChar;
+            }
+        }
+    }
+    // RDG_genBlock, prefixSize 0
+    assert!(matchProba < 1.0, "sparse content not ported");
+    let mut buf = vec![0u8; size];
+    let matchProba32 = (32768.0 * matchProba) as u32;
+    let mut prevOffset = 1u32;
+    buf[0] = ldt[(rand(&mut seed32) & LTMASK) as usize];
+    let mut pos = 1usize;
+    while pos < size {
+        if rand(&mut seed32) & 0x7FFF < matchProba32 {
+            let length = randLength(&mut seed32) + 4;
+            let d = (pos + length as usize).min(size);
+            let repeatOffset = (rand(&mut seed32) & 15) == 2;
+            let randOffset = (rand(&mut seed32) & 0x7FFF) + 1;
+            let offset = if repeatOffset { prevOffset } else { (randOffset as usize).min(pos) as u32 };
+            let mut m = pos - offset as usize;
+            while pos < d {
+                buf[pos] = buf[m];
+                pos += 1;
+                m += 1;
+            }
+            prevOffset = offset;
+        } else {
+            let length = randLength(&mut seed32);
+            let d = (pos + length as usize).min(size);
+            while pos < d {
+                buf[pos] = ldt[(rand(&mut seed32) & LTMASK) as usize];
+                pos += 1;
+            }
+        }
+    }
+    buf
+}
+
+/// S18 (upstream `c3e2c0d4c`, issue #4499): when the 0.75 training split of
+/// the samples is smaller than a dmer, FASTCOVER returns `srcSize_wrong`
+/// instead of underflowing `nbDmers` (and reading past the samples in C).
+/// The first case is upstream's test (`ZDICT_trainFromBuffer` optimizes
+/// FASTCOVER with d=8, splitPoint 0.75); the second sets k and d.
+#[test]
+fn S18_fastcover_rejects_training_set_smaller_than_a_dmer() {
+    let mut dict = vec![0u8; 16 * 1024];
+    let smallData = *b"ABCDEFGH";
+    let r = ZDICT_trainFromBuffer(&mut dict, 16 * 1024, &smallData, &[1; 8], 8);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::SrcSizeWrong);
+
+    let cn = RDG_genBuffer(4096, 0.5, 0.5, 0);
+    let mut params = ZDICT_fastCover_params_t { k: 16, d: 8, splitPoint: 0.75, ..Default::default() };
+    let r = ZDICT_optimizeTrainFromBuffer_fastCover(
+        &mut dict, 16 * 1024, &cn, &[1, 1, 1, 1, 1, 1, 1, 1, 8], 9, &mut params,
+    );
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::SrcSizeWrong);
+}
+
+/// S19/S22/S23 (upstream `39ec35413`, reverted by `35a056ae0`, re-applied
+/// as `01136999e` + `8fcf03f95`, issue #4682): the same for COVER, whose
+/// partial suffix array size `trainingSamplesSize - MAX(d, 8) + 1` would
+/// underflow. The first case is upstream's test; the second sets k and d.
+#[test]
+fn S22_cover_rejects_training_set_smaller_than_a_dmer() {
+    let mut dict = vec![0u8; 16 * 1024];
+    let cn = RDG_genBuffer(4096, 0.5, 0.5, 0);
+    let mut params = ZDICT_cover_params_t { steps: 4, splitPoint: 0.75, ..Default::default() };
+    let r = ZDICT_optimizeTrainFromBuffer_cover(
+        &mut dict, 16 * 1024, &cn, &[1, 1, 1, 1, 1, 1, 100, 100], 8, &mut params,
+    );
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::SrcSizeWrong);
+
+    let mut params = ZDICT_cover_params_t { k: 16, d: 8, splitPoint: 0.75, ..Default::default() };
+    let r = ZDICT_optimizeTrainFromBuffer_cover(
+        &mut dict, 16 * 1024, &cn, &[1, 1, 1, 1, 1, 1, 1, 1, 8], 9, &mut params,
+    );
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::SrcSizeWrong);
+}
+
+/// S20 (upstream `ac5660ce3`): COVER orders equal dmers by sample position.
+/// Upstream's test: train on low-entropy samples, where ties are frequent,
+/// and compare the dictionary hash for both comparator paths (d=8 uses
+/// `COVER_cmp8`, d=16 `COVER_cmp`). Hashes are upstream's.
+#[test]
+fn S20_cover_orders_equal_dmers_by_position() {
+    let totalSampleSize = 1 << 20;
+    let sampleUnitSize = 8 << 10;
+    let nbSamples = totalSampleSize / sampleUnitSize;
+    let samples = RDG_genBuffer(totalSampleSize, 0.5, 0.05, 1);
+    assert_eq!(XXH64(&samples, 0), 0x14864262F44257BE); // same data as upstream's
+    let samplesSizes = vec![sampleUnitSize; nbSamples];
+    let mut dict = vec![0u8; 16 * 1024];
+    for (d, expectedHash) in [(8, 0x77EB0C1D595FF7A3u64), (16, 0xE02EC0FD3A5BBF6D)] {
+        let params = ZDICT_cover_params_t { k: 256, d, ..Default::default() };
+        let size = ZDICT_trainFromBuffer_cover(
+            &mut dict, 16 * 1024, &samples, &samplesSizes, nbSamples as u32, params,
+        );
+        assert!(!ZSTD_isError(size), "{}", ZSTD_getErrorName(size));
+        assert_eq!(XXH64(&dict[..size], 0), expectedHash, "d={d}");
+    }
+}

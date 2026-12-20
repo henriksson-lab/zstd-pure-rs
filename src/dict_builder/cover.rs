@@ -241,7 +241,11 @@ fn COVER_compareDmers(samples: &[u8], d: usize, lhs: u32, rhs: u32) -> core::cmp
     }
 }
 
-/// Equal dmers are ordered by input position, as in upstream's stable sort.
+/// Equal dmers are ordered by input position, like upstream's
+/// `COVER_strict_cmp{,8}` tie-break on the stored positions (since S20,
+/// `ac5660ce3`; before that it compared addresses, which glibc's merge sort
+/// made equivalent). The key (dmer, position) is unique, so any sort gives
+/// the same arrangement.
 fn stableSort(ctx: &mut COVER_ctx_t<'_>) {
     let samples = ctx.samples;
     let d = ctx.d as usize;
@@ -429,11 +433,17 @@ fn COVER_ctx_init<'a>(
     } else {
         totalSamplesSize
     };
+    let readLength = core::cmp::max(d as usize, core::mem::size_of::<u64>());
     ctx.displayLevel = displayLevel;
     /* Checks */
-    if trainingSamplesSize < core::cmp::max(d as usize, core::mem::size_of::<u64>())
-        || totalSamplesSize >= COVER_MAX_SAMPLES_SIZE
-    {
+    if totalSamplesSize < readLength || totalSamplesSize >= COVER_MAX_SAMPLES_SIZE {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    }
+    /* The training set must be large enough for the partial suffix array, whose
+     * size is `trainingSamplesSize - MAX(d, sizeof(U64)) + 1`. When splitPoint
+     * < 1.0 the training set is a subset of the corpus, so it can be smaller
+     * than the total even after the check above. */
+    if trainingSamplesSize < core::cmp::max(d as usize, core::mem::size_of::<u64>()) {
         return ERROR(ErrorCode::SrcSizeWrong);
     }
     if nbTrainSamples < 5 {
@@ -451,8 +461,7 @@ fn COVER_ctx_init<'a>(
     ctx.nbTrainSamples = nbTrainSamples as usize;
     ctx.nbTestSamples = nbTestSamples as usize;
     /* Partial suffix array */
-    ctx.suffixSize =
-        trainingSamplesSize - core::cmp::max(d as usize, core::mem::size_of::<u64>()) + 1;
+    ctx.suffixSize = trainingSamplesSize - readLength + 1;
     let Ok(suffix) = super::training_vec(ctx.suffixSize, 0u32) else {
         return ERROR(ErrorCode::MemoryAllocation);
     };

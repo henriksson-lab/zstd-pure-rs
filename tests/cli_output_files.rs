@@ -154,3 +154,39 @@ fn concatenated_output_refuses_to_overwrite_an_input() {
     assert_eq!(fs::read(dir.join("b")).unwrap(), b"second input".repeat(100));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Round 8: upstream opens an existing output with O_TRUNC, so it can be
+/// replaced in a directory that takes no new entries. Writing through a
+/// sibling temporary file failed there ("Permission denied", exit 1).
+#[test]
+fn existing_output_in_read_only_directory_is_overwritten_in_place() {
+    let dir = temp_dir("rodir");
+    fs::write(dir.join("src"), payload()).unwrap();
+    let ro = dir.join("ro");
+    fs::create_dir(&ro).unwrap();
+    fs::write(ro.join("out.zst"), b"old").unwrap();
+    fs::write(ro.join("out"), b"old").unwrap();
+    fs::write(ro.join("bad"), b"old").unwrap();
+    fs::write(dir.join("junk.zst"), b"not a frame").unwrap();
+    let frame = run(&["-q", "-c", "src"], &dir, b"").stdout;
+    fs::write(dir.join("src.zst"), &frame).unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(ro.join("probe"), b"").is_ok() {
+        // Running with permission overrides (root): nothing to check.
+        let _ = fs::remove_file(ro.join("probe"));
+    } else {
+        let out = run(&["-q", "-f", "src", "-o", "ro/out.zst"], &dir, b"");
+        assert_ok(&out, "compress");
+        assert_eq!(fs::read(ro.join("out.zst")).unwrap(), frame);
+        let out = run(&["-q", "-d", "-f", "src.zst", "-o", "ro/out"], &dir, b"");
+        assert_ok(&out, "decompress");
+        assert_eq!(fs::read(ro.join("out")).unwrap(), payload());
+        // A failed decode truncates it; upstream's removal then fails.
+        let out = run(&["-q", "-d", "-f", "junk.zst", "-o", "ro/bad"], &dir, b"");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(fs::read(ro.join("bad")).unwrap(), b"");
+        assert_eq!(fs::read_dir(&ro).unwrap().count(), 3);
+    }
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

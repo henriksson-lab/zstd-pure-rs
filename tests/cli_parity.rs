@@ -233,7 +233,16 @@ fn mixed_zstd_and_gzip_members_decode_like_upstream() {
     gz_zst.extend_from_slice(&zst);
     let mut gz_garbage = gz.stdout.clone();
     gz_garbage.extend_from_slice(b"trailing garbage");
-    for (label, input) in [("zst+gz", zst_gz), ("gz+zst", gz_zst), ("gz+garbage", gz_garbage)] {
+    // Round 8: a truncated member streams out what decodes before the
+    // error, as zlib does (the in-memory decoder emitted nothing).
+    let mut zst_gz_truncated = zst.clone();
+    zst_gz_truncated.extend_from_slice(&gz.stdout[..gz.stdout.len() / 2]);
+    for (label, input) in [
+        ("zst+gz", zst_gz),
+        ("gz+zst", gz_zst),
+        ("gz+garbage", gz_garbage),
+        ("zst+truncated gz", zst_gz_truncated),
+    ] {
         assert_same(label, &|_: &Path| {}, &["-d", "-q", "-c"], &input, &[]);
     }
 }

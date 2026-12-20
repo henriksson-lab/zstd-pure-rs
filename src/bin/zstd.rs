@@ -856,7 +856,7 @@ fn reject_attached_separate_field_args(args: &[OsString]) -> Result<(), String> 
                 .is_some_and(|value| value.starts_with('-'))
             {
                 return Err(
-                    "command cannot be separated from its argument by another command".into(),
+                    "error: command cannot be separated from its argument by another command".into(),
                 );
             }
             i += 1;
@@ -1200,48 +1200,123 @@ fn resolve_compression_level(level: i32, ultra: bool, display_level: i32) -> i32
         level
     }
 }
-fn run_filter(command: &str, args: &[&str], src: &[u8], format: &str) -> Result<Vec<u8>, String> {
-    let mut child = ProcessCommand::new(command)
+/// Runs an external (de)compressor over the rest of `input`, streaming
+/// its output into `sink` as it is produced (upstream links the codec
+/// library and streams too), so neither side is held in memory. Returns
+/// the bytes read and written, or the tool's failure message; a failure
+/// to read the input or write the output is a `Fatal` (already printed).
+fn run_filter(
+    command: &str,
+    args: &[&str],
+    input: &mut InBuf,
+    sink: &mut Sink,
+    format: &str,
+) -> Result<Result<(u64, u64), String>, Fatal> {
+    let mut child = match ProcessCommand::new(command)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{format} support is unavailable: {e}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| format!("{format} support is unavailable: stdin pipe not opened"))?;
-    let (out, write_result) = std::thread::scope(|scope| {
-        let writer = match std::thread::Builder::new().spawn_scoped(scope, move || {
-            stdin
-                .write_all(src)
-                .map_err(|e| format!("{format} encoder/decoder input failed: {e}"))
-        }) {
-            Ok(writer) => writer,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{format} encoder/decoder input thread failed to start: {err}"));
-            }
-        };
-        let out = child.wait_with_output();
-        let write_result = writer
-            .join()
-            .map_err(|_| format!("{format} encoder/decoder input thread panicked"))?;
-        let out = out.map_err(|e| format!("{format} encoder/decoder failed: {e}"))?;
-        Ok((out, write_result))
-    })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail = stderr.trim();
-        if detail.is_empty() {
-            return Err(format!("{format} encoder/decoder failed"));
+    {
+        Ok(child) => child,
+        Err(e) => return Ok(Err(format!("{format} support is unavailable: {e}"))),
+    };
+    let (Some(mut stdin), Some(mut stdout), Some(mut stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(format!("{format} support is unavailable: pipe not opened")));
+    };
+    let block = ZSTD_DStreamInSize().max(1);
+    let (fed, written, stderr_text) = std::thread::scope(|scope| {
+        let spawn_failed = |err: io::Error| format!("{format} encoder/decoder thread failed to start: {err}");
+        let reader = std::thread::Builder::new()
+            .spawn_scoped(scope, move || -> Result<u64, Fatal> {
+                let mut buf = vec![0u8; ZSTD_DStreamOutSize().max(1)];
+                let mut total = 0u64;
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            sink.write(&buf[..n])?;
+                            total += n as u64;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                Ok(total)
+            })
+            .map_err(spawn_failed);
+        let errors = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                let mut text = Vec::new();
+                let _ = stderr.read_to_end(&mut text);
+                text
+            })
+            .map_err(spawn_failed);
+        // Feed the input on this thread; a closed pipe (the tool stopped
+        // reading, or the output side failed) ends the feeding.
+        let mut fed = Ok(0u64);
+        if reader.is_ok() && errors.is_ok() {
+            let mut total = 0u64;
+            fed = loop {
+                if let Err(fatal) = input.fill(block) {
+                    break Err(fatal);
+                }
+                if input.loaded() == 0 {
+                    break Ok(total);
+                }
+                let n = input.loaded();
+                if stdin.write_all(&input.data()[..n]).is_err() {
+                    break Ok(total);
+                }
+                input.consume(n);
+                total += n as u64;
+            };
         }
-        return Err(format!("{format} encoder/decoder failed: {detail}"));
+        drop(stdin);
+        if fed.is_err() || reader.is_err() || errors.is_err() {
+            let _ = child.kill();
+        }
+        let written = match reader {
+            Ok(handle) => handle.join().unwrap_or(Err(Fatal(1))).map(Ok),
+            Err(msg) => Ok(Err(msg)),
+        };
+        let stderr_text = match errors {
+            Ok(handle) => Ok(handle.join().unwrap_or_default()),
+            Err(msg) => Err(msg),
+        };
+        (fed, written, stderr_text)
+    });
+    let status = child.wait();
+    let fed = fed?;
+    let written = match written? {
+        Ok(written) => written,
+        Err(msg) => return Ok(Err(msg)),
+    };
+    let stderr_text = match stderr_text {
+        Ok(text) => text,
+        Err(msg) => return Ok(Err(msg)),
+    };
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(_) => {
+            let stderr = String::from_utf8_lossy(&stderr_text);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                return Ok(Err(format!("{format} encoder/decoder failed")));
+            }
+            return Ok(Err(format!("{format} encoder/decoder failed: {detail}")));
+        }
+        Err(e) => return Ok(Err(format!("{format} encoder/decoder failed: {e}"))),
     }
-    write_result?;
-    Ok(out.stdout)
+    if input.loaded() != 0 {
+        return Ok(Err(format!("{format} encoder/decoder input failed: Broken pipe")));
+    }
+    Ok(Ok((fed, written)))
 }
 // ---------------------------------------------------------------------
 // Display helpers (upstream `DISPLAYLEVEL` / `EXM_THROW`).
@@ -1668,28 +1743,14 @@ impl InBuf {
         }
         Ok(added)
     }
-
-    /// Loads the whole remaining input (for formats decoded in memory).
-    fn fill_all(&mut self) -> Result<(), Fatal> {
-        self.compact();
-        loop {
-            if self.end == self.buf.len() {
-                let grow = self.buf.len().max(1 << 16);
-                if self.buf.try_reserve(grow).is_err() {
-                    return Err(exm_throw(101, "Allocation error : not enough memory"));
-                }
-                self.buf.resize(self.buf.len() + grow, 0);
-            }
-            if self.read_more()? == 0 {
-                return Ok(());
-            }
-        }
-    }
 }
 
 /// An output file being written. Regular files are written to a
 /// temporary sibling that is renamed over the destination on success
 /// (and removed otherwise); devices and pipes are written directly.
+/// An existing regular file whose directory takes no new entries is
+/// written in place, as upstream always does (`in_place`), and removed
+/// when processing fails (upstream's `FIO_removeFile` on error).
 struct OutFile {
     display: String,
     final_path: PathBuf,
@@ -1699,6 +1760,7 @@ struct OutFile {
     stored_skips: u64,
     source: Option<fs::Metadata>,
     committed: bool,
+    in_place: bool,
 }
 
 impl Drop for OutFile {
@@ -1706,6 +1768,8 @@ impl Drop for OutFile {
         if !self.committed {
             if let Some(tmp) = &self.tmp_path {
                 let _ = fs::remove_file(tmp);
+            } else if self.in_place {
+                let _ = fio_remove_file(&self.final_path);
             }
         }
     }
@@ -1792,6 +1856,14 @@ impl OutFile {
             return Ok(false);
         }
         if !keep {
+            // Upstream sets the source's stat on its output even after a
+            // failure, before trying to remove it (which can fail in a
+            // directory without write permission).
+            if self.in_place {
+                if let Some(source) = &self.source {
+                    transfer_source_stat(self.writer.get_ref(), source);
+                }
+            }
             return Ok(true);
         }
         if let Some(source) = &self.source {
@@ -1965,7 +2037,7 @@ fn open_dst_file(
         eprint!("zstd: {display} already exists; ");
         if require_user_confirmation(
             "overwrite (y/n) ? ",
-            "Not overwritten  ",
+            "Not overwritten  \n",
             b"yY",
             prefs.has_stdin_input,
         )
@@ -1993,6 +2065,7 @@ fn open_dst_file(
                     stored_skips: 0,
                     source: None,
                     committed: false,
+                    in_place: false,
                 })))),
                 Err(err) => {
                     displaylevel!(1, "zstd: {display}: {}\n", strerror(&err));
@@ -2016,17 +2089,31 @@ fn open_dst_file(
         // Upstream's TEMPORARY_FILE_PERMISSIONS until the source's are set.
         options.mode(0o600);
     }
-    let file = match options.open(&tmp_path) {
-        Ok(file) => file,
+    let (file, tmp_path) = match options.open(&tmp_path) {
+        Ok(file) => (file, Some(tmp_path)),
         Err(err) => {
-            displaylevel!(1, "zstd: {display}: {}\n", strerror(&err));
-            return Ok(None);
+            // No sibling can be created (e.g. a directory without write
+            // permission). Upstream opens the destination itself with
+            // O_WRONLY|O_CREAT|O_TRUNC, which still works for an existing
+            // writable file: do the same.
+            let in_place = fs::metadata(&real_path)
+                .is_ok_and(|meta| meta.is_file())
+                .then(|| File::options().write(true).truncate(true).open(&real_path).ok())
+                .flatten();
+            match in_place {
+                Some(file) => (file, None),
+                None => {
+                    displaylevel!(1, "zstd: {display}: {}\n", strerror(&err));
+                    return Ok(None);
+                }
+            }
         }
     };
     Ok(Some(Sink::File(Box::new(OutFile {
         display,
         final_path: real_path,
-        tmp_path: Some(tmp_path),
+        in_place: tmp_path.is_none(),
+        tmp_path,
         writer: BufWriter::with_capacity(FILE_OUTPUT_BUFFER_SIZE, file),
         sparse: sparse_allowed && prefs.sparse != 0,
         stored_skips: 0,
@@ -2289,22 +2376,16 @@ fn compress_filename_internal(
         )),
         CompressionType::Xz | CompressionType::Lzma => {
             // The system `xz` uses liblzma with upstream's preset and check.
-            input.fill_all()?;
             let format = if prefs.ctype == CompressionType::Xz { "xz" } else { "lzma" };
             let level = format!("-{}", prefs.level.clamp(0, 9));
-            let src_bytes = input.data();
-            let read = src_bytes.len() as u64;
-            let out = run_filter(
+            run_filter(
                 "xz",
                 &["-zc", &format!("--format={format}"), &level],
-                src_bytes,
+                input,
+                sink,
                 format,
-            )
-            .map_err(|err| exm_throw(84, &format!("zstd: {}: {err}", src_name(src))))?;
-            let loaded = input.loaded();
-            input.consume(loaded);
-            sink.write(&out)?;
-            Ok((read, out.len() as u64))
+            )?
+            .map_err(|err| exm_throw(84, &format!("zstd: {}: {err}", src_name(src))))
         }
     }
 }
@@ -2613,14 +2694,6 @@ fn pass_through_rest(input: &mut InBuf, sink: &mut Sink) -> Result<i32, Fatal> {
     Ok(0)
 }
 
-/// Writes in-memory decoded output in decoder-sized chunks.
-fn write_chunked(sink: &mut Sink, data: &[u8]) -> Result<(), Fatal> {
-    for chunk in data.chunks(ZSTD_DStreamOutSize().max(1)) {
-        sink.write(chunk)?;
-    }
-    sink.sparse_end()
-}
-
 /// `FIO_decompressFrames`.
 fn decompress_frames(
     prefs: &mut Prefs,
@@ -2668,13 +2741,11 @@ fn decompress_frames(
                 None => return Ok(1),
             }
         } else if b0 == 31 && b1 == 139 {
-            input.fill_all()?;
-            match inflate_gzip_member(input.data()) {
-                Ok((out, used)) => {
-                    input.consume(used);
-                    write_chunked(sink, &out)?;
-                    file_size += out.len() as u64;
-                }
+            let mut emit = |data: &[u8]| sink.write(data);
+            let result = inflate_gzip_member(input, &mut emit);
+            sink.sparse_end()?;
+            match result {
+                Ok(size) => file_size += size,
                 Err(InflateError::Truncated) => {
                     displaylevel!(1, "zstd: {src}: premature gz end \n");
                     return Ok(1);
@@ -2683,6 +2754,7 @@ fn decompress_frames(
                     displaylevel!(1, "zstd: {src}: inflate error -3 \n");
                     return Ok(1);
                 }
+                Err(InflateError::Io(code)) => return Err(Fatal(code)),
             }
         } else if (b0 == 0xFD && b1 == 0x37) || (b0 == 0x5D && b1 == 0x00) || magic == 0x184D2204 {
             // xz / lzma / lz4: decoded by the system tool, which consumes
@@ -2694,14 +2766,10 @@ fn decompress_frames(
             } else {
                 ("lz4", &["-dc"], "lz4")
             };
-            input.fill_all()?;
-            match run_filter(tool, args, input.data(), format) {
-                Ok(out) => {
-                    let loaded = input.loaded();
-                    input.consume(loaded);
-                    write_chunked(sink, &out)?;
-                    file_size += out.len() as u64;
-                }
+            let result = run_filter(tool, args, input, sink, format)?;
+            sink.sparse_end()?;
+            match result {
+                Ok((_, written)) => file_size += written,
                 Err(err) => {
                     displaylevel!(1, "zstd: {src}: {err} \n");
                     return Ok(1);
@@ -2853,6 +2921,14 @@ enum InflateError {
     Truncated,
     /// Invalid stream (zlib `Z_DATA_ERROR`).
     Data,
+    /// Reading the input or writing the output failed.
+    Io(i32),
+}
+
+impl From<Fatal> for InflateError {
+    fn from(fatal: Fatal) -> Self {
+        InflateError::Io(fatal.0)
+    }
 }
 
 const CRC32_TABLE: [u32; 256] = {
@@ -2871,26 +2947,44 @@ const CRC32_TABLE: [u32; 256] = {
     table
 };
 
-fn crc32_ieee(src: &[u8]) -> u32 {
-    let mut crc = !0u32;
+/// Running CRC-32 (`crc` is the previous result, 0 to start).
+fn crc32_update(crc: u32, src: &[u8]) -> u32 {
+    let mut crc = !crc;
     for &byte in src {
         crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
 
+#[cfg(test)]
+fn crc32_ieee(src: &[u8]) -> u32 {
+    crc32_update(0, src)
+}
+
+/// Bit reader pulling bytes from the streamed input as zlib does, so a
+/// member is decoded without loading the whole input.
 struct BitReader<'a> {
-    src: &'a [u8],
-    pos: usize,
+    input: &'a mut InBuf,
     bit_buf: u64,
     bit_cnt: u32,
 }
 
 impl BitReader<'_> {
+    fn byte(&mut self) -> Result<u8, InflateError> {
+        if self.input.loaded() == 0 {
+            self.input.fill(1)?;
+            if self.input.loaded() == 0 {
+                return Err(InflateError::Truncated);
+            }
+        }
+        let byte = self.input.data()[0];
+        self.input.consume(1);
+        Ok(byte)
+    }
+
     fn bits(&mut self, need: u32) -> Result<u32, InflateError> {
         while self.bit_cnt < need {
-            let byte = *self.src.get(self.pos).ok_or(InflateError::Truncated)?;
-            self.pos += 1;
+            let byte = self.byte()?;
             self.bit_buf |= u64::from(byte) << self.bit_cnt;
             self.bit_cnt += 8;
         }
@@ -2900,10 +2994,48 @@ impl BitReader<'_> {
         Ok(value)
     }
 
-    /// Drops the bits left in the current byte.
+    /// Drops the bits left in the current byte (bytes are only pulled
+    /// when needed, so fewer than 8 bits are ever buffered).
     fn align(&mut self) {
         self.bit_buf = 0;
         self.bit_cnt = 0;
+    }
+}
+
+/// Decoded output: the last 32 KiB stay as the match window, everything
+/// else is handed to `emit` in decoder-output-sized chunks.
+struct InflateOut<'e> {
+    window: Vec<u8>,
+    /// `window[..emitted]` has been passed to `emit`.
+    emitted: usize,
+    crc: u32,
+    total: u64,
+    emit: &'e mut dyn FnMut(&[u8]) -> Result<(), Fatal>,
+}
+
+const INFLATE_WINDOW: usize = 32 * 1024;
+
+impl InflateOut<'_> {
+    fn flush(&mut self) -> Result<(), InflateError> {
+        let pending = &self.window[self.emitted..];
+        if !pending.is_empty() {
+            self.crc = crc32_update(self.crc, pending);
+            self.total += pending.len() as u64;
+            (self.emit)(pending)?;
+        }
+        if self.window.len() > INFLATE_WINDOW {
+            self.window.drain(..self.window.len() - INFLATE_WINDOW);
+        }
+        self.emitted = self.window.len();
+        Ok(())
+    }
+
+    #[inline]
+    fn reserve(&mut self, n: usize) -> Result<(), InflateError> {
+        if self.window.len() - self.emitted >= ZSTD_DStreamOutSize() {
+            self.flush()?;
+        }
+        self.window.try_reserve(n).map_err(|_| InflateError::Data)
     }
 }
 
@@ -2973,7 +3105,7 @@ fn huffman_checked(lengths: &[u8]) -> Result<Huffman, InflateError> {
 
 fn inflate_codes(
     br: &mut BitReader<'_>,
-    out: &mut Vec<u8>,
+    out: &mut InflateOut<'_>,
     lencode: &Huffman,
     distcode: &Huffman,
 ) -> Result<(), InflateError> {
@@ -2995,8 +3127,8 @@ fn inflate_codes(
     loop {
         let sym = huffman_decode(br, lencode)?;
         if sym < 256 {
-            out.try_reserve(1).map_err(|_| InflateError::Data)?;
-            out.push(sym as u8);
+            out.reserve(1)?;
+            out.window.push(sym as u8);
         } else if sym == 256 {
             return Ok(());
         } else {
@@ -3010,20 +3142,23 @@ fn inflate_codes(
                 return Err(InflateError::Data);
             }
             let dist = usize::from(DBASE[dsym]) + br.bits(u32::from(DEXT[dsym]))? as usize;
-            if dist > out.len() {
+            // The window keeps at least the last 32 KiB (all of the
+            // output when there is less), so this is zlib's "distance
+            // too far back" check.
+            if dist > out.window.len() {
                 return Err(InflateError::Data);
             }
-            out.try_reserve(len).map_err(|_| InflateError::Data)?;
-            let start = out.len() - dist;
+            out.reserve(len)?;
+            let start = out.window.len() - dist;
             for i in 0..len {
-                let byte = out[start + i];
-                out.push(byte);
+                let byte = out.window[start + i];
+                out.window.push(byte);
             }
         }
     }
 }
 
-fn inflate_dynamic(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result<(), InflateError> {
+fn inflate_dynamic(br: &mut BitReader<'_>, out: &mut InflateOut<'_>) -> Result<(), InflateError> {
     const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
     let nlen = br.bits(5)? as usize + 257;
     let ndist = br.bits(5)? as usize + 1;
@@ -3071,94 +3206,134 @@ fn inflate_dynamic(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result<(), Infl
     inflate_codes(br, out, &lencode, &distcode)
 }
 
-/// Decodes one gzip member; returns the output and the bytes consumed.
-fn inflate_gzip_member(src: &[u8]) -> Result<(Vec<u8>, usize), InflateError> {
-    if src.len() < 10 {
-        return Err(InflateError::Truncated);
+/// Decodes one gzip member from `input` (positioned at its magic),
+/// passing the output to `emit` as it is produced, like upstream's
+/// `FIO_decompressGzFrame` loop over zlib. Leaves `input` just past the
+/// member and returns the decoded size. On a truncated member the output
+/// decoded so far has been emitted (zlib hands it out before reporting
+/// `Z_BUF_ERROR`).
+fn inflate_gzip_member(
+    input: &mut InBuf,
+    emit: &mut dyn FnMut(&[u8]) -> Result<(), Fatal>,
+) -> Result<u64, InflateError> {
+    let mut br = BitReader {
+        input,
+        bit_buf: 0,
+        bit_cnt: 0,
+    };
+    let mut header_crc = 0u32;
+    let mut header_byte = |br: &mut BitReader<'_>| -> Result<u8, InflateError> {
+        let byte = br.byte()?;
+        header_crc = crc32_update(header_crc, &[byte]);
+        Ok(byte)
+    };
+    let mut fixed = [0u8; 10];
+    for slot in &mut fixed {
+        *slot = header_byte(&mut br)?;
     }
-    if src[0] != 0x1f || src[1] != 0x8b || src[2] != 8 || src[3] & 0xe0 != 0 {
+    if fixed[0] != 0x1f || fixed[1] != 0x8b || fixed[2] != 8 || fixed[3] & 0xe0 != 0 {
         return Err(InflateError::Data);
     }
-    let flags = src[3];
-    let mut pos = 10usize;
+    let flags = fixed[3];
     if flags & 0x04 != 0 {
-        let xlen = src.get(pos..pos + 2).ok_or(InflateError::Truncated)?;
-        let xlen = usize::from(u16::from_le_bytes([xlen[0], xlen[1]]));
-        pos += 2 + xlen;
-        if pos > src.len() {
-            return Err(InflateError::Truncated);
+        let xlen = u16::from_le_bytes([header_byte(&mut br)?, header_byte(&mut br)?]);
+        for _ in 0..xlen {
+            header_byte(&mut br)?;
         }
     }
     for flag in [0x08, 0x10] {
         if flags & flag != 0 {
-            let end = src[pos..]
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or(InflateError::Truncated)?;
-            pos += end + 1;
+            while header_byte(&mut br)? != 0 {}
         }
     }
     if flags & 0x02 != 0 {
-        let crc = src.get(pos..pos + 2).ok_or(InflateError::Truncated)?;
-        if u16::from_le_bytes([crc[0], crc[1]]) != crc32_ieee(&src[..pos]) as u16 {
+        let expected = header_crc as u16;
+        let crc = u16::from_le_bytes([br.byte()?, br.byte()?]);
+        if crc != expected {
             return Err(InflateError::Data);
         }
-        pos += 2;
     }
 
-    let mut br = BitReader {
-        src,
-        pos,
-        bit_buf: 0,
-        bit_cnt: 0,
+    let mut out = InflateOut {
+        window: Vec::new(),
+        emitted: 0,
+        crc: 0,
+        total: 0,
+        emit,
     };
-    let mut out = Vec::new();
-    loop {
-        let last = br.bits(1)?;
-        match br.bits(2)? {
-            0 => {
-                br.align();
-                let header = src.get(br.pos..br.pos + 4).ok_or(InflateError::Truncated)?;
-                let len = u16::from_le_bytes([header[0], header[1]]);
-                let nlen = u16::from_le_bytes([header[2], header[3]]);
-                if len != !nlen {
-                    return Err(InflateError::Data);
+    let result = (|| -> Result<(), InflateError> {
+        loop {
+            let last = br.bits(1)?;
+            match br.bits(2)? {
+                0 => {
+                    br.align();
+                    let len = u16::from_le_bytes([br.byte()?, br.byte()?]);
+                    let nlen = u16::from_le_bytes([br.byte()?, br.byte()?]);
+                    if len != !nlen {
+                        return Err(InflateError::Data);
+                    }
+                    let mut left = usize::from(len);
+                    while left > 0 {
+                        if br.input.loaded() == 0 {
+                            br.input.fill(1)?;
+                            if br.input.loaded() == 0 {
+                                return Err(InflateError::Truncated);
+                            }
+                        }
+                        let n = left.min(br.input.loaded());
+                        out.reserve(n)?;
+                        out.window.extend_from_slice(&br.input.data()[..n]);
+                        br.input.consume(n);
+                        left -= n;
+                    }
                 }
-                br.pos += 4;
-                let data = src
-                    .get(br.pos..br.pos + usize::from(len))
-                    .ok_or(InflateError::Truncated)?;
-                out.try_reserve(data.len()).map_err(|_| InflateError::Data)?;
-                out.extend_from_slice(data);
-                br.pos += usize::from(len);
+                1 => {
+                    let mut lengths = [0u8; 288];
+                    lengths[..144].fill(8);
+                    lengths[144..256].fill(9);
+                    lengths[256..280].fill(7);
+                    lengths[280..].fill(8);
+                    let (lencode, _) = huffman_construct(&lengths);
+                    let (distcode, _) = huffman_construct(&[5u8; 30]);
+                    inflate_codes(&mut br, &mut out, &lencode, &distcode)?;
+                }
+                2 => inflate_dynamic(&mut br, &mut out)?,
+                _ => return Err(InflateError::Data),
             }
-            1 => {
-                let mut lengths = [0u8; 288];
-                lengths[..144].fill(8);
-                lengths[144..256].fill(9);
-                lengths[256..280].fill(7);
-                lengths[280..].fill(8);
-                let (lencode, _) = huffman_construct(&lengths);
-                let (distcode, _) = huffman_construct(&[5u8; 30]);
-                inflate_codes(&mut br, &mut out, &lencode, &distcode)?;
+            if last == 1 {
+                return Ok(());
             }
-            2 => inflate_dynamic(&mut br, &mut out)?,
-            _ => return Err(InflateError::Data),
         }
-        if last == 1 {
-            break;
+    })();
+    match result {
+        Ok(()) => {}
+        Err(InflateError::Truncated) => {
+            out.flush()?;
+            return Err(InflateError::Truncated);
         }
+        Err(err) => return Err(err),
     }
     br.align();
-    let trailer = src.get(br.pos..br.pos + 8).ok_or(InflateError::Truncated)?;
+    let mut trailer = [0u8; 8];
+    for slot in &mut trailer {
+        match br.byte() {
+            Ok(byte) => *slot = byte,
+            Err(err) => {
+                out.flush()?;
+                return Err(err);
+            }
+        }
+    }
     let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
     let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    if crc != crc32_ieee(&out) || size != out.len() as u32 {
+    let pending = &out.window[out.emitted..];
+    let total = out.total + pending.len() as u64;
+    if crc != crc32_update(out.crc, pending) || size != total as u32 {
         return Err(InflateError::Data);
     }
-    Ok((out, br.pos + 8))
+    out.flush()?;
+    Ok(total)
 }
-
 // ---------------------------------------------------------------------
 // Command line driver (upstream `main` after argument parsing).
 // ---------------------------------------------------------------------
@@ -3230,6 +3405,26 @@ fn run() -> Result<i32, String> {
                 _ => e.to_string(),
             })
         }
+        // `--zstd` / `--format` without `=#`: upstream's badUsage.
+        Err(e) if e.kind() == ErrorKind::NoEquals => {
+            return Err(match e.get(ContextKind::InvalidArg) {
+                Some(ContextValue::String(arg)) => {
+                    let name = arg.split(['=', ' ']).next().unwrap_or(arg);
+                    format!("Incorrect parameter: {name}")
+                }
+                _ => e.to_string(),
+            })
+        }
+        // `-o` / `-D` as the last argument: upstream's NEXT_FIELD error.
+        Err(e)
+            if e.kind() == ErrorKind::InvalidValue
+                && matches!(
+                    e.get(ContextKind::InvalidArg),
+                    Some(ContextValue::String(arg)) if arg.starts_with("-o ") || arg.starts_with("-D ")
+                ) =>
+        {
+            return Err("error: missing command argument".into())
+        }
         Err(e) => return Err(e.to_string()),
     };
     if cli.help_advanced {
@@ -3283,6 +3478,9 @@ fn run() -> Result<i32, String> {
     let force_stdout = force || explicit_stdout;
     let mut display_level = 2 + i32::from(cli.verbose) - i32::from(cli.quiet);
     set_g_dl(display_level);
+
+    // Welcome message (if verbose).
+    displaylevel!(3, "{UPSTREAM_ZSTD_VERSION_BANNER}\n");
 
     if operation == OperationDirective::Decompress && cli.threads.is_some_and(|t| t != 1) {
         displaylevel!(2, "Warning : decompression does not support multi-threading\n");
@@ -3598,7 +3796,7 @@ mod tests {
                 &normalize_attached_field_args(args(&["zstd", "-D", "-q"])).unwrap()
             )
             .unwrap_err(),
-            "command cannot be separated from its argument by another command"
+            "error: command cannot be separated from its argument by another command"
         );
 
         assert!(reject_attached_separate_field_args(&args(&["zstd", "-o", "out"])).is_ok());
@@ -3611,7 +3809,7 @@ mod tests {
                 &normalize_attached_field_args(args(&["zstd", "-o", "-q"])).unwrap()
             )
             .unwrap_err(),
-            "command cannot be separated from its argument by another command"
+            "error: command cannot be separated from its argument by another command"
         );
         assert_eq!(
             normalize_attached_field_args(args(&["zstd", "-co", "out", "in"])).unwrap(),
@@ -4007,24 +4205,57 @@ mod tests {
         gz
     }
 
+    /// Runs the streaming gzip decoder over `src` through a tiny input
+    /// buffer; returns the result, the emitted output and the unread rest.
+    fn inflate_vec(src: &[u8]) -> (Result<u64, InflateError>, Vec<u8>, Vec<u8>) {
+        let mut input = InBuf::new(Box::new(io::Cursor::new(src.to_vec())), 7);
+        let mut out = Vec::new();
+        let mut emit = |data: &[u8]| {
+            out.extend_from_slice(data);
+            Ok(())
+        };
+        let result = inflate_gzip_member(&mut input, &mut emit);
+        let mut rest = Vec::new();
+        loop {
+            input.fill(1).unwrap();
+            if input.loaded() == 0 {
+                break;
+            }
+            rest.extend_from_slice(input.data());
+            let n = input.loaded();
+            input.consume(n);
+        }
+        (result, out, rest)
+    }
+
     #[test]
     fn gzip_member_decoder_splits_members_and_validates_trailer() {
         let payload = b"stored gzip payload ".repeat(5000);
         let mut gz = gzip_stored(&payload);
         let member_len = gz.len();
         gz.extend_from_slice(b"trailing zstd frame");
-        assert_eq!(inflate_gzip_member(&gz).unwrap(), (payload.clone(), member_len));
-        assert_eq!(inflate_gzip_member(&gz[..member_len - 1]), Err(InflateError::Truncated));
+        let (result, out, rest) = inflate_vec(&gz);
+        assert_eq!(result, Ok(payload.len() as u64));
+        assert_eq!(out, payload);
+        assert_eq!(rest, b"trailing zstd frame");
+        // Truncated: what was decoded is still emitted, as zlib does.
+        let (result, out, _) = inflate_vec(&gz[..member_len - 1]);
+        assert_eq!(result, Err(InflateError::Truncated));
+        assert_eq!(out, payload);
+        let (result, out, _) = inflate_vec(&gz[..member_len - 20]);
+        assert_eq!(result, Err(InflateError::Truncated));
+        assert_eq!(out[..], payload[..out.len()]);
+        assert!(out.len() > payload.len() / 2);
 
         let mut corrupted = gz.clone();
         corrupted[member_len - 8] ^= 0x01;
-        assert_eq!(inflate_gzip_member(&corrupted), Err(InflateError::Data));
+        assert_eq!(inflate_vec(&corrupted).0, Err(InflateError::Data));
 
         // Fixed-Huffman block: "a" then end of block ("\x4b\x04\x00").
         let mut fixed = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 0x4b, 0x04, 0x00];
         fixed.extend_from_slice(&crc32_ieee(b"a").to_le_bytes());
         fixed.extend_from_slice(&1u32.to_le_bytes());
-        assert_eq!(inflate_gzip_member(&fixed).unwrap(), (b"a".to_vec(), fixed.len()));
+        assert_eq!(inflate_vec(&fixed), (Ok(1), b"a".to_vec(), Vec::new()));
     }
 
     #[test]
@@ -4034,11 +4265,57 @@ mod tests {
         gz[3] |= 0x02;
         let header_checksum = (crc32_ieee(&gz[..10]) as u16).to_le_bytes();
         gz.splice(10..10, header_checksum);
-        assert_eq!(inflate_gzip_member(&gz).unwrap().0, payload);
+        assert_eq!(inflate_vec(&gz).1, payload);
 
         let mut bad = gz.clone();
         bad[10] ^= 1;
-        assert_eq!(inflate_gzip_member(&bad), Err(InflateError::Data));
+        assert_eq!(inflate_vec(&bad).0, Err(InflateError::Data));
+    }
+
+    /// Round 8: gzip members were decoded in memory (the whole input and
+    /// the whole output), so a small member of zeros exhausted memory
+    /// where upstream streams it. The decoder now keeps only its 32 KiB
+    /// window plus one output chunk.
+    #[test]
+    fn gzip_member_decoder_streams_with_bounded_memory() {
+        // Fixed-Huffman member: 'a', then matches of length 258 at
+        // distance 1 (symbol 285 = 8 bits 11000101, distance code 0 = 5 bits).
+        let mut bits: Vec<u8> = Vec::new();
+        let mut push = |value: u32, n: u32, msb_first: bool| {
+            for i in 0..n {
+                let bit = if msb_first { value >> (n - 1 - i) } else { value >> i } & 1;
+                bits.push(bit as u8);
+            }
+        };
+        push(1, 1, false); // final
+        push(1, 2, false); // fixed
+        push(0x30 + u32::from(b'a'), 8, true);
+        let matches = 40_000u64;
+        for _ in 0..matches {
+            push(0xc5, 8, true);
+            push(0, 5, true);
+        }
+        push(0, 7, true); // end of block
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        for chunk in bits.chunks(8) {
+            gz.push(chunk.iter().enumerate().fold(0u8, |b, (i, &bit)| b | (bit << i)));
+        }
+        let total = 1 + matches * 258;
+        let crc = crc32_update(0, &vec![b'a'; total as usize]);
+        gz.extend_from_slice(&crc.to_le_bytes());
+        gz.extend_from_slice(&(total as u32).to_le_bytes());
+
+        let mut input = InBuf::new(Box::new(io::Cursor::new(gz)), 1024);
+        let (mut seen, mut largest) = (0u64, 0usize);
+        let mut emit = |data: &[u8]| {
+            assert!(data.iter().all(|&b| b == b'a'));
+            seen += data.len() as u64;
+            largest = largest.max(data.len());
+            Ok(())
+        };
+        assert_eq!(inflate_gzip_member(&mut input, &mut emit), Ok(total));
+        assert_eq!(seen, total);
+        assert!(largest <= ZSTD_DStreamOutSize() + 258, "chunk of {largest} bytes");
     }
 
     fn test_prefs() -> Prefs {
@@ -4100,9 +4377,23 @@ mod tests {
 
     #[test]
     fn compat_filter_drains_stdout_while_feeding_stdin() {
-        let payload = vec![b'x'; 2 * 1024 * 1024];
-        let out = run_filter("cat", &[], &payload, "cat").unwrap();
-        assert_eq!(out, payload);
+        let payload: Vec<u8> = (0..2 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let path = env::temp_dir().join(format!("zstd-filter-stream-{}", std::process::id()));
+        let prefs = test_prefs();
+        let mut input = InBuf::new(Box::new(io::Cursor::new(payload.clone())), 1000);
+        let mut sink = open_dst_file(&prefs, None, &Out::File(path.clone()), None, false)
+            .unwrap()
+            .unwrap();
+        let sizes = run_filter("cat", &[], &mut input, &mut sink, "cat").unwrap().unwrap();
+        assert!(sink.close(true).unwrap());
+        assert_eq!(sizes, (payload.len() as u64, payload.len() as u64));
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        fs::remove_file(&path).unwrap();
+        // A failing tool reports its message; the output side stays usable.
+        let mut input = InBuf::new(Box::new(io::Cursor::new(payload.clone())), 1000);
+        let mut sink = Sink::Null;
+        let err = run_filter("false", &[], &mut input, &mut sink, "false").unwrap().unwrap_err();
+        assert!(err.starts_with("false encoder/decoder"), "{err}");
     }
 
     #[test]

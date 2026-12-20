@@ -1091,6 +1091,11 @@ other = "ZSTD_CCtx_getParameter"
 other_path = "zstd/lib/compress/zstd_compress.c"
 
 [[entries]]
+rust  = "ZSTD_CCtx_get_bmi2"
+other = "ZSTD_CCtx_get_bmi2"
+other_path = "zstd/lib/compress/zstd_compress_internal.h"
+
+[[entries]]
 rust  = "ZSTD_CCtx_loadDictionary"
 other = "ZSTD_CCtx_loadDictionary"
 other_path = "zstd/lib/compress/zstd_compress.c"
@@ -1179,6 +1184,11 @@ other_path = "zstd/lib/compress/zstd_compress.c"
 rust  = "ZSTD_DCtx_getParameter"
 other = "ZSTD_DCtx_getParameter"
 other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
+rust  = "ZSTD_DCtx_get_bmi2"
+other = "ZSTD_DCtx_get_bmi2"
+other_path = "zstd/lib/decompress/zstd_decompress_internal.h"
 
 [[entries]]
 rust  = "ZSTD_DCtx_loadDictionary"

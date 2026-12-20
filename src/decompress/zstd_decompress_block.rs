@@ -98,9 +98,10 @@ pub fn ZSTD_checkContinuity(dctx: &mut ZSTD_DCtx, dst: &[u8], dstSize: usize) {
 }
 
 /// Port of `ZSTD_DCtx_get_bmi2` (`zstd_decompress_internal.h:213`).
-/// Reads back the DCtx's `bmi2` detection flag. Upstream guards this
-/// behind `DYNAMIC_BMI2`; our port always returns the stored flag
-/// (which is `0` in v0.1 — we don't ship a BMI2 fast path yet).
+/// Returns the per-context BMI2 dispatch hint (not a CPU capability test).
+/// Upstream returns 0 when BMI2 is enabled at compile time
+/// (`DYNAMIC_BMI2 == 0`); the Rust port always dispatches at run time, so
+/// it returns the stored flag. The choice never changes the output.
 #[inline]
 pub fn ZSTD_DCtx_get_bmi2(dctx: &ZSTD_DCtx) -> i32 {
     dctx.bmi2

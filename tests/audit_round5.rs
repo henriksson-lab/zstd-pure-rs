@@ -54,6 +54,7 @@ fn row_matcher_with_attached_dict_matches_upstream() {
 
 /// A file of the vendored upstream sources (`zstd/`, not in the repository
 /// or the package); `None`, and the test is skipped, when absent.
+#[cfg(feature = "mt")]
 fn upstream_source(rel: &str) -> Option<Vec<u8>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("zstd/lib").join(rel);
     match std::fs::read(&path) {
@@ -66,7 +67,9 @@ fn upstream_source(rel: &str) -> Option<Vec<u8>> {
 }
 
 /// The vendored C sources make a deterministic text corpus (the expected
-/// values below are upstream's for this corpus).
+/// values below are upstream's for this corpus, so they follow the vendored
+/// `zstd/` checkout and must be regenerated with the C library whenever these
+/// four files change upstream).
 #[cfg(feature = "mt")]
 fn source_corpus() -> Option<Vec<u8>> {
     let mut v = Vec::new();
@@ -106,7 +109,8 @@ fn mt_first_job_with_cdict_keeps_force_max_window() {
     use ZSTD_cParameter::*;
     let Some(src) = source_corpus() else { return };
     let dict = &src[..32768];
-    for (level, want) in [(1, (158317, 0xcac45afa41e4b547)), (3, (148165, 0x2c1dceeed88949f2))] {
+    // Upstream at `01b7154f1` (upstream sync W1).
+    for (level, want) in [(1, (158329, 0x205d511f8bd15ccc)), (3, (148147, 0x290efa5b1769315a))] {
         let mut c = ZSTD_createCCtx().unwrap();
         ZSTD_CCtx_setParameter(&mut c, ZSTD_c_compressionLevel, level);
         ZSTD_CCtx_setParameter(&mut c, ZSTD_c_nbWorkers, 2);
@@ -193,8 +197,9 @@ fn generate_sequences_with_block_splitter_matches_upstream() {
 // segment that later chunks still reference as extDict.
 #[test]
 fn compress_continue_with_empty_chunk_matches_upstream() {
-    // The expected frame is upstream's for this file's first bytes.
-    let Some(text) = upstream_source("compress/zstd_compress.c") else { return };
+    // The expected frame is upstream's for these bytes (the first 3648
+    // bytes of `zstd/lib/compress/zstd_compress.c` at `48c0ed73`).
+    let text = include_bytes!("fixtures/r5_empty_continue.src");
     let x = text[..2289].to_vec(); // a separate buffer
     let b = text[..3648].to_vec();
     let mut c = ZSTD_createCCtx().unwrap();

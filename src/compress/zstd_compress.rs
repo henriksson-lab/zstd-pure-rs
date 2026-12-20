@@ -105,6 +105,8 @@ pub struct ZSTD_CCtx {
     /// == 1 if cParams (except wlog) or compression level changed in
     /// requestedParams; triggers transmission of new params to ZSTDMT.
     pub(crate) cParamsChanged: i32,
+    /// == 1 if the CPU supports BMI1 & BMI2, determined once per context
+    /// lifetime. Never read this directly: use `ZSTD_CCtx_get_bmi2()`.
     pub(crate) bmi2: i32,
     pub(crate) requestedParams: ZSTD_CCtx_params,
     pub(crate) appliedParams: ZSTD_CCtx_params,
@@ -194,6 +196,19 @@ pub struct ZSTD_CCtx {
 
     /// Rust-only debug counter for `ZSTD_TRACE_BLOCKS`.
     pub(crate) traceBlockIndex: usize,
+}
+
+/// Port of `ZSTD_CCtx_get_bmi2` (`zstd_compress_internal.h`). Returns the
+/// per-context BMI2 dispatch hint, to be passed to a lower-level
+/// BMI2/default selector; read it through this helper, never `cctx.bmi2`
+/// directly. Upstream returns 0 when BMI2 is enabled at compile time
+/// (`DYNAMIC_BMI2 == 0`); the Rust port always dispatches at run time, and
+/// `ZSTD_cpuSupportsBmi2` resolves statically in such builds. Like
+/// `ZSTD_DCtx_get_bmi2`, this is not a CPU capability test and does not
+/// change the output.
+#[inline]
+pub(crate) fn ZSTD_CCtx_get_bmi2(cctx: &ZSTD_CCtx) -> i32 {
+    cctx.bmi2
 }
 
 /// Port of upstream's `expectedInBuffer` (a `ZSTD_inBuffer`): the input
@@ -858,6 +873,7 @@ pub(crate) fn ZSTD_compressBlock_internal(
             zc.appliedParams.cParams.strategy,
             zc.appliedParams.cParams.targetLength,
         ) as i32;
+        let bmi2 = ZSTD_CCtx_get_bmi2(zc);
         cSize = {
             let Some(seqStore) = zc.seqStore.as_mut() else {
                 return ERROR(ErrorCode::Generic);
@@ -870,7 +886,7 @@ pub(crate) fn ZSTD_compressBlock_internal(
                 zc.appliedParams.cParams.strategy,
                 disableLiteralCompression,
                 src.size,
-                zc.bmi2,
+                bmi2,
                 &mut zc.entropyScratch,
             )
         };
@@ -7958,6 +7974,7 @@ pub fn ZSTD_compressSeqStore_singleBlock(
         zc.appliedParams.cParams.strategy,
         zc.appliedParams.cParams.targetLength,
     ) as i32;
+    let bmi2 = ZSTD_CCtx_get_bmi2(zc);
     let mut cSeqsSize = ZSTD_entropyCompressSeqStore_wksp(
         &mut dst[ZSTD_blockHeaderSize..],
         seqStore,
@@ -7966,7 +7983,7 @@ pub fn ZSTD_compressSeqStore_singleBlock(
         zc.appliedParams.cParams.strategy,
         disableLiteralCompression,
         src.len(),
-        zc.bmi2,
+        bmi2,
         &mut zc.entropyScratch,
     );
     if ERR_isError(cSeqsSize) {
@@ -9902,6 +9919,7 @@ fn ZSTD_compressSequences_internal(
         if dst.len() - op < ZSTD_blockHeaderSize {
             return ERROR(ErrorCode::DstSizeTooSmall);
         }
+        let bmi2 = ZSTD_CCtx_get_bmi2(cctx);
         let compressedSeqsSize = {
             let seqStore = cctx.seqStore.as_mut().unwrap();
             let disableLiteralCompression = ZSTD_literalsCompressionIsDisabled(
@@ -9917,7 +9935,7 @@ fn ZSTD_compressSequences_internal(
                 cctx.appliedParams.cParams.strategy,
                 disableLiteralCompression,
                 blockSize,
-                cctx.bmi2,
+                bmi2,
                 &mut cctx.entropyScratch,
             )
         };
@@ -11794,6 +11812,7 @@ fn ZSTD_compressSequencesAndLiterals_internal(
         if dst.len() - op < ZSTD_blockHeaderSize {
             return ERROR(ErrorCode::DstSizeTooSmall);
         }
+        let bmi2 = ZSTD_CCtx_get_bmi2(cctx);
         let compressedSeqsSize = {
             let seqStore = cctx.seqStore.as_mut().unwrap();
             let disableLiteralCompression = ZSTD_literalsCompressionIsDisabled(
@@ -11808,7 +11827,7 @@ fn ZSTD_compressSequencesAndLiterals_internal(
                 &mut cctx.nextEntropy,
                 cctx.appliedParams.cParams.strategy,
                 disableLiteralCompression,
-                0,
+                bmi2,
                 None,
                 Some(block_literals),
                 &mut cctx.entropyScratch.seqCountWorkspace,

@@ -101,14 +101,14 @@ only: check whether the prelude is affected), `deferred`, `**security**`.
 
 | Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
 |---|---|---|---|---|---|---|
-| S1 | `0716f554d` | 2026-08-22 | decompress | `c6f91a41a` fix: prevent OOB read/write in DDict hashset probe T283341343 | todo | |
-| S2 | `10da6ba6d` | 2026-08-27 | compress, decompress | `b89e8c2aa` perf: skip CPUID probe in CCtx when BMI2 is enabled at compile time<br>`1fcad5618` doc: clarify that ZSTD_[CD]Ctx_get_bmi2() is not a CPU capability test | todo | |
-| S3 | `25218bd00` | 2026-09-11 | legacy | `30b43e375` remove X6 huffman decoder from legacy v0.2<br>`62daca7c0` Apply suggestion from @terrelln | n/a | |
-| S4 | `d79e72359` | 2026-09-11 | BUCK, README.md | `e5278409a` buck: add missing comma in the :errors target<br>`cbaf011e6` build: align remaining legacy defaults with ZSTD_LEGACY_SUPPORT=0<br>`96c4d2529` buck: stop compiling unreachable legacy decoders | n/a | |
-| S5 | `942937f39` | 2026-09-07 | common, compress, decompress | `942937f39` lib: add fallback aliases for disabled BMI2 variants | todo | |
-| S6 | `cbbc114e5` | 2026-09-07 | BUCK, common, compress, decompress | `cbbc114e5` lib: allow integrations to override BMI2 dispatch | todo | |
-| S7 | `fdfa3b802` | 2026-09-18 | compress | `ae7034256` compress: Elide long-offset path on 64-bit | todo | |
-| S8 | `01b7154f1` | 2026-09-18 | decompress | `cc1019598` decompress: sink nextState/nbBits loads in ZSTD_decodeSequence | todo | |
+| S1 | `0716f554d` | 2026-08-22 | decompress | `c6f91a41a` fix: prevent OOB read/write in DDict hashset probe T283341343 | already | probe already wraps with `(idx + 1) & idxRangeMask` in `ZSTD_DDictHashSet_{emplace,get}DDict` (since 6a80296; Rust would panic, not read OOB). Upstream tests ported: `tests/upstream_sync.rs` `S1_ddict_hashset_probe_wraps_to_slot_zero` (fails with index 64 on the old probe) |
+| S2 | `10da6ba6d` | 2026-08-27 | compress, decompress | `b89e8c2aa` perf: skip CPUID probe in CCtx when BMI2 is enabled at compile time<br>`1fcad5618` doc: clarify that ZSTD_[CD]Ctx_get_bmi2() is not a CPU capability test | ported | `ZSTD_CCtx_get_bmi2` added and used at the 5 dispatch sites (incl. `compressSequencesAndLiterals`, which passed 0). Skipping CPUID when BMI2 is compile-time: n/a, `is_x86_feature_detected!` already folds to a constant there. Output unchanged |
+| S3 | `25218bd00` | 2026-09-11 | legacy | `30b43e375` remove X6 huffman decoder from legacy v0.2<br>`62daca7c0` Apply suggestion from @terrelln | n/a | legacy |
+| S4 | `d79e72359` | 2026-09-11 | BUCK, README.md | `e5278409a` buck: add missing comma in the :errors target<br>`cbaf011e6` build: align remaining legacy defaults with ZSTD_LEGACY_SUPPORT=0<br>`96c4d2529` buck: stop compiling unreachable legacy decoders | n/a | BUCK / legacy build defaults |
+| S5 | `942937f39` | 2026-09-07 | common, compress, decompress | `942937f39` lib: add fallback aliases for disabled BMI2 variants | n/a | preprocessor aliases for absent `_bmi2` variants; Rust always compiles the `#[target_feature]` variants on x86_64 |
+| S6 | `cbbc114e5` | 2026-09-07 | BUCK, common, compress, decompress | `cbbc114e5` lib: allow integrations to override BMI2 dispatch | n/a | `ZSTD_USE_BMI2`/`ZSTD_SET_BMI2` override macros for the Linux kernel import; compile-time dispatch machinery with no Rust equivalent, default definitions behave as before |
+| S7 | `fdfa3b802` | 2026-09-18 | compress | `ae7034256` compress: Elide long-offset path on 64-bit | ported | `ZSTD_encodeSequences_body`: `MEM_32bits() && LONG_OFFSETS` at both branches + debug assert. Already monomorphized on `LONG_OFFSETS`, so no perf change; output unchanged |
+| S8 | `01b7154f1` | 2026-09-18 | decompress | `cc1019598` decompress: sink nextState/nbBits loads in ZSTD_decodeSequence | already | C codegen only (register spills). `ZSTD_decodeSequence{,_bmi2}` and the inline macro already read `nextState`/`nbBits` at the FSE update; `ZSTD_seqSymbol` is copied as one 8-byte value |
 
 #### W2: S9–S17
 

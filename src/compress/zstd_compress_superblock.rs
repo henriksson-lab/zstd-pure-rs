@@ -856,6 +856,7 @@ pub fn ZSTD_compressSuperBlock(
         return rc;
     }
 
+    let bmi2 = crate::compress::zstd_compress::ZSTD_CCtx_get_bmi2(zc);
     let seqStore = zc.seqStore.as_ref().unwrap();
     ZSTD_compressSubBlock_multi(
         seqStore,
@@ -867,7 +868,7 @@ pub fn ZSTD_compressSuperBlock(
         &zc.appliedParams,
         dst,
         src,
-        zc.bmi2,
+        bmi2,
         lastBlock,
         &mut zc.entropyScratch.hufCount,
         &mut zc.entropyScratch.seqCountWorkspace,

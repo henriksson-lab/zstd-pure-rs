@@ -414,6 +414,9 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
             && FSE_CTable_coversSymbols(CTable_OffsetBits, MaxOff)
             && FSE_CTable_coversSymbols(CTable_LitLength, MaxLL)
     );
+    // `ZSTD_seqToCodes` only sets longOffsets on 32-bit builds: the 64-bit
+    // accumulator holds every supported offset.
+    debug_assert!(MEM_32bits() != 0 || !LONG_OFFSETS);
     let dstCapacity = dst.len();
     let (mut blockStream, rc) = BIT_initCStream(dst, dstCapacity);
     if rc != 0 {
@@ -471,7 +474,7 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
     if MEM_32bits() != 0 {
         BIT_flushBits(&mut blockStream);
     }
-    if LONG_OFFSETS {
+    if MEM_32bits() != 0 && LONG_OFFSETS {
         let ofBits = ofCodeTable[last] as u32;
         let extraBits = ofBits - ofBits.min(STREAM_ACCUMULATOR_MIN() - 1);
         if extraBits != 0 {
@@ -549,7 +552,7 @@ pub fn ZSTD_encodeSequences_body<const LONG_OFFSETS: bool>(
             if MEM_32bits() != 0 || ofBits + mlBits + llBits > 56 {
                 BIT_flushBits(&mut blockStream);
             }
-            if LONG_OFFSETS {
+            if MEM_32bits() != 0 && LONG_OFFSETS {
                 let extraBits = ofBits - ofBits.min(STREAM_ACCUMULATOR_MIN() - 1);
                 if extraBits != 0 {
                     BIT_addBits(&mut blockStream, seq.offBase as usize, extraBits);

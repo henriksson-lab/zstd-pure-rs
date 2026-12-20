@@ -6,7 +6,9 @@
 //! Upstream's multi-threaded output is deterministic for one-shot calls,
 //! `ZSTD_e_continue` streams and flushes that complete (the output buffer
 //! has room). A flush that stops on a full output buffer can let the next
-//! job grow depending on worker timing, so such cases are run twice on the
+//! job grow depending on worker timing, and a parameter changed mid-stream
+//! reaches the jobs created after it, which also depends on worker timing;
+//! such cases are run twice on the
 //! C side and only compared when upstream agrees with itself; Rust's frame
 //! must decode in every case.
 
@@ -234,7 +236,13 @@ pub fn gen_case(rng: &mut Rng, src_len: usize, dicts: &[Vec<u8>]) -> Case {
 
 /// Whether upstream's output may depend on worker timing (see module doc).
 pub fn timing_dependent(case: &Case) -> bool {
-    !case.oneshot && case.outc != usize::MAX && case.steps.iter().any(|s| s.1 == 1)
+    // A parameter changed mid-stream applies to the jobs created after the
+    // change. Whether input already passed in has become a job by then
+    // depends on worker progress (a free round-buffer range or job slot),
+    // so upstream's own output varies between runs (seed 950397: two
+    // different C frames over four runs).
+    !case.oneshot
+        && (case.change.is_some() || (case.outc != usize::MAX && case.steps.iter().any(|s| s.1 == 1)))
 }
 
 pub fn c_run(case: &Case, src: &[u8]) -> Result<Vec<u8>, String> {

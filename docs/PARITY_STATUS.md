@@ -241,7 +241,10 @@ memory, the copies make Rust's output differ (it stays decodable):
   can also flush finished blocks of running jobs. Output is the
   same whenever upstream's is deterministic; upstream's own job boundaries
   depend on worker timing when `ZSTD_e_flush` stops on a full output buffer
-  and more input arrives before the flush completes; there Rust's frames
+  and more input arrives before the flush completes, or when a parameter is
+  changed mid-stream (it reaches the jobs created after the change, and
+  whether buffered input has become a job by then depends on worker
+  progress); there Rust's frames
   can differ from upstream's (they stay valid; `tools/parity` `mtfuzz`
   checks such cases only for validity).
 - `ZSTD_decompressBegin` (so also a one-shot or bufferless call) drops the

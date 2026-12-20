@@ -2163,7 +2163,8 @@ pub(crate) fn ZSTD_loadDictionaryContent(
     if ERR_isError(rc) {
         return rc;
     }
-    ms.nextToUpdate = iend_idx;
+    // `iend - base`, after a possible overflow correction moved `base`.
+    ms.nextToUpdate = realBase.wrapping_add((src.pos + src.size) as u32);
     0
 }
 

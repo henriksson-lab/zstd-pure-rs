@@ -7901,3 +7901,57 @@ fn compressContinue_adjacent_chunks_bound_retained_history_and_roundtrip() {
     assert_eq!(d, src.len());
     assert!(dec == src);
 }
+
+// Audit round 8: upstream sets `nextToUpdate = iend - base` after the
+// table fill, i.e. after `ZSTD_overflowCorrectIfNeeded` may have moved
+// `base`. Rust stored the end index computed before the correction, so a
+// dictionary loaded into a window near `ZSTD_CURRENT_MAX` (indexes kept
+// across frames) left `nextToUpdate` `correction` bytes past the window.
+#[test]
+fn loadDictionaryContent_nextToUpdate_follows_overflow_correction() {
+    use crate::compress::match_state::{ZSTD_MatchState_t, ZSTD_CURRENT_MAX};
+    use crate::compress::zstd_compress_sequences::{ZSTD_btopt, ZSTD_fast, ZSTD_lazy};
+    use crate::compress::zstd_fast::{ZSTD_dictTableLoadMethod_e, ZSTD_tableFillPurpose_e};
+    use crate::compress::zstd_ldm::ZSTD_ParamSwitch_e;
+
+    let dict = b"dictionary content repeated dictionary content repeated ".repeat(20);
+    for strategy in [ZSTD_fast, ZSTD_lazy, ZSTD_btopt] {
+        let mut params = ZSTD_CCtx_params::default();
+        params.cParams = crate::compress::match_state::ZSTD_compressionParameters {
+            strategy,
+            windowLog: 17,
+            ..ZSTD_getCParams(3, 0, dict.len())
+        };
+        params.useRowMatchFinder = ZSTD_ParamSwitch_e::ZSTD_ps_disable;
+        params.forceWindow = 1;
+        let mut ms = ZSTD_MatchState_t::new(params.cParams);
+        ZSTD_reset_matchState(
+            &mut ms,
+            &params.cParams,
+            params.useRowMatchFinder,
+            ZSTD_compResetPolicy_e::ZSTDcrp_makeClean,
+            ZSTD_indexResetPolicy_e::ZSTDirp_reset,
+            ZSTD_resetTarget_e::ZSTD_resetTarget_CCtx,
+        );
+        // Indexes continued from earlier frames, just below the limit.
+        let start = ZSTD_CURRENT_MAX - 100;
+        ms.window.nextSrc = start;
+        ms.window.dictLimit = start;
+        ms.window.lowLimit = start;
+        ms.nextToUpdate = start;
+        assert_eq!(
+            ZSTD_loadDictionaryContent(
+                &mut ms,
+                None,
+                &params,
+                &zsrc(&dict),
+                ZSTD_dictTableLoadMethod_e::ZSTD_dtlm_full,
+                ZSTD_tableFillPurpose_e::ZSTD_tfp_forCCtx,
+            ),
+            0
+        );
+        assert_eq!(ms.window.nbOverflowCorrections, 1, "strategy {strategy}");
+        assert!(ms.window.nextSrc < start);
+        assert_eq!(ms.nextToUpdate, ms.window.nextSrc, "strategy {strategy}");
+    }
+}

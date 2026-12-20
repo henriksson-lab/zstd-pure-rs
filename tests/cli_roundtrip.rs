@@ -3357,6 +3357,46 @@ fn cli_format_xz_lzma_lz4_cross_decode_like_upstream() {
     }
 }
 
+/// S10 (upstream `b276bea24`, playTests.sh): --memory also limits xz and
+/// lzma decoding. Level 3 uses a 4 MiB dictionary, which needs 5 MB.
+#[test]
+#[allow(non_snake_case)]
+fn S10_memory_limit_applies_to_xz_and_lzma() {
+    if !external_tool_available("xz") {
+        eprintln!("xz filter not available; skipping");
+        return;
+    }
+    let tmp = temp_path("xz_memlimit", "dir");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let payload = b"xz memory limit payload ".repeat(4096);
+    fs::write(tmp.join("tmp"), &payload).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(bin_path()).args(args).current_dir(&tmp).output().unwrap()
+    };
+    for format in ["xz", "lzma"] {
+        let out_name = format!("tmp3.{format}");
+        let format_arg = format!("--format={format}");
+        let out = run(&["-q", "-f", "-3", &format_arg, "tmp", "-o", &out_name]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = run(&["-t", "--memory=1MB", &out_name]);
+        assert!(!out.status.success(), "--memory not enforced for {format}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // The xz tool (5.4) reports 1 MiB needed for the .xz stream, where
+        // upstream's liblzma call reports 5 MB: only lzma gets the hint.
+        if format == "lzma" {
+            assert!(
+                stderr.contains("Memory needed by xz/lzma decoder larger than maximum")
+                    && stderr.contains("Use --memory=5MB"),
+                "{format}: {stderr}"
+            );
+        }
+    }
+    let out = run(&["-t", "--memory=5MB", "tmp3.xz", "tmp3.lzma"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn cli_format_file_suffix_inference_matches_upstream() {
     let tmp = temp_path("format_suffix", "dir");

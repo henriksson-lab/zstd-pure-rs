@@ -5663,10 +5663,10 @@ mod tests {
         frame_with_window_descriptor_and_empty_block((window_log - 10) << 3)
     }
 
-    /// Upstream's one-shot frame loop does not bound raw/RLE block sizes by
-    /// blockSizeMax (verified against the vendored C library: both frames
-    /// decode to 1025 bytes); only the streaming path checks them.
-    fn assert_one_shot_frame_decoders_accept_oversized_block(src: &[u8], byte: u8) {
+    /// Since upstream `75aeac489` (S13) the one-shot frame loop rejects a
+    /// block that decodes to more than blockSizeMax, raw and RLE blocks
+    /// included, as the streaming path does.
+    fn assert_one_shot_frame_decoders_reject_oversized_block(src: &[u8]) {
         use crate::common::xxhash::XXH64_state_t;
         use crate::decompress::zstd_decompress_block::{
             ZSTD_DCtx, ZSTD_buildDefaultSeqTables, ZSTD_decoder_entropy_rep,
@@ -5679,21 +5679,18 @@ mod tests {
         let mut dst = vec![0u8; 2048];
         let mut consumed = 0usize;
         let rc = ZSTD_decompressFrame(&mut dctx, &mut rep, &mut xxh, &mut dst, src, &mut consumed);
-        assert!(!crate::common::error::ERR_isError(rc), "rc={rc:#x}");
-        assert_eq!(rc, 1025);
-        assert!(dst[..1025].iter().all(|&b| b == byte));
-        assert_eq!(consumed, src.len());
+        assert_eq!(rc, ERROR(ErrorCode::CorruptionDetected));
 
         let mut out = vec![0u8; 2048];
-        assert_eq!(ZSTD_decompress(&mut out, src), 1025);
+        assert_eq!(ZSTD_decompress(&mut out, src), ERROR(ErrorCode::CorruptionDetected));
     }
 
     #[test]
-    fn one_shot_frame_decoders_accept_raw_block_larger_than_blockSizeMax() {
+    fn one_shot_frame_decoders_reject_raw_block_larger_than_blockSizeMax() {
         let raw = vec![b'A'; 1025];
         let bh = (1025u32 << 3) | 1; // lastBlock=1, bt_raw=0
         let src = small_window_frame_with_block(bh, &raw);
-        assert_one_shot_frame_decoders_accept_oversized_block(&src, b'A');
+        assert_one_shot_frame_decoders_reject_oversized_block(&src);
     }
 
     #[test]
@@ -5824,10 +5821,10 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_frame_decoders_accept_rle_block_larger_than_blockSizeMax() {
+    fn one_shot_frame_decoders_reject_rle_block_larger_than_blockSizeMax() {
         let bh = (1025u32 << 3) | (1 << 1) | 1; // lastBlock=1, bt_rle=1
         let src = small_window_frame_with_block(bh, &[b'R']);
-        assert_one_shot_frame_decoders_accept_oversized_block(&src, b'R');
+        assert_one_shot_frame_decoders_reject_oversized_block(&src);
     }
 
     #[test]
@@ -5965,9 +5962,6 @@ pub fn ZSTD_decompressFrame_withOpStart(
         if cBlockSize > remaining {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
-        // Upstream's one-shot frame loop does not bound raw/RLE block sizes by
-        // blockSizeMax (only compressed blocks are checked, inside
-        // ZSTD_decompressBlock_internal); the streaming path does.
         let decodedSize = match bp.blockType {
             blockType_e::bt_compressed => ZSTD_decompressBlock_internal(
                 dctx,
@@ -5983,6 +5977,10 @@ pub fn ZSTD_decompressFrame_withOpStart(
         };
         if crate::common::error::ERR_isError(decodedSize) {
             return decodedSize;
+        }
+        if decodedSize > dctx.fParams.blockSizeMax as usize {
+            // Decompressed Block Size Exceeds Maximum
+            return ERROR(ErrorCode::CorruptionDetected);
         }
         if validateChecksum && decodedSize > 0 {
             XXH64_update(xxh, &dst[op..op + decodedSize]);
@@ -6105,9 +6103,6 @@ pub fn ZSTD_decompressFrame(
         if cBlockSize > remaining {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
-        // Upstream's one-shot frame loop does not bound raw/RLE block sizes by
-        // blockSizeMax (only compressed blocks are checked, inside
-        // ZSTD_decompressBlock_internal); the streaming path does.
 
         let decodedSize = match bp.blockType {
             blockType_e::bt_compressed => ZSTD_decompressBlock_internal(
@@ -6126,6 +6121,10 @@ pub fn ZSTD_decompressFrame(
         };
         if crate::common::error::ERR_isError(decodedSize) {
             return decodedSize;
+        }
+        if decodedSize > dctx.fParams.blockSizeMax as usize {
+            // Decompressed Block Size Exceeds Maximum
+            return ERROR(ErrorCode::CorruptionDetected);
         }
         if validateChecksum && decodedSize > 0 {
             XXH64_update(xxh, &dst[op..op + decodedSize]);
@@ -6486,6 +6485,16 @@ pub(crate) fn ZSTD_createDDictHashSet(
     })
 }
 
+/// Port of `ZSTD_freeDDictHashSet`. Drops the table and the DDict
+/// handles it holds (upstream frees only the table; the DDicts belong to
+/// the caller).
+pub(crate) fn ZSTD_freeDDictHashSet(
+    hashSet: ZSTD_DDictHashSet,
+    _customMem: crate::compress::zstd_compress::ZSTD_customMem,
+) {
+    drop(hashSet);
+}
+
 /// Port of `ZSTD_DDictHashSet_addDDict`.
 pub(crate) fn ZSTD_DDictHashSet_addDDict(
     hashSet: &mut ZSTD_DDictHashSet,
@@ -6820,33 +6829,48 @@ pub fn ZSTD_DCtx_loadDictionary_byReference(dctx: &mut ZSTD_DCtx, dict: &[u8]) -
 
 /// Port of `ZSTD_DCtx_refDDict` (`zstd_decompress.c:1780`). References
 /// `ddict` for every following frame (a shared handle, no copy) and, with
-/// `ZSTD_d_refMultipleDDicts`, registers it for selection by dictID.
+/// `ZSTD_d_refMultipleDDicts`, registers it for selection by dictID. The
+/// table of registered DDicts is freed by `ZSTD_DCtx_reset()` with
+/// `ZSTD_reset_parameters` or `ZSTD_reset_session_and_parameters`.
 pub fn ZSTD_DCtx_refDDict(
     dctx: &mut ZSTD_DCtx,
     ddict: &crate::decompress::zstd_ddict::ZSTD_DDict,
+) -> usize {
+    ZSTD_DCtx_refDDict_internal(dctx, Some(ddict))
+}
+
+/// Rust: `ZSTD_DCtx_refDDict` with upstream's NULL (`None`), which clears
+/// the dictionary and frees the DDict hash set.
+pub(crate) fn ZSTD_DCtx_refDDict_internal(
+    dctx: &mut ZSTD_DCtx,
+    ddict: Option<&crate::decompress::zstd_ddict::ZSTD_DDict>,
 ) -> usize {
     // Upstream (zstd_decompress.c:1782) gates on `streamStage == zdss_init`.
     if !dctx_is_in_init_stage(dctx) {
         return ERROR(ErrorCode::StageWrong);
     }
     ZSTD_clearDict(dctx);
-    dctx.ddict = Some(ddict.clone());
-    dctx.dictUses = ZSTD_dictUses_e::ZSTD_use_indefinitely;
-    if dctx.refMultipleDDicts
-        == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
-    {
-        let customMem = dctx.customMem;
-        if dctx.ddictSet.is_none() {
-            let Some(set) = ZSTD_createDDictHashSet(customMem) else {
-                return ERROR(ErrorCode::MemoryAllocation);
-            };
-            dctx.ddictSet = Some(set);
+    if let Some(ddict) = ddict {
+        dctx.ddict = Some(ddict.clone());
+        dctx.dictUses = ZSTD_dictUses_e::ZSTD_use_indefinitely;
+        if dctx.refMultipleDDicts
+            == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+        {
+            let customMem = dctx.customMem;
+            if dctx.ddictSet.is_none() {
+                let Some(set) = ZSTD_createDDictHashSet(customMem) else {
+                    return ERROR(ErrorCode::MemoryAllocation);
+                };
+                dctx.ddictSet = Some(set);
+            }
+            let set = dctx.ddictSet.as_mut().unwrap();
+            let rc = ZSTD_DDictHashSet_addDDict(set, ddict, customMem);
+            if crate::common::error::ERR_isError(rc) {
+                return rc;
+            }
         }
-        let set = dctx.ddictSet.as_mut().unwrap();
-        let rc = ZSTD_DDictHashSet_addDDict(set, ddict, customMem);
-        if crate::common::error::ERR_isError(rc) {
-            return rc;
-        }
+    } else if let Some(set) = dctx.ddictSet.take() {
+        ZSTD_freeDDictHashSet(set, dctx.customMem);
     }
     0
 }
@@ -7046,6 +7070,9 @@ pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usi
         // `dictID`, `ddict_rep`, and `dictUses` that a direct
         // field-by-field reset would miss.
         ZSTD_clearDict(dctx);
+        if let Some(set) = dctx.ddictSet.take() {
+            ZSTD_freeDDictHashSet(set, dctx.customMem);
+        }
         ZSTD_DCtx_resetParameters(dctx);
     }
     if clear_session {

@@ -146,6 +146,16 @@ pub fn POOL_create_advanced(
     Some(ctx)
 }
 
+/// Rust-only helper: upstream's `ZSTD_threadPool*` comparison. Two
+/// handles are the same pool when they share its state.
+pub(crate) fn POOL_isSame(a: Option<&POOL_ctx>, b: Option<&POOL_ctx>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.shared, &b.shared),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Port of `POOL_free`.
 pub fn POOL_free(ctx: Option<Box<POOL_ctx>>) {
     drop(ctx);

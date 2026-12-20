@@ -762,6 +762,49 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
 
+    /// S15 (upstream `81c441487`): `ZSTD_DCtx_refDDict(dctx, NULL)` and a
+    /// parameter reset free the DDict hash set, so no DDict referenced
+    /// before is selected (or kept alive) afterwards.
+    #[test]
+    fn S15_refDDict_null_and_parameter_reset_drop_ddict_hash_set() {
+        use crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e;
+        use crate::decompress::zstd_decompress::{
+            ZSTD_DCtx_refDDict, ZSTD_DCtx_refDDict_internal, ZSTD_DCtx_reset,
+            ZSTD_DCtx_setParameter, ZSTD_DResetDirective, ZSTD_createDCtx, ZSTD_dParameter,
+        };
+
+        let content = b"prepared huffman table ".repeat(2);
+        for reset in [
+            None,
+            Some(ZSTD_DResetDirective::ZSTD_reset_parameters),
+            Some(ZSTD_DResetDirective::ZSTD_reset_session_and_parameters),
+        ] {
+            let ddict = ZSTD_createDDict(&build_minimal_zstd_dict(1234, &content)).unwrap();
+            let weak = std::sync::Arc::downgrade(&ddict.0);
+            let mut dctx = ZSTD_createDCtx();
+            let rmd = ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts as i32;
+            assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_refMultipleDDicts, rmd), 0);
+            assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &ddict), 0);
+            assert!(dctx.ddictSet.is_some());
+            match reset {
+                None => assert_eq!(ZSTD_DCtx_refDDict_internal(&mut dctx, None), 0),
+                Some(r) => assert_eq!(ZSTD_DCtx_reset(&mut dctx, r), 0),
+            }
+            assert!(dctx.ddictSet.is_none());
+            assert!(dctx.ddict.is_none());
+            drop(ddict);
+            assert!(weak.upgrade().is_none());
+        }
+
+        // A session-only reset keeps the set.
+        let ddict = ZSTD_createDDict(&build_minimal_zstd_dict(1234, &content)).unwrap();
+        let mut dctx = ZSTD_createDCtx();
+        assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_refMultipleDDicts, 1), 0);
+        assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &ddict), 0);
+        assert_eq!(ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only), 0);
+        assert!(dctx.ddictSet.is_some());
+    }
+
     #[test]
     fn sizeof_ddict_accounts_for_buffer() {
         let ddict = ZSTD_createDDict(b"abcdefghij").expect("ok");

@@ -1200,6 +1200,16 @@ fn resolve_compression_level(level: i32, ultra: bool, display_level: i32) -> i32
         level
     }
 }
+
+/// The memory the xz tool says it needs ("N MiB of memory is required")
+/// after a memory limit error.
+fn xz_memory_needed_mb(message: &str) -> Option<u64> {
+    message
+        .split("xz: ")
+        .find_map(|line| line.split_once(" MiB of memory is required"))
+        .and_then(|(mib, _)| mib.trim().replace(',', "").parse::<u64>().ok())
+}
+
 /// Runs an external (de)compressor over the rest of `input`, streaming
 /// its output into `sink` as it is produced (upstream links the codec
 /// library and streams too), so neither side is held in memory. Returns
@@ -1987,20 +1997,6 @@ fn open_src_file(
     }
 }
 
-/// Where a dangling symlink points (upstream's `open(O_CREAT)` follows it).
-fn dangling_symlink_target(path: &Path) -> Option<PathBuf> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_symlink() || fs::metadata(path).is_ok() {
-        return None;
-    }
-    let target = fs::read_link(path).ok()?;
-    if target.is_absolute() {
-        Some(target)
-    } else {
-        Some(path.parent().unwrap_or(Path::new("")).join(target))
-    }
-}
-
 /// `FIO_openDstFile`. `None` means the file was not opened (message
 /// already printed).
 fn open_dst_file(
@@ -2029,7 +2025,15 @@ fn open_dst_file(
         }
     }
 
-    if fs::metadata(path).is_ok_and(|meta| meta.is_file()) && !prefs.overwrite {
+    let dst_stat = fs::metadata(path).ok();
+    let dst_exists = dst_stat.is_some();
+    // A dangling symbolic link counts as an existing file: writing
+    // through it would create its target.
+    let dst_is_dangling_link =
+        !dst_exists && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if (dst_stat.as_ref().is_some_and(|meta| meta.is_file()) || dst_is_dangling_link)
+        && !prefs.overwrite
+    {
         if g_dl() <= 1 {
             displaylevel!(1, "zstd: {display} already exists; not overwritten  \n");
             return Ok(None);
@@ -2046,19 +2050,32 @@ fn open_dst_file(
             return Ok(None);
         }
     }
+    if dst_is_dangling_link {
+        // Replaced, never written through. An existing regular file is
+        // replaced by renaming the temporary output over it.
+        let _ = fs::remove_file(path);
+    }
 
-    let real_path = dangling_symlink_target(path).unwrap_or_else(|| path.clone());
-    match fs::metadata(&real_path) {
-        Ok(meta) if meta.is_dir() => {
+    match &dst_stat {
+        Some(meta) if meta.is_dir() => {
             displaylevel!(1, "zstd: {display}: Is a directory\n");
             return Ok(None);
         }
-        Ok(meta) if !meta.is_file() => {
-            // Devices and pipes are written in place, without sparse seeks.
-            return match File::options().write(true).open(&real_path) {
+        Some(meta) if !meta.is_file() => {
+            // Devices and pipes are written in place, without truncation
+            // or sparse seeks, and refused if they turned into a regular
+            // file since the stat.
+            let opened = File::options().write(true).open(path).and_then(|file| {
+                if file.metadata().is_ok_and(|meta| meta.is_file()) {
+                    Err(io::Error::from_raw_os_error(17)) // EEXIST
+                } else {
+                    Ok(file)
+                }
+            });
+            return match opened {
                 Ok(file) => Ok(Some(Sink::File(Box::new(OutFile {
                     display,
-                    final_path: real_path,
+                    final_path: path.clone(),
                     tmp_path: None,
                     writer: BufWriter::with_capacity(FILE_OUTPUT_BUFFER_SIZE, file),
                     sparse: false,
@@ -2076,11 +2093,11 @@ fn open_dst_file(
         _ => {}
     }
 
-    let file_name = real_path
+    let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "out".into());
-    let tmp_path = real_path.with_file_name(format!(".{file_name}.zstd-tmp.{}", std::process::id()));
+    let tmp_path = path.with_file_name(format!(".{file_name}.zstd-tmp.{}", std::process::id()));
     let mut options = File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2096,9 +2113,9 @@ fn open_dst_file(
             // permission). Upstream opens the destination itself with
             // O_WRONLY|O_CREAT|O_TRUNC, which still works for an existing
             // writable file: do the same.
-            let in_place = fs::metadata(&real_path)
+            let in_place = fs::metadata(&path)
                 .is_ok_and(|meta| meta.is_file())
-                .then(|| File::options().write(true).truncate(true).open(&real_path).ok())
+                .then(|| File::options().write(true).truncate(true).open(&path).ok())
                 .flatten();
             match in_place {
                 Some(file) => (file, None),
@@ -2111,7 +2128,7 @@ fn open_dst_file(
     };
     Ok(Some(Sink::File(Box::new(OutFile {
         display,
-        final_path: real_path,
+        final_path: path.clone(),
         in_place: tmp_path.is_none(),
         tmp_path,
         writer: BufWriter::with_capacity(FILE_OUTPUT_BUFFER_SIZE, file),
@@ -2759,10 +2776,14 @@ fn decompress_frames(
         } else if (b0 == 0xFD && b1 == 0x37) || (b0 == 0x5D && b1 == 0x00) || magic == 0x184D2204 {
             // xz / lzma / lz4: decoded by the system tool, which consumes
             // the rest of the input.
+            // --memory also limits xz/lzma decoding (upstream passes it to
+            // liblzma, which refuses to allocate more).
+            debug_assert!(prefs.mem_limit > 0);
+            let memlimit = format!("--memlimit-decompress={}", prefs.mem_limit);
             let (tool, args, format): (&str, &[&str], &str) = if b0 == 0xFD {
-                ("xz", &["-dc", "--format=xz"], "xz")
+                ("xz", &["-dc", "--format=xz", &memlimit], "xz")
             } else if b0 == 0x5D {
-                ("xz", &["-dc", "--format=lzma"], "lzma")
+                ("xz", &["-dc", "--format=lzma", &memlimit], "lzma")
             } else {
                 ("lz4", &["-dc"], "lz4")
             };
@@ -2770,6 +2791,28 @@ fn decompress_frames(
             sink.sparse_end()?;
             match result {
                 Ok((_, written)) => file_size += written,
+                Err(err)
+                    if tool == "xz"
+                        && err.contains("Memory usage limit reached")
+                        && xz_memory_needed_mb(&err)
+                            .is_some_and(|mb| mb << 20 > u64::from(prefs.mem_limit)) =>
+                {
+                    // LZMA_MEMLIMIT_ERROR. The xz tool reports the memory
+                    // needed in MiB, rounded up (upstream: lzma_memusage(),
+                    // in bytes). For .xz streams it can report less than
+                    // the limit; that case keeps xz's own message (below).
+                    let mem_mb = xz_memory_needed_mb(&err).unwrap_or(0);
+                    displaylevel!(
+                        1,
+                        "{src} : Memory needed by xz/lzma decoder larger than maximum : {} > {} \n",
+                        mem_mb << 20,
+                        prefs.mem_limit
+                    );
+                    if mem_mb <= u64::from(u32::MAX >> 20) {
+                        displaylevel!(1, "{src} : Use --memory={mem_mb}MB \n");
+                    }
+                    return Ok(1);
+                }
                 Err(err) => {
                     displaylevel!(1, "zstd: {src}: {err} \n");
                     return Ok(1);

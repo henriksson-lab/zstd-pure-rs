@@ -326,10 +326,16 @@ values (error codes included) and output.
   `corruption_detected` (both reject it).
 - Literals that upstream would split between `dst` and its extra buffer
   are staged outside `dst` (soundness, see `ZSTD_allocateLiteralsBuffer`),
-  so upstream's incidental limit on how far such a block may regenerate
-  (relevant only for blocks larger than `blockSizeMax`, e.g. with
-  `ZSTD_d_maxBlockSize`) is not applied; the in-`dst` placements, including
-  copied raw literals, keep it.
+  so upstream's limit on how far such a block may regenerate is not
+  applied: since upstream `75aeac489` (S13) `ZSTD_execSequenceEndSplitLitBuffer`
+  rejects a sequence whose output runs past the end of the literals it
+  consumes (`dstSize_tooSmall`), and the port decodes such a block
+  correctly. Only the block API (`ZSTD_decompressBlock`) can see this: the
+  frame decoders (one-shot since S13, and streaming) reject any block that
+  decodes to more than `blockSizeMax`, and valid blocks stay far enough
+  behind the literals. The in-`dst` placements, including copied raw
+  literals, keep upstream's limit. (S13's `ZSTD_safecopyDstBeforeSrc`
+  wildcopy fix has no Rust counterpart: the port copies byte by byte.)
 - Offsets beyond the frame's window (only in invalid frames, e.g. a
   corrupted window descriptor, or a single-segment content size smaller
   than the content): upstream does not check them against the window and

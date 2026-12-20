@@ -896,6 +896,17 @@ pub fn ZSTDMT_waitForAllJobsCompleted(mtctx: &mut ZSTDMT_CCtx) {
     mtctx.doneJobID = mtctx.nextJobID;
 }
 
+/// Port of `ZSTDMT_waitForPendingJobs`. Waits for the jobs of an
+/// unfinished frame, then releases their resources. Does nothing if the
+/// last frame was completed.
+pub fn ZSTDMT_waitForPendingJobs(mtctx: &mut ZSTDMT_CCtx) {
+    if mtctx.allJobsCompleted == 0 {
+        // previous compression not correctly finished
+        ZSTDMT_waitForAllJobsCompleted(mtctx);
+        ZSTDMT_releaseAllJobResources(mtctx); // Will set allJobsCompleted to 1
+    }
+}
+
 /// Port of the MT thread-pool attachment path. Binds an
 /// shared `POOL_ctx` to the MT context, freeing any
 /// previously-owned pool. Passing `None` falls back to lazily creating
@@ -1266,7 +1277,9 @@ fn ZSTDMT_tryJoinFinishedJob(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
 pub fn ZSTDMT_resize(mtctx: &mut ZSTDMT_CCtx, nbWorkers: u32) -> usize {
     use crate::common::error::{ErrorCode, ERROR};
 
-    if let Some(pool) = mtctx.threadPool.as_deref().or(mtctx.threadPoolRef.as_ref()) {
+    // A pool provided by the application (`threadPoolRef`, or a Rayon
+    // pool) keeps its size; only the context's own pool is resized.
+    if let Some(pool) = mtctx.threadPool.as_deref() {
         if POOL_resize(pool, nbWorkers as usize) != 0 {
             return ERROR(ErrorCode::MemoryAllocation);
         }
@@ -1806,6 +1819,9 @@ pub fn ZSTDMT_initCStream_internal(
         );
     }
     debug_assert!(dict.is_empty() || cdict.is_none()); // either dict or cdict, not both
+
+    // init
+    ZSTDMT_waitForPendingJobs(mtctx); // before resizing the pools they use
     if params.nbWorkers != mtctx.params.nbWorkers {
         let resize_error = ZSTDMT_resize(mtctx, params.nbWorkers as u32);
         if ERR_isError(resize_error) {
@@ -1821,7 +1837,6 @@ pub fn ZSTDMT_initCStream_internal(
     if params.jobSize != 0 {
         params.jobSize = params.jobSize.clamp(ZSTDMT_JOBSIZE_MIN, ZSTDMT_JOBSIZE_MAX);
     }
-    ZSTDMT_releaseAllJobResources(mtctx);
     mtctx.params = params;
     mtctx.frameContentSize = pledgedSrcSize;
     mtctx.targetPrefixSize = ZSTDMT_computeOverlapSize(&mtctx.params);
@@ -2158,13 +2173,14 @@ pub fn ZSTDMT_freeCCtx(mtctx: Option<Box<ZSTDMT_CCtx>>) -> usize {
     let Some(mut mtctx) = mtctx else {
         return 0;
     };
-    ZSTDMT_releaseAllJobResources(&mut mtctx);
+    ZSTDMT_waitForPendingJobs(&mut mtctx); // a shared pool is not stopped below
+    POOL_free(mtctx.threadPool.take()); // stop and free worker threads (own pool only)
+    ZSTDMT_releaseAllJobResources(&mut mtctx); // release job resources into pools first
     let nbJobs = mtctx.jobIDMask + 1;
     ZSTDMT_freeJobsTable(&mut mtctx.jobs, nbJobs, mtctx.cMem);
     ZSTDMT_freeBufferPool(mtctx.bufPool.take());
     ZSTDMT_freeCCtxPool(mtctx.cctxPool.take());
     ZSTDMT_freeSeqPool(mtctx.seqPool.take());
-    POOL_free(mtctx.threadPool.take());
     mtctx.threadPoolRef = None;
     mtctx.rayonThreadPoolRef = None;
     ZSTDMT_serialState_free(&mut mtctx.serial);
@@ -2794,7 +2810,8 @@ mod tests {
     }
 
     #[test]
-    fn zstdmt_worker_count_change_resizes_attached_native_pool() {
+    fn zstdmt_worker_count_change_keeps_attached_native_pool_size() {
+        // Upstream `31db1af29` (S17): a provided pool keeps its size.
         let pool = ZSTD_createThreadPool(1).unwrap();
         let mut mt = ZSTDMT_createCCtx_advanced_internal(
             1, ZSTD_customMem::default(), Some(&pool), None,
@@ -2806,7 +2823,7 @@ mod tests {
         assert_eq!(ZSTDMT_initCStream_internal(
             &mut mt, &[], ZSTD_dictContentType_e::ZSTD_dct_auto, None, params, 0,
         ), 0);
-        assert!(POOL_sizeof(&pool) > original_size);
+        assert_eq!(POOL_sizeof(&pool), original_size);
         assert_eq!(mt.params.nbWorkers, 3);
     }
 
@@ -3421,5 +3438,48 @@ mod tests {
         let sync = findSynchronizationPoint(&mt, &[next_byte, b'd', b'e'], 0);
         assert_eq!(sync.toLoad, 1);
         assert_eq!(sync.flush, 1);
+    }
+
+    /// S17 (upstream `a2026f948`, `31db1af29`, fuzzer.c "thread pool test :
+    /// change the pool and nbWorkers of a context"): after
+    /// `ZSTD_CCtx_refThreadPool()` the next frames run on the new pool (the
+    /// MT context is recreated), and nbWorkers does not resize a pool the
+    /// application provided.
+    #[test]
+    fn S17_refThreadPool_rebinds_and_does_not_resize_shared_pool() {
+        use crate::common::pool::{POOL_isSame, POOL_sizeof, ZSTD_freeThreadPool};
+        use crate::compress::zstd_compress::{
+            ZSTD_CCtx_refThreadPool, ZSTD_CCtx_setParameter, ZSTD_cParameter, ZSTD_compress2,
+            ZSTD_compressBound, ZSTD_createCCtx,
+        };
+
+        let src: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
+        let mut dst = vec![0u8; ZSTD_compressBound(src.len())];
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        let pool1 = ZSTD_createThreadPool(1).unwrap();
+        let pool2 = ZSTD_createThreadPool(1).unwrap();
+        let ok = |r: usize| !crate::common::error::ERR_isError(r);
+        assert!(ok(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_nbWorkers, 2)));
+        assert!(ok(ZSTD_CCtx_refThreadPool(&mut cctx, Some(&pool1))));
+        assert!(ok(ZSTD_compress2(&mut cctx, &mut dst, &src)));
+        let mt = cctx.mtctx.as_ref().unwrap();
+        assert!(POOL_isSame(mt.threadPoolRef.as_ref(), Some(&pool1)));
+        // the next frames must use pool2, then an internal pool
+        assert!(ok(ZSTD_CCtx_refThreadPool(&mut cctx, Some(&pool2))));
+        assert!(cctx.mtctx.is_none());
+        ZSTD_freeThreadPool(Some(pool1));
+        assert!(ok(ZSTD_compress2(&mut cctx, &mut dst, &src)));
+        let mt = cctx.mtctx.as_ref().unwrap();
+        assert!(POOL_isSame(mt.threadPoolRef.as_ref(), Some(&pool2)));
+        let pool2Size = POOL_sizeof(&pool2);
+        // the context must not resize a pool it shares
+        assert!(ok(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_nbWorkers, 4)));
+        assert!(ok(ZSTD_compress2(&mut cctx, &mut dst, &src)));
+        assert_eq!(POOL_sizeof(&pool2), pool2Size);
+        assert!(ok(ZSTD_CCtx_refThreadPool(&mut cctx, None)));
+        ZSTD_freeThreadPool(Some(pool2));
+        assert!(ok(ZSTD_compress2(&mut cctx, &mut dst, &src)));
+        let mt = cctx.mtctx.as_ref().unwrap();
+        assert!(mt.threadPoolRef.is_none() && mt.threadPool.is_some());
     }
 }

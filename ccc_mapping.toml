@@ -1211,6 +1211,16 @@ other = "ZSTD_DCtx_refDDict"
 other_path = "zstd/lib/decompress/zstd_decompress.c"
 
 [[entries]]
+rust  = "ZSTD_freeDDictHashSet"
+other = "ZSTD_freeDDictHashSet"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
+rust  = "ZSTDMT_waitForPendingJobs"
+other = "ZSTDMT_waitForPendingJobs"
+other_path = "zstd/lib/compress/zstdmt_compress.c"
+
+[[entries]]
 rust  = "ZSTD_DCtx_refPrefix"
 other = "ZSTD_DCtx_refPrefix"
 other_path = "zstd/lib/decompress/zstd_decompress.c"

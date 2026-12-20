@@ -1535,6 +1535,13 @@ pub fn ZSTD_CCtx_reset(cctx: &mut ZSTD_CCtx, reset: ZSTD_ResetDirective) -> usiz
     if reset == ZSTD_ResetDirective::ZSTD_reset_session_only
         || reset == ZSTD_ResetDirective::ZSTD_reset_session_and_parameters
     {
+        #[cfg(feature = "mt")]
+        {
+            // jobs of an abandoned frame may still reference the dictionary
+            if let Some(mtctx) = cctx.mtctx.as_mut() {
+                crate::compress::zstdmt_compress::ZSTDMT_waitForPendingJobs(mtctx);
+            }
+        }
         cctx.streamStage = ZSTD_cStreamStage::zcss_init;
         cctx.pledgedSrcSizePlusOne = 0;
         // Rust: input a stable-buffer stream reported consumed without
@@ -5160,6 +5167,8 @@ pub fn ZSTD_loadCEntropy(
 
 /// Port of `ZSTD_CCtx_refThreadPool`. Wires an external thread pool
 /// into the compressor. The context retains shared ownership of the workers.
+/// `ZSTD_c_nbWorkers` does not change the number of threads of such a pool,
+/// and after a change of pool the context no longer uses its previous one.
 #[cfg(feature = "std")]
 #[inline]
 pub fn ZSTD_CCtx_refThreadPool(
@@ -5174,14 +5183,22 @@ pub fn ZSTD_CCtx_refThreadPool(
     if !cctx_is_in_init_stage(cctx) {
         return ERROR(ErrorCode::StageWrong);
     }
-    cctx.threadPoolRef = pool.cloned();
     #[cfg(feature = "mt")]
     {
-        cctx.rayonThreadPoolRef = None;
-        if let Some(mtctx) = cctx.mtctx.as_mut() {
-            crate::compress::zstdmt_compress::ZSTDMT_setThreadPool(mtctx, pool);
+        // Rust: a Rayon pool counts as the previous pool too.
+        if !crate::common::pool::POOL_isSame(pool, cctx.threadPoolRef.as_ref())
+            || cctx.rayonThreadPoolRef.is_some()
+        {
+            // The MT context, created by the first multi-threaded frame and
+            // then reused, runs its jobs on the pool it was created with:
+            // without this, the next frames would still use the previous
+            // pool. No job is running: the stage is zcss_init, and
+            // ZSTDMT_freeCCtx() waits for pending jobs.
+            crate::compress::zstdmt_compress::ZSTDMT_freeCCtx(cctx.mtctx.take());
         }
+        cctx.rayonThreadPoolRef = None;
     }
+    cctx.threadPoolRef = pool.cloned();
     cctx.mtctxSizeHint = pool.map_or(0, crate::common::pool::POOL_sizeof);
     0
 }
@@ -9196,11 +9213,12 @@ pub fn ZSTD_isUpdateAuthorized(param: ZSTD_cParameter) -> bool {
 
 /// Port of `ZSTD_freeCCtxContent` (`zstd_compress.c:178`).
 pub fn ZSTD_freeCCtxContent(cctx: &mut ZSTD_CCtx) {
-    ZSTD_clearAllDicts(cctx);
     #[cfg(feature = "mt")]
     {
-        cctx.mtctx = None;
+        // pending jobs may use the dictionary
+        crate::compress::zstdmt_compress::ZSTDMT_freeCCtx(cctx.mtctx.take());
     }
+    ZSTD_clearAllDicts(cctx);
     // ZSTD_cwksp_free
     cctx.ms = None;
     cctx.seqStore = None;

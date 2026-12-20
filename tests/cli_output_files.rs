@@ -71,6 +71,29 @@ fn forced_output_replaces_symlink_instead_of_writing_through_it() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// S14 (upstream `cec5da450`, playTests.sh): output is never written
+/// through a dangling symbolic link. Without `-f` the link counts as an
+/// existing file; `-f` replaces the link; existing non-regular files are
+/// still opened.
+#[test]
+#[allow(non_snake_case)]
+fn S14_output_is_not_written_through_dangling_symlink() {
+    let dir = temp_dir("dangling");
+    fs::write(dir.join("hello.tmp"), b"hello world\n").unwrap();
+    assert_ok(&run(&["-q", "--rm", "hello.tmp"], &dir, b""), "compress");
+    symlink("tmpLinkTarget", dir.join("hello.tmp")).unwrap();
+    let out = run(&["-q", "-d", "hello.tmp.zst"], &dir, b"");
+    assert!(!out.status.success(), "output should not be written through a dangling link");
+    assert!(!dir.join("tmpLinkTarget").exists(), "link target should not have been created");
+    assert_ok(&run(&["-q", "-d", "-f", "hello.tmp.zst"], &dir, b""), "-d -f");
+    let meta = fs::symlink_metadata(dir.join("hello.tmp")).unwrap();
+    assert!(meta.file_type().is_file(), "--force replaces the link");
+    assert_eq!(fs::read(dir.join("hello.tmp")).unwrap(), b"hello world\n");
+    assert!(!dir.join("tmpLinkTarget").exists());
+    assert_ok(&run(&["-q", "-d", "hello.tmp.zst", "-o", "/dev/null"], &dir, b""), "/dev/null");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Upstream only asks before replacing regular files and writes devices
 /// in place: `-o /dev/null` works with and without `-f`.
 #[test]

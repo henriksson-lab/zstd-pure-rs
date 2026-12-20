@@ -113,11 +113,11 @@ pub fn ZSTD_compressRleLiteralsBlock(dst: &mut [u8], src: &[u8]) -> usize {
         "ZSTD_compressRleLiteralsBlock requires all bytes identical"
     );
     let flSize: usize = 1 + ((srcSize > 31) as usize) + ((srcSize > 4095) as usize);
-    debug_assert!(
-        dst.len() >= 4,
-        "ZSTD_compressRleLiteralsBlock requires dstCapacity >= 4"
-    );
-    if dst.len() < 4 {
+    // Upstream asserts `dstCapacity >= 4`, but the superblock encoder can
+    // pass less (a sub-block with 3 bytes left after its header); release
+    // builds then write `flSize + 1` bytes. Rust writes the same when they
+    // fit and reports `dstSize_tooSmall` otherwise.
+    if dst.len() < flSize + 1 {
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
     match flSize {
@@ -632,15 +632,15 @@ mod tests {
         assert_eq!(table, original);
     }
 
-    #[cfg_attr(debug_assertions, should_panic(expected = "dstCapacity >= 4"))]
     #[test]
-    fn rle_literals_requires_upstream_minimum_capacity() {
-        let src = [b'A'; 20];
+    fn rle_literals_write_when_header_and_byte_fit() {
+        // Upstream writes `flSize + 1` bytes whatever `dstCapacity` is.
         let mut dst = [0u8; 2];
-        let written = ZSTD_compressRleLiteralsBlock(&mut dst, &src);
-        if !cfg!(debug_assertions) {
-            assert!(crate::common::error::ERR_isError(written));
-        }
+        assert_eq!(ZSTD_compressRleLiteralsBlock(&mut dst, &[b'A'; 20]), 2);
+        assert_eq!(dst, [(SymbolEncodingType_e::set_rle as u8) + (20 << 3), b'A']);
+        let mut dst = [0u8; 3];
+        let written = ZSTD_compressRleLiteralsBlock(&mut dst, &[b'A'; 4096]);
+        assert!(crate::common::error::ERR_isError(written));
     }
 
     #[test]

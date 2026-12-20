@@ -117,3 +117,47 @@ fn superblock_packs_long_external_offset() {
     assert_eq!(n, 526, "{}", ZSTD_getErrorName(n));
     assert_eq!(&dst[n - 11..n], &[190, 2, 1, 0, 228, 0, 0, 0, 116, 143, 2]);
 }
+
+/// Superblock literals of one repeated byte (`set_rle`) into a sub-block
+/// with fewer than 4 bytes left: a debug assertion in
+/// `ZSTD_compressRleLiteralsBlock` fired before its `dstSize_tooSmall`
+/// return. Results (sizes and errors) are upstream's.
+#[test]
+fn superblock_rle_literals_tiny_dst() {
+    // Block 1: noise, all literals (a raw block, which leaves no slack in
+    // `dst`). Block 2: one literal 'z' and a 10-byte match per 11 bytes,
+    // so its literals are one repeated byte. Offsets are not validated
+    // (the encoder does not read the match).
+    fn producer(_: usize, out: &mut [ZSTD_Sequence], src: &[u8], _: &[u8], _: i32, _: usize) -> usize {
+        let mut n = 0;
+        if src[0] == b'z' {
+            n = src.len() / 11;
+            for seq in &mut out[..n] {
+                *seq = ZSTD_Sequence { offset: 7, litLength: 1, matchLength: 10, rep: 0 };
+            }
+        }
+        out[n] = ZSTD_Sequence { offset: 0, litLength: (src.len() - 11 * n) as u32, matchLength: 0, rep: 0 };
+        n + 1
+    }
+    let mut src: Vec<u8> = (0..1024u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    for i in 0..93 {
+        src.push(b'z');
+        src.extend(data(10, i));
+    }
+    src.push(b'z');
+    assert_eq!(src.len(), 2048);
+    let mut results = Vec::new();
+    let mut dst = vec![0u8; 1100];
+    for cap in 1030..1100 {
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        ZSTD_registerSequenceProducer(&mut cctx, 0, Some(producer));
+        set(&mut cctx, ZSTD_cParameter::ZSTD_c_targetCBlockSize, 1340);
+        set(&mut cctx, ZSTD_cParameter::ZSTD_c_maxBlockSize, 1024);
+        let r = ZSTD_compress2(&mut cctx, &mut dst[..cap], &src) as isize as i64;
+        if results.last().is_none_or(|&(_, last)| last != r) {
+            results.push((cap, r));
+        }
+    }
+    // Upstream: dstSize_tooSmall (-70) until the frame fits.
+    assert_eq!(results, [(1030, -70), (1089, 1080)]);
+}

@@ -284,24 +284,10 @@ pub fn ZSTD_ldm_adjustParameters(params: &mut ldmParams_t, cParams: &ZSTD_compre
 
 /// Port of `ZSTD_ldm_getTableSize`. Returns the total number of bytes
 /// required for the LDM state's hash + bucket tables (0 when LDM is
-/// disabled).
-///
-#[inline]
-fn ZSTD_ldm_cwksp_alloc_size(size: usize) -> usize {
-    if size == 0 {
-        0
-    } else {
-        crate::compress::zstd_cwksp::ZSTD_cwksp_align(
-            size,
-            crate::compress::zstd_cwksp::ZSTD_CWKSP_ALIGNMENT_BYTES,
-        )
-    }
-}
-
-/// Rust signature note: upstream sizes each table allocation through
-/// `ZSTD_cwksp_alloc_size`; mirror that per-allocation workspace
-/// rounding before summing the tables.
+/// disabled). Each table is sized through `ZSTD_cwksp_alloc_size`, which
+/// does not round (it adds red zones only in ASAN builds).
 pub fn ZSTD_ldm_getTableSize(params: ldmParams_t) -> usize {
+    use crate::compress::zstd_cwksp::ZSTD_cwksp_alloc_size;
     if params.enableLdm != ZSTD_ParamSwitch_e::ZSTD_ps_enable {
         return 0;
     }
@@ -313,8 +299,7 @@ pub fn ZSTD_ldm_getTableSize(params: ldmParams_t) -> usize {
     let Some(entries_size) = ldmHSize.checked_mul(core::mem::size_of::<ldmEntry_t>()) else {
         return ERROR(ErrorCode::MemoryAllocation);
     };
-    match ZSTD_ldm_cwksp_alloc_size(ldmBucketSize)
-        .checked_add(ZSTD_ldm_cwksp_alloc_size(entries_size))
+    match ZSTD_cwksp_alloc_size(ldmBucketSize).checked_add(ZSTD_cwksp_alloc_size(entries_size))
     {
         Some(size) if !ERR_isError(size) => size,
         _ => ERROR(ErrorCode::MemoryAllocation),
@@ -1297,7 +1282,7 @@ mod tests {
     }
 
     #[test]
-    fn get_table_size_rounds_each_workspace_allocation() {
+    fn get_table_size_does_not_round_workspace_allocations() {
         let lp = ldmParams_t {
             enableLdm: ZSTD_ParamSwitch_e::ZSTD_ps_enable,
             hashLog: 6,
@@ -1307,11 +1292,9 @@ mod tests {
         let raw_bucket = 1usize << (lp.hashLog - lp.bucketSizeLog);
         let raw_hash = (1usize << lp.hashLog) * core::mem::size_of::<ldmEntry_t>();
         assert_eq!(raw_bucket, 4);
-        assert_eq!(
-            ZSTD_ldm_getTableSize(lp),
-            ZSTD_ldm_cwksp_alloc_size(raw_bucket) + ZSTD_ldm_cwksp_alloc_size(raw_hash)
-        );
-        assert_eq!(ZSTD_ldm_getTableSize(lp), 64 + 512);
+        // Upstream: `ZSTD_cwksp_alloc_size(size) == size` outside ASAN.
+        assert_eq!(ZSTD_ldm_getTableSize(lp), raw_bucket + raw_hash);
+        assert_eq!(ZSTD_ldm_getTableSize(lp), 4 + 512);
     }
 
     #[test]

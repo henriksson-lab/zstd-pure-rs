@@ -362,6 +362,13 @@ values (error codes included) and output.
   exceeds the pledge or a completed frame has received fewer bytes than
   pledged. Upstream can report success when those frames span several jobs,
   leaving the wrong pledged size in the frame header.
+- On 32-bit targets the superblock encoder (`ZSTD_c_targetCBlockSize`)
+  chooses the long-offset bit packing from the offset codes it emits, as
+  the regular block encoder does (`ZSTD_seqToCodes`). Upstream's superblock
+  decides from `windowLog > 25`, so an offset needing 25 or more extra bits
+  under a smaller window (a large dictionary, or unvalidated external
+  sequences) overflows its 32-bit bit container and the frame is corrupt.
+  64-bit output is unchanged.
 - Shared with upstream (same bytes, wrong result): after
   `ZSTD_compressBegin_usingCDict` with an attached dictionary, a first
   `ZSTD_compressBlock` of 1-7 bytes (stored, not compressed) followed by

@@ -161,3 +161,47 @@ fn superblock_rle_literals_tiny_dst() {
     // Upstream: dstSize_tooSmall (-70) until the frame fits.
     assert_eq!(results, [(1030, -70), (1089, 1080)]);
 }
+
+fn fnv(p: &[u8]) -> u64 {
+    p.iter().fold(1469598103934665603u64, |h, &b| (h ^ b as u64).wrapping_mul(1099511628211))
+}
+
+/// External sequences with offsets needing 25..=31 extra bits (the long
+/// offset path on 32-bit targets). Hashes are upstream's (64-bit).
+#[test]
+fn sequences_long_offsets_match_upstream() {
+    let src = data(400, 11);
+    let seq = |offset, litLength, matchLength| ZSTD_Sequence { offset, litLength, matchLength, rep: 0 };
+    let seqs = [seq(0xFFFF_FFFC, 100, 20), seq(1 << 26, 70, 9), seq((1 << 25) - 3, 63, 30), seq(5, 1, 7), seq(0, 100, 0)];
+    for (level, size, hash) in [(1, 238, 0x7310efff5acd93d3u64), (10, 238, 0x7310efff5acd93d3), (19, 237, 0xc06925d9a97d95b1)] {
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        set(&mut cctx, ZSTD_cParameter::ZSTD_c_blockDelimiters, 1);
+        set(&mut cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, level);
+        let mut dst = [0u8; 1024];
+        let n = ZSTD_compressSequences(&mut cctx, &mut dst, &seqs, &src);
+        assert_eq!(n, size, "level {level}: {}", ZSTD_getErrorName(n));
+        assert_eq!(fnv(&dst[..n]), hash, "level {level}");
+    }
+}
+
+#[cfg(feature = "mt")]
+#[test]
+fn mt_compress2_small_dst() {
+    let src = data(1 << 21, 4);
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    set(&mut cctx, ZSTD_cParameter::ZSTD_c_nbWorkers, 2);
+    set(&mut cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, 1);
+    let mut full = vec![0u8; ZSTD_compressBound(src.len())];
+    let n = ZSTD_compress2(&mut cctx, &mut full, &src);
+    assert!(!ZSTD_isError(n));
+    for cap in [0, 1, 17, 18, 100, 4000, n / 2, n - 1, n] {
+        let mut dst = vec![0u8; cap];
+        let r = ZSTD_compress2(&mut cctx, &mut dst, &src);
+        // Upstream: dstSize_tooSmall below the frame size.
+        if cap < n {
+            assert_eq!(ZSTD_getErrorCode(r), zstd_pure_rs::ErrorCode::DstSizeTooSmall, "cap {cap}");
+        } else {
+            assert_eq!(r, n);
+        }
+    }
+}

@@ -158,8 +158,10 @@ fn superblock_rle_literals_tiny_dst() {
             results.push((cap, r));
         }
     }
-    // Upstream: dstSize_tooSmall (-70) until the frame fits.
-    assert_eq!(results, [(1030, -70), (1089, 1080)]);
+    // Upstream: dstSize_tooSmall (-70) until the frame fits; the bit
+    // streams need `sizeof(size_t)` bytes of slack (1089 on 64-bit).
+    let fits = 1081 + core::mem::size_of::<usize>();
+    assert_eq!(results, [(1030, -70), (fits, 1080)]);
 }
 
 fn fnv(p: &[u8]) -> u64 {

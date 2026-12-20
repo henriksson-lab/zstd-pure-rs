@@ -63,8 +63,7 @@ fn ZSTD_prefetchL2<T>(ptr: *const T) {
 /// addresses are fine for a hint, the CPU just ignores them).
 #[inline(always)]
 pub fn prefetchSliceByte(slice: &[u8], off: usize) {
-    let base = slice.as_ptr() as usize;
-    ZSTD_prefetchL1(base.wrapping_add(off) as *const u8);
+    ZSTD_prefetchL1(slice.as_ptr().wrapping_add(off));
 }
 
 pub const WILDCOPY_OVERLENGTH: usize = 32;

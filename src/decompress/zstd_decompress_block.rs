@@ -19,6 +19,7 @@
 
 use crate::common::error::{ErrorCode, ERROR};
 use crate::common::mem::{MEM_readLE16, MEM_readLE24, MEM_readLE32};
+use crate::common::try_filled_vec;
 use crate::decompress::huf_decompress::{
     HUF_DTable, HUF_decompress1X1_DCtx_wksp, HUF_decompress1X_usingDTable,
     HUF_decompress4X_hufOnly_wksp, HUF_decompress4X_usingDTable, HUF_flags_bmi2,
@@ -1372,6 +1373,9 @@ pub const MIN_LITERALS_FOR_4_STREAMS: usize = 6;
 pub struct ZSTD_DCtx {
     /// Huffman decoding table, sized for `HUF_TABLELOG_MAX`.
     pub(crate) hufTable: Vec<HUF_DTable>,
+    /// Prepared dictionary supplying the active Huffman table until a
+    /// block successfully replaces it.
+    pub(crate) hufDict: Option<crate::decompress::zstd_ddict::ZSTD_DDict>,
     /// Scratch space for `HUF_read*DTable*_wksp`.
     pub(crate) workspace: Vec<u32>,
     /// Literal-buffer scratch; owned when `litBufferLocation ==
@@ -1559,8 +1563,8 @@ pub struct ZSTD_DCtx {
 
 /// Rust-only helper: build the canonical default LL FSE decode table
 /// from the upstream-spec `LL_defaultNorm` / `LL_defaultNormLog`.
-fn build_default_ll_dtable_fresh() -> Vec<ZSTD_seqSymbol> {
-    let mut t = vec![ZSTD_seqSymbol::default(); SEQSYMBOL_TABLE_SIZE(LLFSELog)];
+fn build_default_ll_dtable_fresh() -> [ZSTD_seqSymbol; SEQSYMBOL_TABLE_SIZE(LLFSELog)] {
+    let mut t = [ZSTD_seqSymbol::default(); SEQSYMBOL_TABLE_SIZE(LLFSELog)];
     ZSTD_buildFSETable(
         &mut t,
         &LL_defaultNorm,
@@ -1573,8 +1577,8 @@ fn build_default_ll_dtable_fresh() -> Vec<ZSTD_seqSymbol> {
 }
 
 /// Rust-only helper: build the canonical default OF FSE decode table.
-fn build_default_of_dtable_fresh() -> Vec<ZSTD_seqSymbol> {
-    let mut t = vec![ZSTD_seqSymbol::default(); SEQSYMBOL_TABLE_SIZE(OffFSELog)];
+fn build_default_of_dtable_fresh() -> [ZSTD_seqSymbol; SEQSYMBOL_TABLE_SIZE(OffFSELog)] {
+    let mut t = [ZSTD_seqSymbol::default(); SEQSYMBOL_TABLE_SIZE(OffFSELog)];
     ZSTD_buildFSETable(
         &mut t,
         &OF_defaultNorm,
@@ -1587,8 +1591,8 @@ fn build_default_of_dtable_fresh() -> Vec<ZSTD_seqSymbol> {
 }
 
 /// Rust-only helper: build the canonical default ML FSE decode table.
-fn build_default_ml_dtable_fresh() -> Vec<ZSTD_seqSymbol> {
-    let mut t = vec![ZSTD_seqSymbol::default(); SEQSYMBOL_TABLE_SIZE(MLFSELog)];
+fn build_default_ml_dtable_fresh() -> [ZSTD_seqSymbol; SEQSYMBOL_TABLE_SIZE(MLFSELog)] {
+    let mut t = [ZSTD_seqSymbol::default(); SEQSYMBOL_TABLE_SIZE(MLFSELog)];
     ZSTD_buildFSETable(
         &mut t,
         &ML_defaultNorm,
@@ -1602,48 +1606,59 @@ fn build_default_ml_dtable_fresh() -> Vec<ZSTD_seqSymbol> {
 
 /// Rust-only helper: cached canonical LL decode table, built lazily.
 pub(crate) fn default_ll_dtable() -> &'static [ZSTD_seqSymbol] {
-    static TABLE: std::sync::OnceLock<Vec<ZSTD_seqSymbol>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(build_default_ll_dtable_fresh).as_slice()
+    static TABLE: std::sync::OnceLock<[ZSTD_seqSymbol; SEQSYMBOL_TABLE_SIZE(LLFSELog)]> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(build_default_ll_dtable_fresh)
 }
 
 /// Rust-only helper: cached canonical OF decode table, built lazily.
 pub(crate) fn default_of_dtable() -> &'static [ZSTD_seqSymbol] {
-    static TABLE: std::sync::OnceLock<Vec<ZSTD_seqSymbol>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(build_default_of_dtable_fresh).as_slice()
+    static TABLE: std::sync::OnceLock<[ZSTD_seqSymbol; SEQSYMBOL_TABLE_SIZE(OffFSELog)]> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(build_default_of_dtable_fresh)
 }
 
 /// Rust-only helper: cached canonical ML decode table, built lazily.
 pub(crate) fn default_ml_dtable() -> &'static [ZSTD_seqSymbol] {
-    static TABLE: std::sync::OnceLock<Vec<ZSTD_seqSymbol>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(build_default_ml_dtable_fresh).as_slice()
-}
-
-/// Rust-only helper: allocate a zero-initialized FSE decode table of
-/// size `SEQSYMBOL_TABLE_SIZE(table_log)`.
-fn alloc_seq_table(table_log: u32) -> Vec<ZSTD_seqSymbol> {
-    vec![ZSTD_seqSymbol::default(); SEQSYMBOL_TABLE_SIZE(table_log)]
+    static TABLE: std::sync::OnceLock<[ZSTD_seqSymbol; SEQSYMBOL_TABLE_SIZE(MLFSELog)]> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(build_default_ml_dtable_fresh)
 }
 
 /// Upstream `ZSTD_HUFFDTABLE_CAPACITY_LOG` (`zstd_decompress_internal.h`):
 /// the log of the Huffman DTable the context and DDict allocate.
 pub const ZSTD_HUFFDTABLE_CAPACITY_LOG: u32 = 12;
 
+pub(crate) const ENTROPY_TABLE_BYTES: usize =
+    HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX) * core::mem::size_of::<HUF_DTable>()
+        + (SEQSYMBOL_TABLE_SIZE(LLFSELog)
+            + SEQSYMBOL_TABLE_SIZE(OffFSELog)
+            + SEQSYMBOL_TABLE_SIZE(MLFSELog))
+            * core::mem::size_of::<ZSTD_seqSymbol>();
+
 impl Default for ZSTD_DCtx {
     fn default() -> Self {
+        Self::try_new().expect("could not allocate a decompression context")
+    }
+}
+
+impl ZSTD_DCtx {
+    pub(crate) fn try_new() -> Option<Self> {
         // Initialize the HUF DTable's DTableDesc header like upstream's
         // `ZSTD_decompressBegin` / `ZSTD_createDDict`:
         //   first_u32 = ZSTD_HUFFDTABLE_CAPACITY_LOG * 0x01000001
         // which lays the capacity log into byte 0 (maxTableLog) and
         // byte 3 (reserved), covering both endiannesses.
-        let mut hufTable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
+        let mut hufTable = try_filled_vec(HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX), 0u32)?;
         hufTable[0] = ZSTD_HUFFDTABLE_CAPACITY_LOG * 0x01_00_00_01;
-        Self {
+        Some(Self {
             hufTable,
-            workspace: vec![
-                0u32;
-                crate::decompress::huf_decompress::HUF_DECOMPRESS_WORKSPACE_SIZE_U32
-            ],
-            litExtraBuffer: vec![0u8; ZSTD_LITBUFFEREXTRASIZE + WILDCOPY_OVERLENGTH],
+            hufDict: None,
+            workspace: try_filled_vec(
+                crate::decompress::huf_decompress::HUF_DECOMPRESS_WORKSPACE_SIZE_U32,
+                0u32,
+            )?,
+            litExtraBuffer: try_filled_vec(ZSTD_LITBUFFEREXTRASIZE + WILDCOPY_OVERLENGTH, 0u8)?,
             litBuffer_offset: 0,
             litBufferEnd_offset: 0,
             litBufferLocation: ZSTD_litLocation_e::ZSTD_not_in_dst,
@@ -1662,9 +1677,9 @@ impl Default for ZSTD_DCtx {
             disableHufAsm: 0,
             bmi2: crate::common::zstd_internal::ZSTD_cpuSupportsBmi2(),
             ddictIsCold: 0,
-            LLTable: alloc_seq_table(LLFSELog),
-            OFTable: alloc_seq_table(OffFSELog),
-            MLTable: alloc_seq_table(MLFSELog),
+            LLTable: try_filled_vec(SEQSYMBOL_TABLE_SIZE(LLFSELog), ZSTD_seqSymbol::default())?,
+            OFTable: try_filled_vec(SEQSYMBOL_TABLE_SIZE(OffFSELog), ZSTD_seqSymbol::default())?,
+            MLTable: try_filled_vec(SEQSYMBOL_TABLE_SIZE(MLFSELog), ZSTD_seqSymbol::default())?,
             ll_default_active: true,
             of_default_active: true,
             ml_default_active: true,
@@ -1717,13 +1732,22 @@ impl Default for ZSTD_DCtx {
             rleSize: 0,
             dictUses: crate::decompress::zstd_decompress::ZSTD_dictUses_e::ZSTD_dont_use,
             customMem: crate::compress::zstd_compress::ZSTD_customMem::default(),
-        }
+        })
     }
-}
 
-impl ZSTD_DCtx {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn history_window_size(&self) -> usize {
+        let window_size = self.fParams.windowSize;
+        if window_size == 0 {
+            ZSTD_BLOCKSIZE_MAX
+        } else {
+            // Bufferless decoding accepts single-segment windows larger
+            // than a 32-bit address space. Keep all addressable history.
+            usize::try_from(window_size).unwrap_or(usize::MAX)
+        }
     }
 }
 
@@ -1749,7 +1773,7 @@ fn ZSTD_allocateLiteralsBuffer(
     streaming: streaming_operation,
     expectedWriteSize: usize,
     splitImmediately: u32,
-) {
+) -> usize {
     let blockSizeMax = ZSTD_blockSizeMax(dctx);
     if streaming == streaming_operation::not_streaming
         && dst_capacity > blockSizeMax + WILDCOPY_OVERLENGTH + litSize + WILDCOPY_OVERLENGTH
@@ -1757,11 +1781,14 @@ fn ZSTD_allocateLiteralsBuffer(
         dctx.litBuffer_offset = blockSizeMax + WILDCOPY_OVERLENGTH;
         dctx.litBufferEnd_offset = dctx.litBuffer_offset + litSize;
         dctx.litBufferLocation = ZSTD_litLocation_e::ZSTD_in_dst;
-        return;
+        return 0;
     }
 
     let needed = litSize.saturating_add(WILDCOPY_OVERLENGTH);
-    if dctx.litExtraBuffer.len() < needed {
+    if needed > dctx.litExtraBuffer.len() {
+        if dctx.litExtraBuffer.try_reserve(needed - dctx.litExtraBuffer.len()).is_err() {
+            return ERROR(ErrorCode::MemoryAllocation);
+        }
         dctx.litExtraBuffer.resize(needed, 0);
     }
     // Rust divergence (soundness): upstream may place large literal sections
@@ -1778,6 +1805,7 @@ fn ZSTD_allocateLiteralsBuffer(
     dctx.litBuffer_offset = 0;
     dctx.litBufferEnd_offset = litSize;
     dctx.litBufferLocation = ZSTD_litLocation_e::ZSTD_not_in_dst;
+    0
 }
 
 // ---- Top-level block API ----------------------------------------------
@@ -2952,6 +2980,11 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
             seqNb += 1;
         }
 
+        // Upstream checks the bitstream end before finishing the queue.
+        if BIT_endOfDStream(&seqState.DStream) == 0 {
+            return ERROR(ErrorCode::CorruptionDetected);
+        }
+
         let mut finish = total - seqAdvance;
         while finish < total {
             let sequence = sequences[finish & STORED_SEQS_MASK];
@@ -2962,10 +2995,6 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
             }
             op += oneSeqSize;
             finish += 1;
-        }
-
-        if BIT_endOfDStream(&seqState.DStream) == 0 {
-            return ERROR(ErrorCode::CorruptionDetected);
         }
 
         entropy_rep.rep[0] = seqState.prevOffset[0] as u32;
@@ -3183,6 +3212,11 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
             seqNb += 1;
         }
 
+        // Upstream checks the bitstream end before finishing the queue.
+        if BIT_endOfDStream(&seqState.DStream) == 0 {
+            return ERROR(ErrorCode::CorruptionDetected);
+        }
+
         let mut finish = total - seqAdvance;
         while finish < total {
             let mut sequence = sequences[finish & STORED_SEQS_MASK];
@@ -3209,9 +3243,6 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
             finish += 1;
         }
 
-        if BIT_endOfDStream(&seqState.DStream) == 0 {
-            return ERROR(ErrorCode::CorruptionDetected);
-        }
         entropy_rep.rep[0] = seqState.prevOffset[0] as u32;
         entropy_rep.rep[1] = seqState.prevOffset[1] as u32;
         entropy_rep.rep[2] = seqState.prevOffset[2] as u32;
@@ -3706,50 +3737,30 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
     //   (e.g. the dict concatenated by `ZSTD_decompress_usingDict`,
     //   or earlier blocks of the same frame for `ZSTD_decompressFrame`).
     //
-    let cap = if dctx.fParams.windowSize > 0 {
-        dctx.fParams.windowSize as usize
+    let cap = dctx.history_window_size();
+    let history = ext_history_override.unwrap_or_else(|| {
+        &dctx.historyBuffer[dctx.historyBuffer.len().saturating_sub(cap)..]
+    });
+    let mut ext_history_joined = Vec::new();
+    let ext_history = if dctx.stream_dict.is_empty() {
+        history
+    } else if history.is_empty() {
+        &dctx.stream_dict
     } else {
-        ZSTD_BLOCKSIZE_MAX
-    };
-    let ext_history_joined;
-    let ext_history = if let Some(history) = ext_history_override {
-        if dctx.stream_dict.is_empty() {
-            history
+        // The block-level API has no window: all history counts.
+        let history = if dctx.isFrameDecompression != 0 {
+            &history[history.len().saturating_sub(cap)..]
         } else {
-            // The block-level API has no window: all history counts.
-            let history_len = if dctx.isFrameDecompression == 0 {
-                history.len()
-            } else {
-                history.len().min(cap)
-            };
-            let dict_len = dctx.stream_dict.len();
-            let mut v = Vec::with_capacity(dict_len + history_len);
-            v.extend_from_slice(&dctx.stream_dict[dctx.stream_dict.len() - dict_len..]);
-            v.extend_from_slice(&history[history.len() - history_len..]);
-            ext_history_joined = v;
-            ext_history_joined.as_slice()
+            history
+        };
+        let Some(capacity) = dctx.stream_dict.len().checked_add(history.len()) else {
+            return ERROR(ErrorCode::MemoryAllocation);
+        };
+        if ext_history_joined.try_reserve_exact(capacity).is_err() {
+            return ERROR(ErrorCode::MemoryAllocation);
         }
-    } else if dctx.stream_dict.is_empty() {
-        // Hot streaming path: historyBuffer is not mutated until this
-        // block has finished regenerating, so avoid cloning it for each
-        // block. Expose only the valid window suffix; the backing Vec
-        // may keep older bytes to avoid shifting on every block. The
-        // raw slice sidesteps an immutable borrow of `dctx` while the
-        // decoder updates entropy tables below.
-        let start = dctx.historyBuffer.len().saturating_sub(cap);
-        unsafe {
-            std::slice::from_raw_parts(
-                dctx.historyBuffer.as_ptr().add(start),
-                dctx.historyBuffer.len() - start,
-            )
-        }
-    } else {
-        let history_len = dctx.historyBuffer.len().min(cap);
-        let dict_len = dctx.stream_dict.len();
-        let mut v = Vec::with_capacity(dict_len + history_len);
-        v.extend_from_slice(&dctx.stream_dict[dctx.stream_dict.len() - dict_len..]);
-        v.extend_from_slice(&dctx.historyBuffer[dctx.historyBuffer.len() - history_len..]);
-        ext_history_joined = v;
+        ext_history_joined.extend_from_slice(&dctx.stream_dict);
+        ext_history_joined.extend_from_slice(history);
         ext_history_joined.as_slice()
     };
 
@@ -4087,6 +4098,8 @@ pub fn ZSTD_decodeLiteralsBlock(
     dst: &mut [u8],
     streaming: streaming_operation,
 ) -> usize {
+    use crate::common::error::ERR_isError;
+
     let srcSize = src.len();
     let dstCapacity = dst.len();
     if srcSize < MIN_CBLOCK_SIZE {
@@ -4157,7 +4170,7 @@ pub fn ZSTD_decodeLiteralsBlock(
                 return ERROR(ErrorCode::DstSizeTooSmall);
             }
 
-            ZSTD_allocateLiteralsBuffer(
+            let rc = ZSTD_allocateLiteralsBuffer(
                 dctx,
                 dst.len(),
                 dstCapacity,
@@ -4166,6 +4179,9 @@ pub fn ZSTD_decodeLiteralsBlock(
                 expectedWriteSize,
                 0,
             );
+            if ERR_isError(rc) {
+                return rc;
+            }
 
             let huf_flags = if ZSTD_DCtx_get_bmi2(dctx) != 0 {
                 HUF_flags_bmi2
@@ -4177,15 +4193,12 @@ pub fn ZSTD_decodeLiteralsBlock(
                 0
             };
 
-            // Split HUFptr borrow from dctx borrow: decompress into
-            // litExtraBuffer. Upstream uses `dctx->HUFptr` (set by the
-            // previous `set_compressed` block) for `set_repeat`, and
-            // `dctx->entropy.hufTable` for the fresh-header path. Here
-            // the two live in the same `hufTable` field.
             let in_dst_lit = dctx.litBufferLocation == ZSTD_litLocation_e::ZSTD_in_dst
                 || dctx.litBufferLocation == ZSTD_litLocation_e::ZSTD_split;
             let hufSuccess = if litEncType == SymbolEncodingType_e::set_repeat {
-                let huf_table = &dctx.hufTable;
+                let huf_table = dctx.hufDict.as_ref()
+                    .and_then(|ddict| ddict.huffman_table())
+                    .unwrap_or(&dctx.hufTable);
                 let lit_dst: &mut [u8] = if in_dst_lit {
                     let start = dctx.litBuffer_offset;
                     &mut dst[start..start + litSize]
@@ -4252,6 +4265,9 @@ pub fn ZSTD_decodeLiteralsBlock(
             if crate::common::error::ERR_isError(hufSuccess) {
                 return ERROR(ErrorCode::CorruptionDetected);
             }
+            if litEncType != SymbolEncodingType_e::set_repeat {
+                dctx.hufDict = None;
+            }
 
             if dctx.litBufferLocation == ZSTD_litLocation_e::ZSTD_split {
                 let initial_start = dctx.litBuffer_offset;
@@ -4292,7 +4308,7 @@ pub fn ZSTD_decodeLiteralsBlock(
             if expectedWriteSize < litSize {
                 return ERROR(ErrorCode::DstSizeTooSmall);
             }
-            ZSTD_allocateLiteralsBuffer(
+            let rc = ZSTD_allocateLiteralsBuffer(
                 dctx,
                 dst.len(),
                 dstCapacity,
@@ -4301,6 +4317,9 @@ pub fn ZSTD_decodeLiteralsBlock(
                 expectedWriteSize,
                 1,
             );
+            if ERR_isError(rc) {
+                return rc;
+            }
 
             if lhSize + litSize + WILDCOPY_OVERLENGTH > srcSize {
                 if litSize + lhSize > srcSize {
@@ -4334,6 +4353,9 @@ pub fn ZSTD_decodeLiteralsBlock(
             // owned extraBuffer so downstream code doesn't need to
             // hold `src`'s borrow.
             if dctx.litExtraBuffer.len() < litSize {
+                if dctx.litExtraBuffer.try_reserve(litSize - dctx.litExtraBuffer.len()).is_err() {
+                    return ERROR(ErrorCode::MemoryAllocation);
+                }
                 dctx.litExtraBuffer.resize(litSize, 0);
             }
             dctx.litExtraBuffer[..litSize].copy_from_slice(&src[lhSize..lhSize + litSize]);
@@ -4369,7 +4391,7 @@ pub fn ZSTD_decodeLiteralsBlock(
             if expectedWriteSize < litSize {
                 return ERROR(ErrorCode::DstSizeTooSmall);
             }
-            ZSTD_allocateLiteralsBuffer(
+            let rc = ZSTD_allocateLiteralsBuffer(
                 dctx,
                 dst.len(),
                 dstCapacity,
@@ -4378,6 +4400,9 @@ pub fn ZSTD_decodeLiteralsBlock(
                 expectedWriteSize,
                 1,
             );
+            if ERR_isError(rc) {
+                return rc;
+            }
 
             let rle_byte = src[lhSize];
             if dctx.litBufferLocation == ZSTD_litLocation_e::ZSTD_in_dst {

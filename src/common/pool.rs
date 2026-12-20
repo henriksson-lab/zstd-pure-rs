@@ -95,29 +95,6 @@ fn pool_thread(shared: Arc<Shared>) {
     }
 }
 
-/// Rust-only helper: spawn `count` worker threads onto the pool and
-/// return how many thread handles were successfully installed.
-fn spawn_workers(ctx: &mut POOL_ctx, count: usize) -> Result<usize, ()> {
-    let mut workers = ctx.workers.handles.lock().expect("pool workers mutex");
-    if workers.try_reserve_exact(count).is_err() {
-        return Err(());
-    }
-    let mut spawned = 0usize;
-    for _ in 0..count {
-        let shared = Arc::clone(&ctx.shared);
-        match thread::Builder::new().spawn(move || pool_thread(shared)) {
-            Ok(handle) => {
-                workers.push(handle);
-                spawned += 1;
-            }
-            Err(_) => {
-                return Err(());
-            }
-        }
-    }
-    Ok(spawned)
-}
-
 /// Port of `POOL_create`.
 pub fn POOL_create(numThreads: usize, queueSize: usize) -> Option<Box<POOL_ctx>> {
     POOL_create_advanced(
@@ -156,32 +133,15 @@ pub fn POOL_create_advanced(
         queue_space: Condvar::new(),
         idle: Condvar::new(),
     });
-    let mut ctx = Box::new(POOL_ctx {
+    let ctx = crate::common::try_box(POOL_ctx {
         workers: Arc::new(PoolWorkers {
             shared: Arc::clone(&shared),
             handles: Mutex::new(workers),
         }),
         shared,
-    });
-    match spawn_workers(&mut ctx, numThreads) {
-        Ok(spawned) if spawned == numThreads => {
-            let mut state = ctx.shared.state.lock().expect("pool mutex");
-            state.live_workers = spawned;
-        }
-        Ok(spawned) => {
-            let mut state = ctx.shared.state.lock().expect("pool mutex");
-            state.live_workers = spawned;
-            drop(state);
-            drop(ctx);
-            return None;
-        }
-        Err(_) => {
-            let mut state = ctx.shared.state.lock().expect("pool mutex");
-            state.live_workers = ctx.workers.handles.lock().expect("pool workers mutex").len();
-            drop(state);
-            drop(ctx);
-            return None;
-        }
+    })?;
+    if POOL_resize(&ctx, numThreads) != 0 {
+        return None;
     }
     Some(ctx)
 }
@@ -280,40 +240,34 @@ pub fn POOL_tryAdd(
 }
 
 /// Port of `POOL_resize`.
-pub fn POOL_resize(ctx: &mut POOL_ctx, numThreads: usize) -> usize {
-    let current = {
-        let mut state = ctx.shared.state.lock().expect("pool mutex");
-        if numThreads <= state.live_workers {
-            if numThreads == 0 {
-                return 1;
-            }
-            state.thread_limit = numThreads;
-            ctx.shared.work_ready.notify_all();
-            return 0;
-        }
-
-        state.thread_limit = numThreads;
-        state.live_workers
-    };
-
-    let result = match spawn_workers(ctx, numThreads - current) {
-        Ok(spawned) => {
-            let mut state = ctx.shared.state.lock().expect("pool mutex");
-            state.live_workers += spawned;
-            if spawned == numThreads - current {
-                0
-            } else {
-                1
-            }
-        }
-        Err(_) => {
-            let mut state = ctx.shared.state.lock().expect("pool mutex");
-            state.live_workers += ctx.workers.handles.lock().expect("pool workers mutex").len().saturating_sub(current);
-            1
-        }
-    };
+pub fn POOL_resize(ctx: &POOL_ctx, numThreads: usize) -> usize {
+    if numThreads == 0 {
+        return 1;
+    }
+    // Changes to a shared pool must hold the state lock through worker creation.
+    let mut state = ctx.shared.state.lock().expect("pool mutex");
+    // Upstream keeps the old limit when growing fails.
+    let oldLimit = state.thread_limit;
+    state.thread_limit = numThreads;
+    ctx.shared.queue_space.notify_all();
     ctx.shared.work_ready.notify_all();
-    result
+    if numThreads > state.live_workers {
+        let mut handles = ctx.workers.handles.lock().expect("pool workers mutex");
+        if handles.try_reserve_exact(numThreads - state.live_workers).is_err() {
+            state.thread_limit = oldLimit;
+            return 1;
+        }
+        while state.live_workers < numThreads {
+            let shared = Arc::clone(&ctx.shared);
+            let Ok(handle) = thread::Builder::new().spawn(move || pool_thread(shared)) else {
+                state.thread_limit = oldLimit.min(state.live_workers);
+                return 1;
+            };
+            handles.push(handle);
+            state.live_workers += 1;
+        }
+    }
+    0
 }
 
 /// Port of `POOL_joinJobs`.
@@ -373,6 +327,25 @@ mod tests {
         let larger = POOL_create(1, 8).expect("pool");
 
         assert!(POOL_sizeof(&larger) > POOL_sizeof(&small));
+    }
+
+    #[test]
+    fn shared_pool_concurrent_resize_does_not_duplicate_workers() {
+        let pool = POOL_create(1, 0).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                start.wait();
+                POOL_resize(&pool, 3)
+            });
+            let b = scope.spawn(|| {
+                start.wait();
+                POOL_resize(&pool, 3)
+            });
+            assert_eq!(a.join().unwrap(), 0);
+            assert_eq!(b.join().unwrap(), 0);
+        });
+        assert_eq!(pool.workers.handles.lock().unwrap().len(), 3);
     }
 
     #[test]

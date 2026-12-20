@@ -42,7 +42,7 @@ fn static_cdict_rejects_invalid_cparams() {
     ] {
         let mut bad = cp(17, hashLog, strategy);
         bad.chainLog = chainLog;
-        let cdict = ZSTD_initStaticCDict(&mut ws[off..], &dict, bad);
+        let cdict = ZSTD_initStaticCDict(&mut ws[off..], &dict, ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, ZSTD_dictContentType_e::ZSTD_dct_auto, bad);
         let Some(cdict) = cdict else { continue };
         let mut ctx = ZSTD_createCCtx().unwrap();
         ZSTD_CCtx_setParameter(&mut ctx, ZSTD_c_forceAttachDict, 2);

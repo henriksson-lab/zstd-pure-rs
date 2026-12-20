@@ -377,22 +377,16 @@ pub fn write_entry_x2(dtable: &mut [HUF_DTable], idx: usize, e: HUF_DEltX2) {
 /// byte (the symbol itself); `level == 2` means two bytes
 /// (`baseSeq` followed by `symbol`).
 pub fn HUF_buildDEltX2U32(symbol: u32, nbBits: u32, baseSeq: u32, level: i32) -> u32 {
-    let seq = if crate::common::mem::is_little_endian() {
-        if level == 1 {
-            symbol
-        } else {
-            baseSeq + (symbol << 8)
-        }
-    } else if level == 1 {
-        symbol << 8
+    let sequence = if level == 1 {
+        symbol
     } else {
-        (baseSeq << 8) + symbol
+        baseSeq | (symbol << 8)
     };
-    if crate::common::mem::is_little_endian() {
-        seq + (nbBits << 16) + ((level as u32) << 24)
-    } else {
-        (seq << 16) + (nbBits << 8) + level as u32
-    }
+    HUF_DEltX2_pack(HUF_DEltX2 {
+        sequence: sequence as u16,
+        nbBits: nbBits as u8,
+        length: level as u8,
+    })
 }
 
 /// Port of `HUF_buildDEltX2`. Thin alias for `HUF_buildDEltX2U32`.
@@ -401,8 +395,7 @@ pub fn HUF_buildDEltX2(symbol: u32, nbBits: u32, baseSeq: u32, level: i32) -> u3
     HUF_buildDEltX2U32(symbol, nbBits, baseSeq, level)
 }
 
-/// Port of `HUF_buildDEltX2U64`: two identical packed X2 entries in
-/// one little-endian 64-bit lane.
+/// Port of `HUF_buildDEltX2U64`: two identical packed X2 entries.
 #[inline]
 pub fn HUF_buildDEltX2U64(symbol: u32, nbBits: u32, baseSeq: u16, level: i32) -> u64 {
     let delt = HUF_buildDEltX2U32(symbol, nbBits, baseSeq as u32, level) as u64;
@@ -668,7 +661,7 @@ pub fn HUF_decodeStreamX2(
     let container_bytes = core::mem::size_of::<usize>();
 
     if pEnd.saturating_sub(p) >= container_bytes {
-        if dtLog <= 11 {
+        if dtLog <= 11 && crate::common::mem::MEM_64bits() != 0 {
             // Up to 10 bytes at a time (5 X2 decode steps, each writing
             // 1 or 2 bytes). Margin guard leaves 10 bytes of tail.
             loop {
@@ -683,15 +676,21 @@ pub fn HUF_decodeStreamX2(
                 p += HUF_decodeSymbolX2(dst, p, bitD, dtable, dtLog) as usize;
             }
         } else {
-            // Up to 8 bytes at a time (4 X2 decode steps).
+            // Up to 8 bytes at a time (HUF_DECODE_SYMBOLX2_2 / _1 / _2 / _0;
+            // the _2 steps are 64-bit only).
+            let margin = container_bytes - 1;
             loop {
                 let reload = BIT_reloadDStream(bitD);
-                if reload != BIT_DStream_unfinished || !(pEnd > 7 && p < pEnd - 7) {
+                if reload != BIT_DStream_unfinished || !(pEnd > margin && p < pEnd - margin) {
                     break;
                 }
+                if crate::common::mem::MEM_64bits() != 0 {
+                    p += HUF_decodeSymbolX2(dst, p, bitD, dtable, dtLog) as usize;
+                }
                 p += HUF_decodeSymbolX2(dst, p, bitD, dtable, dtLog) as usize;
-                p += HUF_decodeSymbolX2(dst, p, bitD, dtable, dtLog) as usize;
-                p += HUF_decodeSymbolX2(dst, p, bitD, dtable, dtLog) as usize;
+                if crate::common::mem::MEM_64bits() != 0 {
+                    p += HUF_decodeSymbolX2(dst, p, bitD, dtable, dtLog) as usize;
+                }
                 p += HUF_decodeSymbolX2(dst, p, bitD, dtable, dtLog) as usize;
             }
         }
@@ -944,37 +943,34 @@ pub fn HUF_readDTableX1(
         n += 1;
     }
 
-    // Fill DTable: iterate weights 1..=tableLog. Each weight owns
-    // (1<<w)>>1 consecutive slots times symbolCount. `dt[]` is treated
-    // as a packed [u16; 1<<tableLog] starting at dtable[1..].
-    //
-    // Packing: pair of u16 entries → one u32 slot. entry 2k → low half
-    // of u32 slot (k/2) for even k; high half for odd k. But a
-    // cleaner, slower-by-a-hair approach: reinterpret the tail as
-    // [u16] via safe byte arithmetic.
-    let tableSize = 1usize << tableLog;
-    debug_assert!(dtable.len() > tableSize / 2);
-    let dt16 = unsafe { dtable.as_mut_ptr().add(1) as *mut u16 };
+    let Some(entries) = dtable.get_mut(1..1 + (1usize << (tableLog - 1))) else {
+        return crate::common::error::ERROR(crate::common::error::ErrorCode::TableLogTooLarge);
+    };
 
-    let mut symbol_idx = rankVal[0] as usize;
-    let mut rank_slot_start: usize = 0; // in units of entries (u16)
-    for w in 1..(tableLog + 1) {
+    // Rank 1 has one entry per symbol and an even count. Write pairs
+    // explicitly so the first entry occupies the low half on any host.
+    let first_symbol = rankVal[0] as usize;
+    let rank_one_count = rankVal[1] as usize;
+    let mut symbol_idx = first_symbol + rank_one_count;
+    let mut pos = rank_one_count / 2;
+    let pairs = symbols[first_symbol..symbol_idx].chunks_exact(2);
+    for (slot, pair) in entries[..pos].iter_mut().zip(pairs) {
+        let low = HUF_DEltX1_pack(HUF_DEltX1 { nbBits: tableLog as u8, byte: pair[0] });
+        let high = HUF_DEltX1_pack(HUF_DEltX1 { nbBits: tableLog as u8, byte: pair[1] });
+        *slot = u32::from(low) | (u32::from(high) << 16);
+    }
+
+    // Higher ranks repeat each entry across at least one complete u32.
+    for w in 2..=tableLog {
         let symbolCount = rankVal[w as usize] as usize;
-        let length = (1usize << w) >> 1;
+        let slots = 1usize << (w - 2);
         let nbBits = (tableLog + 1 - w) as u8;
-        let mut uStart = rank_slot_start;
-        for s in 0..symbolCount {
-            let sym = symbols[symbol_idx + s];
-            let ent = HUF_DEltX1_pack(HUF_DEltX1 { nbBits, byte: sym });
-            for j in 0..length {
-                unsafe {
-                    *dt16.add(uStart + j) = ent;
-                }
-            }
-            uStart += length;
+        for &byte in &symbols[symbol_idx..symbol_idx + symbolCount] {
+            let entry = u32::from(HUF_DEltX1_pack(HUF_DEltX1 { nbBits, byte }));
+            entries[pos..pos + slots].fill(entry | (entry << 16));
+            pos += slots;
         }
         symbol_idx += symbolCount;
-        rank_slot_start += symbolCount * length;
     }
 
     iSize
@@ -1204,12 +1200,18 @@ pub fn HUF_decodeStreamX1(
     // we have 4 bytes of margin to pEnd.
     if pEnd > p + 3 {
         while BIT_reloadDStream(bitD) == BIT_DStream_unfinished && p < pEnd - 3 {
+            // HUF_DECODE_SYMBOLX1_2 / _1 / _2 / _0: a 32-bit container
+            // holds only enough bits for two symbols per reload.
+            if crate::common::mem::MEM_64bits() != 0 {
+                dst[p] = HUF_decodeSymbolX1(bitD, dtable, dtLog);
+                p += 1;
+            }
             dst[p] = HUF_decodeSymbolX1(bitD, dtable, dtLog);
             p += 1;
-            dst[p] = HUF_decodeSymbolX1(bitD, dtable, dtLog);
-            p += 1;
-            dst[p] = HUF_decodeSymbolX1(bitD, dtable, dtLog);
-            p += 1;
+            if crate::common::mem::MEM_64bits() != 0 {
+                dst[p] = HUF_decodeSymbolX1(bitD, dtable, dtLog);
+                p += 1;
+            }
             dst[p] = HUF_decodeSymbolX1(bitD, dtable, dtLog);
             p += 1;
         }
@@ -1217,8 +1219,15 @@ pub fn HUF_decodeStreamX1(
         BIT_reloadDStream(bitD);
     }
 
-    // No more reloads needed on 64-bit: decode whatever remains from
-    // the already-loaded bit container.
+    // [0-3] symbols remaining
+    if crate::common::mem::MEM_32bits() != 0 {
+        while BIT_reloadDStream(bitD) == BIT_DStream_unfinished && p < pEnd {
+            dst[p] = HUF_decodeSymbolX1(bitD, dtable, dtLog);
+            p += 1;
+        }
+    }
+
+    // No more data to retrieve from the bitstream, no need to reload.
     while p < pEnd {
         dst[p] = HUF_decodeSymbolX1(bitD, dtable, dtLog);
         p += 1;
@@ -1630,17 +1639,17 @@ fn HUF_decompress4X1_usingDTable_internal_body_impl(
             if endSignal == 0 || op4 >= olimit {
                 break;
             }
-            // Round 1: use the "safe" 2-variant per stream (one reload
-            // boundary between pairs). Upstream ORs the SYMBOLX1_2
-            // macro with an `if MEM_64bits()` guard; we're always 64b.
-            dst[op1] = HUF_decodeSymbolX1(&mut bd1, dtable, dtLog);
-            op1 += 1;
-            dst[op2] = HUF_decodeSymbolX1(&mut bd2, dtable, dtLog);
-            op2 += 1;
-            dst[op3] = HUF_decodeSymbolX1(&mut bd3, dtable, dtLog);
-            op3 += 1;
-            dst[op4] = HUF_decodeSymbolX1(&mut bd4, dtable, dtLog);
-            op4 += 1;
+            // Round 1: HUF_DECODE_SYMBOLX1_2, 64-bit only.
+            if crate::common::mem::MEM_64bits() != 0 {
+                dst[op1] = HUF_decodeSymbolX1(&mut bd1, dtable, dtLog);
+                op1 += 1;
+                dst[op2] = HUF_decodeSymbolX1(&mut bd2, dtable, dtLog);
+                op2 += 1;
+                dst[op3] = HUF_decodeSymbolX1(&mut bd3, dtable, dtLog);
+                op3 += 1;
+                dst[op4] = HUF_decodeSymbolX1(&mut bd4, dtable, dtLog);
+                op4 += 1;
+            }
             // Round 2.
             dst[op1] = HUF_decodeSymbolX1(&mut bd1, dtable, dtLog);
             op1 += 1;
@@ -1650,15 +1659,17 @@ fn HUF_decompress4X1_usingDTable_internal_body_impl(
             op3 += 1;
             dst[op4] = HUF_decodeSymbolX1(&mut bd4, dtable, dtLog);
             op4 += 1;
-            // Round 3.
-            dst[op1] = HUF_decodeSymbolX1(&mut bd1, dtable, dtLog);
-            op1 += 1;
-            dst[op2] = HUF_decodeSymbolX1(&mut bd2, dtable, dtLog);
-            op2 += 1;
-            dst[op3] = HUF_decodeSymbolX1(&mut bd3, dtable, dtLog);
-            op3 += 1;
-            dst[op4] = HUF_decodeSymbolX1(&mut bd4, dtable, dtLog);
-            op4 += 1;
+            // Round 3: HUF_DECODE_SYMBOLX1_2, 64-bit only.
+            if crate::common::mem::MEM_64bits() != 0 {
+                dst[op1] = HUF_decodeSymbolX1(&mut bd1, dtable, dtLog);
+                op1 += 1;
+                dst[op2] = HUF_decodeSymbolX1(&mut bd2, dtable, dtLog);
+                op2 += 1;
+                dst[op3] = HUF_decodeSymbolX1(&mut bd3, dtable, dtLog);
+                op3 += 1;
+                dst[op4] = HUF_decodeSymbolX1(&mut bd4, dtable, dtLog);
+                op4 += 1;
+            }
             // Round 4.
             dst[op1] = HUF_decodeSymbolX1(&mut bd1, dtable, dtLog);
             op1 += 1;
@@ -2463,20 +2474,26 @@ fn HUF_decompress4X2_usingDTable_internal_body_impl(
             }
             // Four symbols per stream per iteration (16 total),
             // matching the non-clang portable path upstream.
-            op1 += HUF_decodeSymbolX2(dst, op1, &mut bd1, dtable, dtLog) as usize;
-            op2 += HUF_decodeSymbolX2(dst, op2, &mut bd2, dtable, dtLog) as usize;
-            op3 += HUF_decodeSymbolX2(dst, op3, &mut bd3, dtable, dtLog) as usize;
-            op4 += HUF_decodeSymbolX2(dst, op4, &mut bd4, dtable, dtLog) as usize;
+            // HUF_DECODE_SYMBOLX2_2: 64-bit only.
+            if crate::common::mem::MEM_64bits() != 0 {
+                op1 += HUF_decodeSymbolX2(dst, op1, &mut bd1, dtable, dtLog) as usize;
+                op2 += HUF_decodeSymbolX2(dst, op2, &mut bd2, dtable, dtLog) as usize;
+                op3 += HUF_decodeSymbolX2(dst, op3, &mut bd3, dtable, dtLog) as usize;
+                op4 += HUF_decodeSymbolX2(dst, op4, &mut bd4, dtable, dtLog) as usize;
+            }
 
             op1 += HUF_decodeSymbolX2(dst, op1, &mut bd1, dtable, dtLog) as usize;
             op2 += HUF_decodeSymbolX2(dst, op2, &mut bd2, dtable, dtLog) as usize;
             op3 += HUF_decodeSymbolX2(dst, op3, &mut bd3, dtable, dtLog) as usize;
             op4 += HUF_decodeSymbolX2(dst, op4, &mut bd4, dtable, dtLog) as usize;
 
-            op1 += HUF_decodeSymbolX2(dst, op1, &mut bd1, dtable, dtLog) as usize;
-            op2 += HUF_decodeSymbolX2(dst, op2, &mut bd2, dtable, dtLog) as usize;
-            op3 += HUF_decodeSymbolX2(dst, op3, &mut bd3, dtable, dtLog) as usize;
-            op4 += HUF_decodeSymbolX2(dst, op4, &mut bd4, dtable, dtLog) as usize;
+            // HUF_DECODE_SYMBOLX2_2: 64-bit only.
+            if crate::common::mem::MEM_64bits() != 0 {
+                op1 += HUF_decodeSymbolX2(dst, op1, &mut bd1, dtable, dtLog) as usize;
+                op2 += HUF_decodeSymbolX2(dst, op2, &mut bd2, dtable, dtLog) as usize;
+                op3 += HUF_decodeSymbolX2(dst, op3, &mut bd3, dtable, dtLog) as usize;
+                op4 += HUF_decodeSymbolX2(dst, op4, &mut bd4, dtable, dtLog) as usize;
+            }
 
             op1 += HUF_decodeSymbolX2(dst, op1, &mut bd1, dtable, dtLog) as usize;
             op2 += HUF_decodeSymbolX2(dst, op2, &mut bd2, dtable, dtLog) as usize;
@@ -2825,6 +2842,8 @@ mod tests {
     #[test]
     fn deltx2_u64_stamps_two_identical_entries() {
         let packed = HUF_buildDEltX2U32(0x34, 6, 0x12, 2);
+        assert_eq!(packed, 0x0206_3412);
+        assert_eq!(HUF_buildDEltX2U32(0xAB, 4, 0, 1), 0x0104_00AB);
         let wide = HUF_buildDEltX2U64(0x34, 6, 0x12, 2);
         assert_eq!(wide as u32, packed);
         assert_eq!((wide >> 32) as u32, packed);
@@ -3023,6 +3042,9 @@ mod tests {
         let dtd = HUF_getDTableDesc(&dtable);
         assert_eq!(dtd.tableType, 0);
         assert_eq!(dtd.tableLog, 3);
+        assert_eq!(dtable[1], 0x0203_0003);
+        assert_eq!(dtable[2], 0x0102_0102);
+        assert_eq!(dtable[3..5], [0x0301_0301; 2]);
 
         // Decode table has 8 entries. All entries must have non-zero
         // nbBits (otherwise they'd match the "null" pattern we zeroed).

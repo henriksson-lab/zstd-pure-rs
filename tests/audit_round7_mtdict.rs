@@ -5,6 +5,39 @@
 use zstd_pure_rs::prelude::*;
 
 #[cfg(feature = "mt")]
+#[test]
+fn mt_rejects_mismatched_pledges_across_jobs() {
+    const JOB_SIZE: usize = 512 * 1024;
+    let src = vec![b'x'; 3 * JOB_SIZE];
+    let mut dst = vec![0; ZSTD_compressBound(src.len())];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    mt::setup(&mut cctx, 3, 2, JOB_SIZE as i32);
+
+    for pledge in [src.len() - 1, src.len() + 1] {
+        assert_eq!(ZSTD_CCtx_setPledgedSrcSize(&mut cctx, pledge as u64), 0);
+        let (mut ip, mut op) = (0, 0);
+        let rc = ZSTD_compressStream2(
+            &mut cctx,
+            &mut dst,
+            &mut op,
+            &src[..JOB_SIZE],
+            &mut ip,
+            ZSTD_EndDirective::ZSTD_e_continue,
+        );
+        assert!(!ZSTD_isError(rc));
+        assert_eq!(ip, JOB_SIZE);
+        let rc = ZSTD_compressStream2(
+            &mut cctx, &mut dst, &mut op, &src, &mut ip, ZSTD_EndDirective::ZSTD_e_end,
+        );
+        assert_eq!(ZSTD_getErrorCode(rc), ErrorCode::SrcSizeWrong);
+    }
+
+    let size = ZSTD_compress2(&mut cctx, &mut dst, &src);
+    assert!(!ZSTD_isError(size));
+    assert_eq!(mt::decompress(&dst[..size], src.len()), src);
+}
+
+#[cfg(feature = "mt")]
 mod mt {
     use super::*;
 

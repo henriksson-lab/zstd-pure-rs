@@ -115,14 +115,13 @@ mod tests {
         assert_eq!(ZSTD_highbit32(0x8000_0000), 31);
     }
 
+    #[cfg(all(target_endian = "little", target_pointer_width = "64"))]
     #[test]
     fn common_bytes_le_64() {
         // On LE 64-bit: the number of trailing zero BYTES is (tzcnt >> 3).
-        if cfg!(target_endian = "little") && cfg!(target_pointer_width = "64") {
-            assert_eq!(ZSTD_NbCommonBytes(0x01), 0);
-            assert_eq!(ZSTD_NbCommonBytes(0x0100), 1);
-            assert_eq!(ZSTD_NbCommonBytes(0x0100_0000_0000_0000), 7);
-        }
+        assert_eq!(ZSTD_NbCommonBytes(0x01), 0);
+        assert_eq!(ZSTD_NbCommonBytes(0x0100), 1);
+        assert_eq!(ZSTD_NbCommonBytes(0x0100_0000_0000_0000), 7);
     }
 
     #[test]

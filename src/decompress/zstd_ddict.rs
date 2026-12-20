@@ -84,6 +84,10 @@ pub(crate) struct ZSTD_DDictEntropy {
 }
 
 impl ZSTD_DDict {
+    pub(crate) fn huffman_table(&self) -> Option<&[u32]> {
+        self.entropy.as_deref().map(|entropy| entropy.hufTable.as_slice())
+    }
+
     fn from_s(inner: ZSTD_DDict_s) -> Self {
         Self(std::sync::Arc::new(inner))
     }
@@ -95,17 +99,6 @@ impl ZSTD_DDict {
             dictID: 0,
             entropyPresent: 0,
             dictLoadedByRef: false,
-            entropy: None,
-        })
-    }
-
-    pub(crate) fn borrowed(dict: &[u8]) -> Self {
-        Self::from_s(ZSTD_DDict_s {
-            dictBuffer: dict.to_vec(),
-            rawOffset: 0,
-            dictID: 0,
-            entropyPresent: 0,
-            dictLoadedByRef: true,
             entropy: None,
         })
     }
@@ -188,6 +181,7 @@ pub fn ZSTD_getDictID_fromDict(dict: &[u8]) -> u32 {
 /// the caller's buffer — v0.1 always copies, but the estimate
 /// honors the choice. Returns `SrcSizeWrong` if the estimate is too large.
 pub fn ZSTD_estimateDDictSize(dictSize: usize, dictLoadMethod: ZSTD_dictLoadMethod_e) -> usize {
+    use crate::decompress::zstd_decompress_block::ENTROPY_TABLE_BYTES;
     let copied = if dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef {
         0
     } else {
@@ -195,7 +189,10 @@ pub fn ZSTD_estimateDDictSize(dictSize: usize, dictLoadMethod: ZSTD_dictLoadMeth
     };
     use crate::common::error::{ERR_isError, ErrorCode, ERROR};
 
-    match core::mem::size_of::<ZSTD_DDict>().checked_add(copied) {
+    let overhead = core::mem::size_of::<ZSTD_DDict_s>()
+        + core::mem::size_of::<ZSTD_DDictEntropy>()
+        + ENTROPY_TABLE_BYTES;
+    match overhead.checked_add(copied) {
         Some(size) if !ERR_isError(size) => size,
         _ => ERROR(ErrorCode::SrcSizeWrong),
     }
@@ -205,14 +202,14 @@ pub fn ZSTD_estimateDDictSize(dictSize: usize, dictLoadMethod: ZSTD_dictLoadMeth
 pub fn ZSTD_sizeof_DDict(ddict: Option<&ZSTD_DDict>) -> usize {
     match ddict {
         None => 0,
-        Some(d) => {
-            core::mem::size_of::<ZSTD_DDict>()
-                + if d.dictLoadedByRef {
-                    0
-                } else {
-                    d.dictBuffer.len()
-                }
-        }
+        Some(d) => ZSTD_estimateDDictSize(
+            d.dictBuffer.len(),
+            if d.dictLoadedByRef {
+                ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef
+            } else {
+                ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy
+            },
+        ),
     }
 }
 
@@ -257,7 +254,9 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
         MEM_readLE32(&dict[ZSTD_FRAMEIDSIZE..ZSTD_FRAMEIDSIZE + 4])
     };
     ddict.dictID = dictID;
-    let mut tmp_dctx = ZSTD_DCtx::new();
+    let Some(mut tmp_dctx) = ZSTD_DCtx::try_new() else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
     let mut rep = [0u32; 3];
     let entropy_size = ZSTD_loadDEntropy(&mut tmp_dctx, &mut rep, ZSTD_DDict_dictContent(ddict));
     if ERR_isError(entropy_size) {
@@ -265,15 +264,18 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
         return ERROR(ErrorCode::DictionaryCorrupted);
     }
 
-    ddict.entropyPresent = 1;
-    ddict.rawOffset = entropy_size;
-    ddict.entropy = Some(Box::new(ZSTD_DDictEntropy {
+    let Some(entropy) = crate::common::try_box(ZSTD_DDictEntropy {
         hufTable: tmp_dctx.hufTable,
         LLTable: tmp_dctx.LLTable,
         OFTable: tmp_dctx.OFTable,
         MLTable: tmp_dctx.MLTable,
         rep,
-    }));
+    }) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
+    ddict.entropyPresent = 1;
+    ddict.rawOffset = entropy_size;
+    ddict.entropy = Some(entropy);
     0
 }
 
@@ -287,6 +289,9 @@ pub(crate) fn ZSTD_initDDict_internal(
 ) -> usize {
     // Both load methods copy (see `ZSTD_DDict` doc, GH #2).
     ddict.dictBuffer.clear();
+    if ddict.dictBuffer.try_reserve_exact(dict.len()).is_err() {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
     ddict.dictBuffer.extend_from_slice(dict);
     ddict.dictLoadedByRef =
         dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef || dict.is_empty();
@@ -303,7 +308,7 @@ pub fn ZSTD_createDDict_advanced(
     dictLoadMethod: ZSTD_dictLoadMethod_e,
     dictContentType: ZSTD_dictContentType_e,
 ) -> Option<Box<ZSTD_DDict>> {
-    let mut ddict = Box::new(ZSTD_DDict::empty());
+    let mut ddict = crate::common::try_box(ZSTD_DDict::empty())?;
     let rc = ZSTD_initDDict_internal(&mut ddict, dict, dictLoadMethod, dictContentType);
     if crate::common::error::ERR_isError(rc) {
         return None;
@@ -349,10 +354,15 @@ pub fn ZSTD_freeDDict(_ddict: Option<Box<ZSTD_DDict>>) -> usize {
 pub fn ZSTD_copyDDictParameters(
     dctx: &mut crate::decompress::zstd_decompress_block::ZSTD_DCtx,
     ddict: &ZSTD_DDict,
-) {
+) -> usize {
+    let content = ZSTD_DDict_dictContent(ddict);
+    let additional = content.len().saturating_sub(dctx.stream_dict.len());
+    if dctx.stream_dict.try_reserve_exact(additional).is_err() {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
     dctx.dictID = ddict.dictID;
     dctx.stream_dict.clear();
-    dctx.stream_dict.extend_from_slice(ZSTD_DDict_dictContent(ddict));
+    dctx.stream_dict.extend_from_slice(content);
     let dict_start = ddict.dictBuffer.as_ptr() as usize;
     let dict_end = dict_start.wrapping_add(ddict.dictBuffer.len());
     dctx.prefixStart = Some(dict_start);
@@ -363,7 +373,7 @@ pub fn ZSTD_copyDDictParameters(
         (true, Some(entropy)) => {
             dctx.litEntropy = 1;
             dctx.fseEntropy = 1;
-            dctx.hufTable.copy_from_slice(&entropy.hufTable);
+            dctx.hufDict = Some(ddict.clone());
             dctx.LLTable.copy_from_slice(&entropy.LLTable);
             dctx.OFTable.copy_from_slice(&entropy.OFTable);
             dctx.MLTable.copy_from_slice(&entropy.MLTable);
@@ -373,10 +383,12 @@ pub fn ZSTD_copyDDictParameters(
             dctx.ddict_rep = entropy.rep;
         }
         _ => {
+            dctx.hufDict = None;
             dctx.litEntropy = 0;
             dctx.fseEntropy = 0;
         }
     }
+    0
 }
 
 #[cfg(test)]
@@ -527,8 +539,8 @@ mod tests {
         let by_copy = ZSTD_estimateDDictSize(1024, ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy);
         let by_ref = ZSTD_estimateDDictSize(1024, ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef);
         assert_eq!(by_copy - by_ref, 1024);
-        // Both include the struct overhead.
-        assert_eq!(by_ref, core::mem::size_of::<ZSTD_DDict>());
+        // Even a referenced dictionary needs workspace for the entropy tables.
+        assert!(by_ref > core::mem::size_of::<ZSTD_DDict>());
     }
 
     #[test]
@@ -595,7 +607,7 @@ mod tests {
         assert_eq!(ZSTD_DDict_dictSize(&ddict), second.len());
         assert_eq!(
             ZSTD_sizeof_DDict(Some(&ddict)),
-            core::mem::size_of::<ZSTD_DDict>()
+            ZSTD_estimateDDictSize(second.len(), ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef)
         );
     }
 
@@ -719,6 +731,35 @@ mod tests {
     }
 
     #[test]
+    fn reset_releases_active_huffman_dictionary() {
+        use crate::decompress::zstd_decompress::{
+            ZSTD_DCtx_refDDict, ZSTD_DCtx_reset, ZSTD_DResetDirective, ZSTD_createDCtx,
+            ZSTD_decompressBegin_usingDDict,
+        };
+
+        let bytes = build_minimal_zstd_dict(1234, b"prepared huffman table ".repeat(2).as_slice());
+        let dict = ZSTD_createDDict(&bytes).unwrap();
+        let weak = std::sync::Arc::downgrade(&dict.0);
+        let mut dctx = ZSTD_createDCtx();
+        assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &dict), 0);
+        assert_eq!(ZSTD_decompressBegin_usingDDict(&mut dctx, &dict), 0);
+        assert!(dctx.hufDict.is_some());
+        drop(dict);
+
+        assert_eq!(ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only), 0);
+        assert!(dctx.hufDict.is_none());
+        assert_eq!(dctx.litEntropy, 0);
+        let configured = dctx.ddict.clone().unwrap();
+        assert_eq!(ZSTD_decompressBegin_usingDDict(&mut dctx, &configured), 0);
+        drop(configured);
+        assert_eq!(
+            ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_and_parameters),
+            0,
+        );
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn sizeof_ddict_accounts_for_buffer() {
         let ddict = ZSTD_createDDict(b"abcdefghij").expect("ok");
         let sz = ZSTD_sizeof_DDict(Some(&ddict));
@@ -726,7 +767,7 @@ mod tests {
         let by_ref = ZSTD_createDDict_byReference(b"abcdefghij").expect("ok");
         assert_eq!(
             ZSTD_sizeof_DDict(Some(&by_ref)),
-            core::mem::size_of::<ZSTD_DDict>()
+            ZSTD_estimateDDictSize(10, ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef)
         );
         assert_eq!(ZSTD_sizeof_DDict(None), 0);
     }

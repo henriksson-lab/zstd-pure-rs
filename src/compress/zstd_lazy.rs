@@ -518,7 +518,7 @@ pub fn ZSTD_dedicatedDictSearch_lazy_loadDictionary(
     ms: &mut ZSTD_MatchState_t,
     base: &[u8],
     ip: usize,
-) {
+) -> usize {
     let target = ip as u32;
     // `base` starts at window index `base_offset`; `idx` and `target` are
     // window indices.
@@ -553,11 +553,8 @@ pub fn ZSTD_dedicatedDictSearch_lazy_loadDictionary(
     debug_assert!(idx != 0);
     debug_assert!(tmpMinChain <= minChain);
 
-    if hashTable.len() < tmpHashSize + tmpChainSize as usize {
-        return;
-    }
-    if chainTable.len() < chainSize as usize {
-        chainTable.resize(chainSize as usize, 0);
+    if hashTable.len() < tmpHashSize + tmpChainSize as usize || chainTable.len() < chainSize as usize {
+        return crate::common::error::ERROR(crate::common::error::ErrorCode::Generic);
     }
 
     {
@@ -634,6 +631,7 @@ pub fn ZSTD_dedicatedDictSearch_lazy_loadDictionary(
     }
 
     ms.nextToUpdate = target;
+    0
 }
 
 #[inline(always)]
@@ -1931,7 +1929,7 @@ pub fn ZSTD_compressBlock_lazy_generic(
     ) = if isDxS {
         let dms = match ms.dictMatchState.as_deref() {
             Some(dms) => dms,
-            None => return src.len(),
+            None => return iend - istart,
         };
         let dictLowestIndex = dms.window.dictLimit;
         let dictEndIndex = dms.window.nextSrc;
@@ -2008,8 +2006,11 @@ pub fn ZSTD_compressBlock_lazy_generic(
         }
     }
     if isDxS {
+        // Upstream only asserts here. Treat the whole block as literals
+        // (its size, not the window view's) rather than walk invalid reps.
+        debug_assert!(offset_1 <= dictAndPrefixLength && offset_2 <= dictAndPrefixLength);
         if offset_1 > dictAndPrefixLength || offset_2 > dictAndPrefixLength {
-            return src.len();
+            return iend - istart;
         }
     }
 

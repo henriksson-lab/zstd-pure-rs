@@ -492,7 +492,7 @@ pub fn mtfuzz(seed: u64, count: usize, max: usize) -> usize {
     let dicts = dicts(&corpus);
     let mut failures = 0;
     let mut skipped = 0;
-    let mut shared = 0;
+    let mut rejected_pledge = 0;
     for i in 0..count {
         let s = seed.wrapping_add(i as u64);
         let mut rng = Rng::new(s);
@@ -529,15 +529,8 @@ pub fn mtfuzz(seed: u64, count: usize, max: usize) -> usize {
             .unwrap_or_else(|_| Err("Rust PANIC".into()));
         let ok = match (&cres, &rres) {
             (Ok(a), Ok(b)) if a == b => {
-                // Same bytes; also check they are a valid frame. A wrong
-                // pledged size goes unnoticed by upstream's multi-threaded
-                // path when the frame has several jobs (shared bug,
-                // docs/PARITY_STATUS.md).
                 let dec = c_decompress(a, &case.dict, src.len());
                 if dec.as_deref() == Ok(src.as_slice()) {
-                    true
-                } else if case.pledged.is_some_and(|d| d != 0) {
-                    shared += 1;
                     true
                 } else {
                     println!("seed {s}: SAME BYTES BUT FRAME INVALID ({:?}) | {desc}", dec.map(|_| "wrong content"));
@@ -547,7 +540,7 @@ pub fn mtfuzz(seed: u64, count: usize, max: usize) -> usize {
             (Ok(a), Ok(b)) => {
                 let dec = c_decompress(b, &case.dict, src.len());
                 let valid = dec.as_deref() == Ok(src.as_slice());
-                if timing_dependent(&case) && (valid || case.pledged.is_some_and(|d| d != 0)) {
+                if timing_dependent(&case) && valid {
                     // Upstream's job boundaries depend on worker timing
                     // here (POOL_tryAdd back-pressure, partially flushed
                     // jobs); only validity is checked.
@@ -567,6 +560,15 @@ pub fn mtfuzz(seed: u64, count: usize, max: usize) -> usize {
                 println!("seed {s}: both error C {a} / Rust {b}");
                 true
             }
+            (Ok(_), Err(error))
+                if !case.oneshot
+                    && case.pledged.is_some_and(|delta| delta != 0)
+                    && error == &format!("compressStream2: {}", ZSTD_getErrorString(ErrorCode::SrcSizeWrong)) =>
+            {
+                // Upstream may accept a wrong pledge on a multi-job frame.
+                rejected_pledge += 1;
+                true
+            }
             _ => {
                 println!("seed {s}: RESULT MISMATCH C {:?} Rust {:?} | {desc}",
                     cres.as_ref().map(|v| v.len()), rres.as_ref().map(|v| v.len()));
@@ -579,7 +581,7 @@ pub fn mtfuzz(seed: u64, count: usize, max: usize) -> usize {
             println!("seed {s}: ok | {desc}");
         }
     }
-    println!("mtfuzz: {count} cases, {failures} failures, {skipped} skipped (upstream timing-dependent), {shared} same invalid frame as upstream (wrong pledged size)");
+    println!("mtfuzz: {count} cases, {failures} failures, {skipped} skipped (upstream timing-dependent), {rejected_pledge} wrong pledges rejected only by Rust");
     failures
 }
 

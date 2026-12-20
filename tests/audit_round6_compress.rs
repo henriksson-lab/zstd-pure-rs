@@ -10,6 +10,7 @@ struct CountingAlloc;
 
 thread_local! {
     static LIVE_BYTES: Cell<isize> = const { Cell::new(0) };
+    static FAIL_ALLOCATION_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 fn track(delta: isize) {
@@ -18,6 +19,19 @@ fn track(delta: isize) {
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_ALLOCATION_AFTER.try_with(|remaining| match remaining.get() {
+            Some(0) => {
+                remaining.set(None);
+                true
+            }
+            Some(count) => {
+                remaining.set(Some(count - 1));
+                false
+            }
+            None => false,
+        }).unwrap_or(false) {
+            return std::ptr::null_mut();
+        }
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             track(layout.size() as isize);
@@ -51,6 +65,22 @@ fn live_bytes() -> isize {
     LIVE_BYTES.with(|c| c.get())
 }
 
+#[test]
+fn dict_header_size_reports_entropy_allocation_failure() {
+    let dict = include_bytes!("fixtures/r5_optassert.dict");
+    let expected = ZDICT_getDictHeaderSize(dict);
+    assert!(!ZSTD_isError(expected));
+    let before = live_bytes();
+    for allocation in 0..4 {
+        FAIL_ALLOCATION_AFTER.with(|remaining| remaining.set(Some(allocation)));
+        let result = ZDICT_getDictHeaderSize(dict);
+        FAIL_ALLOCATION_AFTER.with(|remaining| assert_eq!(remaining.replace(None), None));
+        assert_eq!(ZSTD_getErrorCode(result), zstd_pure_rs::ErrorCode::MemoryAllocation);
+        assert_eq!(live_bytes(), before);
+    }
+    assert_eq!(ZDICT_getDictHeaderSize(dict), expected);
+}
+
 fn seq(offset: u32, litLength: u32, matchLength: u32) -> ZSTD_Sequence {
     ZSTD_Sequence { offset, litLength, matchLength, rep: 0 }
 }
@@ -81,10 +111,10 @@ fn initStaticCDict_failure_does_not_leak() {
     let ws: &mut [u8] = unsafe {
         std::slice::from_raw_parts_mut(workspace.as_mut_ptr() as *mut u8, workspace.len() * 8)
     };
-    assert!(ZSTD_initStaticCDict(ws, &dict, cParams).is_none());
+    assert!(ZSTD_initStaticCDict(ws, &dict, ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, ZSTD_dictContentType_e::ZSTD_dct_auto, cParams).is_none());
     let before = live_bytes();
     for _ in 0..8 {
-        assert!(ZSTD_initStaticCDict(ws, &dict, cParams).is_none());
+        assert!(ZSTD_initStaticCDict(ws, &dict, ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, ZSTD_dictContentType_e::ZSTD_dct_auto, cParams).is_none());
     }
     assert_eq!(live_bytes(), before);
 }

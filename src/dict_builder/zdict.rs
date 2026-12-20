@@ -112,8 +112,10 @@ fn ZDICT_countEStats(
     matchlengthCount: &mut [u32],
     litlengthCount: &mut [u32],
     repOffsets: &mut [u32],
+    literalsLeft: &mut u32,
+    sequencesLeft: &mut u32,
     src: &[u8],
-) {
+) -> usize {
     let blockSizeMax = core::cmp::min(ZSTD_BLOCKSIZE_MAX, 1usize << params.cParams.windowLog);
     let mut srcSize = src.len();
     if srcSize > blockSizeMax {
@@ -123,20 +125,29 @@ fn ZDICT_countEStats(
     {
         let errorCode = ZSTD_compressBegin_usingCDict_deprecated(&mut esr.zc, &esr.dict);
         if ERR_isError(errorCode) {
-            return;
+            return errorCode;
         }
     }
     let cSize = ZSTD_compressBlock_deprecated(&mut esr.zc, &mut esr.workPlace, src);
     if ERR_isError(cSize) {
-        return;
+        return cSize;
     }
 
     if cSize != 0 {
         /* if == 0; block is not compressible */
         let seqStorePtr = match esr.zc.seqStore.as_mut() {
             Some(s) => s,
-            None => return,
+            None => return 0,
         };
+        let nbSeq = seqStorePtr.sequences.len();
+        let Some(nextLiterals) = literalsLeft.checked_sub(seqStorePtr.literals.len() as u32) else {
+            return ERROR(ErrorCode::DictionaryCreationFailed);
+        };
+        let Some(nextSequences) = sequencesLeft.checked_sub(nbSeq as u32) else {
+            return ERROR(ErrorCode::DictionaryCreationFailed);
+        };
+        *literalsLeft = nextLiterals;
+        *sequencesLeft = nextSequences;
 
         /* literals stats */
         for &b in &seqStorePtr.literals {
@@ -144,7 +155,6 @@ fn ZDICT_countEStats(
         }
 
         /* seqStats */
-        let nbSeq = seqStorePtr.sequences.len();
         ZSTD_seqToCodes(seqStorePtr);
 
         for u in 0..nbSeq {
@@ -171,10 +181,13 @@ fn ZDICT_countEStats(
             if offset2 as usize >= MAXREPOFFSET {
                 offset2 = 0;
             }
-            repOffsets[offset1 as usize] += 3;
-            repOffsets[offset2 as usize] += 1;
+            let first = &mut repOffsets[offset1 as usize];
+            *first = first.wrapping_add(3);
+            let second = &mut repOffsets[offset2 as usize];
+            *second = second.wrapping_add(1);
         }
     }
+    0
 }
 
 /// Port of `ZDICT_totalSampleSize`.
@@ -230,7 +243,7 @@ fn ZDICT_analyzeEntropy(
     dictBufferSize: usize,
 ) -> usize {
     let mut countLit = [0u32; 256];
-    let mut hufTable = vec![0 as HUF_CElt; 257];
+    let mut hufTable = [0 as HUF_CElt; 257];
     let mut offcodeCount = [0u32; OFFCODE_MAX as usize + 1];
     let mut offcodeNCount = [0i16; OFFCODE_MAX as usize + 1];
     // Rust: a size whose u32 cast wraps (upstream truncates, and can pass 0
@@ -254,7 +267,7 @@ fn ZDICT_analyzeEntropy(
     let mut eSize: usize = 0;
     let totalSrcSize = ZDICT_totalSampleSize(fileSizes, nbFiles);
     let averageSampleSize = totalSrcSize / (nbFiles as usize + (nbFiles == 0) as usize);
-    let mut wksp = vec![0u32; HUF_CTABLE_WORKSPACE_SIZE_U32];
+    let mut wksp = [0u32; HUF_CTABLE_WORKSPACE_SIZE_U32];
 
     /* init */
     if offcodeMax > OFFCODE_MAX {
@@ -291,15 +304,21 @@ fn ZDICT_analyzeEntropy(
         (Some(d), Some(z)) => EStats_ress_t {
             dict: d,
             zc: z,
-            workPlace: vec![0u8; ZSTD_BLOCKSIZE_MAX],
+            workPlace: match super::training_vec(ZSTD_BLOCKSIZE_MAX, 0u8) {
+                Ok(workspace) => workspace,
+                Err(error) => return error,
+            },
         },
         _ => return ERROR(ErrorCode::MemoryAllocation),
     };
 
     /* collect stats on all samples */
     let mut sample_pos: usize = 0;
+    // Keep literal and sequence totals in U32 (upstream would wrap).
+    let mut literalsLeft = u32::MAX - countLit.len() as u32;
+    let mut sequencesLeft = u32::MAX - (offcodeMax.max(MaxML).max(MaxLL) + 1);
     for u in 0..nbFiles as usize {
-        ZDICT_countEStats(
+        let status = ZDICT_countEStats(
             &mut esr,
             &params,
             &mut countLit,
@@ -307,12 +326,25 @@ fn ZDICT_analyzeEntropy(
             &mut matchLengthCount,
             &mut litLengthCount,
             &mut repOffset,
+            &mut literalsLeft,
+            &mut sequencesLeft,
             &srcBuffer[sample_pos..sample_pos + fileSizes[u]],
         );
+        if status == ERROR(ErrorCode::MemoryAllocation)
+            || status == ERROR(ErrorCode::DictionaryCreationFailed)
+        {
+            return status;
+        }
         sample_pos += fileSizes[u];
     }
 
     /* analyze, build stats, starting with literals */
+    // HUF_buildTree seeds unbuilt parents with 1<<30; a leaf at or above
+    // that is ordered after them, and upstream then merges unbuilt nodes.
+    // Totals may exceed it (the root is never compared), single symbols may not.
+    if countLit.iter().any(|&c| c >= 1 << 30) {
+        return ERROR(ErrorCode::DictionaryCreationFailed);
+    }
     {
         let mut maxNbBits = HUF_buildCTable_wksp(&mut hufTable, &countLit, 255, huffLog, &mut wksp);
         if ERR_isError(maxNbBits) {
@@ -389,7 +421,7 @@ fn ZDICT_analyzeEntropy(
 
     /* write result to buffer */
     {
-        let mut writeWksp = vec![0u8; HUF_WRITE_CTABLE_WORKSPACE_SIZE + 64];
+        let mut writeWksp = [0u8; HUF_WRITE_CTABLE_WORKSPACE_SIZE + 64];
         let hhSize = HUF_writeCTable_wksp(
             &mut dstBuffer[pos..],
             &hufTable,
@@ -476,7 +508,9 @@ pub fn ZDICT_getDictHeaderSize(dictBuffer: &[u8]) -> usize {
     // C uses a single ZSTD_compressedBlockState_t {rep, entropy}; the Rust
     // crate splits it (and the HUF workspace is internal to ZSTD_loadCEntropy).
     let mut rep = [0u32; 3];
-    let mut entropy = ZSTD_entropyCTables_t::default();
+    let Some(mut entropy) = ZSTD_entropyCTables_t::try_new() else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
     ZSTD_reset_compressedBlockState(&mut rep, &mut entropy);
     ZSTD_loadCEntropy(&mut entropy, &mut rep, dictBuffer)
 }
@@ -640,11 +674,11 @@ fn ZDICT_tryMerge(
                 // Upstream: `size_t addedLength = MAX(elt.length - table[u].length, 1)`:
                 // the U32 difference wraps, and the savings product is a size_t.
                 let addedLength =
-                    core::cmp::max(elt.length.wrapping_sub(table[u as usize].length), 1) as u64;
+                    core::cmp::max(elt.length.wrapping_sub(table[u as usize].length), 1) as usize;
                 table[u as usize].pos = elt.pos;
                 table[u as usize].savings = table[u as usize]
                     .savings
-                    .wrapping_add((elt.savings as u64 * addedLength / elt.length as u64) as u32);
+                    .wrapping_add(((elt.savings as usize).wrapping_mul(addedLength) / elt.length as usize) as u32);
                 table[u as usize].length = core::cmp::min(elt.length, table[u as usize].length + 1);
                 return u;
             }
@@ -923,7 +957,7 @@ fn ZDICT_analyzePos(
         /* calculate savings */
         savings[5] = 0;
         for u in MINMATCHLENGTH..=maxLength {
-            savings[u] = savings[u - 1] + (lengthList[u] * (u as u32 - 3));
+            savings[u] = savings[u - 1].wrapping_add(lengthList[u].wrapping_mul(u as u32 - 3));
         }
 
         solution.pos = pos as u32;
@@ -1098,7 +1132,19 @@ fn ZDICT_trainFromBuffer_unsafe_legacy(
         return status;
     }
 
-    /* (display of best matches omitted — diagnostics only) */
+    /* display best matches: printing dropped, but upstream's bounds check
+     * runs only at notificationLevel >= 3 and changes the result. */
+    if params.zParams.notificationLevel >= 3 {
+        let nb = dictList[0].pos.min(25);
+        for item in dictList.iter().take(nb as usize).skip(1) {
+            let (pos, length) = (item.pos, item.length);
+            if pos as usize > samplesBuffSize
+                || pos.wrapping_add(length) as usize > samplesBuffSize
+            {
+                return ERROR(ErrorCode::Generic); /* should never happen */
+            }
+        }
+    }
 
     /* create dictionary */
     {
@@ -1373,8 +1419,10 @@ fn ZDICT_addEntropyTablesFromBuffer_advanced(
 
     /* calculate entropy tables (content currently sits at the buffer end) */
     {
-        let content: Vec<u8> =
-            dictBuffer[dictBufferCapacity - dictContentSize..dictBufferCapacity].to_vec();
+        let content = match super::training_copy(&dictBuffer[dictBufferCapacity - dictContentSize..dictBufferCapacity]) {
+            Ok(content) => content,
+            Err(error) => return error,
+        };
         let eSize = ZDICT_analyzeEntropy(
             &mut dictBuffer[hSize..dictBufferCapacity],
             compressionLevel,

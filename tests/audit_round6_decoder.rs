@@ -70,7 +70,7 @@ fn static_ddict_failure_does_not_leak() {
     TRACK.with(|t| t.set(true));
     let before = LIVE.load(Ordering::SeqCst);
     for _ in 0..4 {
-        let r = ZSTD_initStaticDDict(wksp, &dict);
+        let r = ZSTD_initStaticDDict(wksp, &dict, ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef, ZSTD_dictContentType_e::ZSTD_dct_auto);
         assert!(r.is_none());
     }
     let after = LIVE.load(Ordering::SeqCst);

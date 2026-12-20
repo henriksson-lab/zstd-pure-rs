@@ -15,6 +15,30 @@ pub mod xxhash;
 pub mod zstd_common;
 pub(crate) mod zstd_internal;
 
+/// Allocate an ordinary global-allocator Box while preserving allocation failure.
+pub(crate) fn try_box<T>(value: T) -> Option<Box<T>> {
+    let layout = std::alloc::Layout::new::<T>();
+    if layout.size() == 0 {
+        return Some(Box::new(value));
+    }
+
+    // SAFETY: layout is nonzero and comes from T. On success the global
+    // allocator gives this call uniquely owned, properly aligned storage.
+    let ptr = core::ptr::NonNull::new(unsafe { std::alloc::alloc(layout) }.cast::<T>())?;
+    // SAFETY: initialize the allocation before handing ownership to Box.
+    unsafe {
+        ptr.as_ptr().write(value);
+        Some(Box::from_raw(ptr.as_ptr()))
+    }
+}
+
+pub(crate) fn try_filled_vec<T: Copy>(count: usize, value: T) -> Option<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(count).ok()?;
+    buffer.resize(count, value);
+    Some(buffer)
+}
+
 /// Upstream `lib/common/fse.h` namespace (crate-internal header mirror).
 ///
 /// The translated implementation is split across `entropy_common`,

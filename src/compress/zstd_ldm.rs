@@ -107,22 +107,39 @@ impl ldmState_t {
 
     /// Allocates tables for parameters resolved by `ZSTD_ldm_adjustParameters`.
     pub(crate) fn try_new(params: &ldmParams_t) -> Option<Self> {
+        let mut state = Self {
+            window: ZSTD_window_t::default(),
+            hashTable: Vec::new(),
+            loadedDictEnd: 0,
+            bucketOffsets: Vec::new(),
+            splitIndices: [0; LDM_BATCH_SIZE],
+            matchCandidates: [ldmMatchCandidate_t::default(); LDM_BATCH_SIZE],
+        };
+        state.try_reset(params)?;
+        Some(state)
+    }
+
+    /// Begin a new LDM window while reusing any tables that already fit.
+    pub(crate) fn try_reset(&mut self, params: &ldmParams_t) -> Option<()> {
         let hash_size = 1usize << params.hashLog;
         let bucket_count = 1usize << (params.hashLog - params.bucketSizeLog);
-        let mut hash_table = Vec::new();
-        let mut bucket_offsets = Vec::new();
-        hash_table.try_reserve_exact(hash_size).ok()?;
-        bucket_offsets.try_reserve_exact(bucket_count).ok()?;
-        hash_table.resize(hash_size, ldmEntry_t::default());
-        bucket_offsets.resize(bucket_count, 0);
-        Some(Self {
-            window: ZSTD_window_t::default(),
-            hashTable: hash_table,
-            loadedDictEnd: 0,
-            bucketOffsets: bucket_offsets,
-            splitIndices: [0usize; LDM_BATCH_SIZE],
-            matchCandidates: [ldmMatchCandidate_t::default(); LDM_BATCH_SIZE],
-        })
+        // A reset never needs the old entries. Release undersized tables
+        // before allocating replacements, as the serial C reset does.
+        if self.hashTable.capacity() < hash_size {
+            self.hashTable = Vec::new();
+            self.hashTable.try_reserve_exact(hash_size).ok()?;
+        }
+        if self.bucketOffsets.capacity() < bucket_count {
+            self.bucketOffsets = Vec::new();
+            self.bucketOffsets.try_reserve_exact(bucket_count).ok()?;
+        }
+        self.hashTable.clear();
+        self.hashTable.resize(hash_size, ldmEntry_t::default());
+        self.bucketOffsets.clear();
+        self.bucketOffsets.resize(bucket_count, 0);
+        self.window = ZSTD_window_t::default();
+        self.loadedDictEnd = 0;
+        Some(())
     }
 }
 
@@ -519,13 +536,20 @@ impl RawSeqStore_t {
     /// Allocate a fresh store with room for `capacity` sequences. All
     /// slots start zeroed; `size` / `pos` start at 0.
     pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            seq: vec![rawSeq::default(); capacity],
+        Self::try_with_capacity(capacity).expect("LDM sequence store allocation")
+    }
+
+    pub(crate) fn try_with_capacity(capacity: usize) -> Option<Self> {
+        let mut seq = Vec::new();
+        seq.try_reserve_exact(capacity).ok()?;
+        seq.resize(capacity, rawSeq::default());
+        Some(Self {
+            seq,
             pos: 0,
             posInSequence: 0,
             size: 0,
             capacity,
-        }
+        })
     }
 }
 

@@ -38,26 +38,96 @@ fn zstd_max_input_size_matches_upstream_per_word_width() {
     // block_margin` terms. Drift would change the max payload
     // size accepted, a silent ABI-level change.
     if core::mem::size_of::<usize>() == 8 {
-        assert_eq!(ZSTD_MAX_INPUT_SIZE, 0xFF00FF00FF00FF00);
+        assert_eq!(ZSTD_MAX_INPUT_SIZE as u64, 0xFF00FF00FF00FF00);
     } else {
         assert_eq!(ZSTD_MAX_INPUT_SIZE, 0xFF00FF00);
     }
 }
 
+/// Upstream's `_usingCCtxParams` estimates leave `auto` choices as they
+/// are: the CStream estimate resolves the row matcher from the raw
+/// `params->cParams` (strategy 0 when only a level is set, so the chain
+/// table is counted instead of the row tables) and neither estimate counts
+/// LDM that `auto` would turn on. Checked against upstream with a C probe.
 #[test]
-fn matchLengthHalfIsZero_matches_upstream_endianness_contract() {
-    if crate::common::mem::MEM_isLittleEndian() != 0 {
-        assert!(matchLengthHalfIsZero(0x0000_0000_FFFF_FFFF));
-        assert!(matchLengthHalfIsZero(7));
-        assert!(!matchLengthHalfIsZero(0x0000_0001_0000_0000));
-    } else {
-        assert!(matchLengthHalfIsZero(0xFFFF_FFFF_0000_0000));
-        assert!(!matchLengthHalfIsZero(0x0000_0000_FFFF_FFFF));
+fn workspace_estimates_leave_automatic_choices_unresolved_like_upstream() {
+    use crate::compress::match_state::ZSTD_resolveRowMatchFinderMode;
+    use crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::*;
+    use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
+
+    let mut automatic = ZSTD_CCtx_params::default();
+    ZSTD_CCtxParams_init(&mut automatic, 5);
+    automatic.cParams.hashLog = 20;
+    automatic.cParams.chainLog = 10;
+    let effective = ZSTD_getCParamsFromCCtxParams(
+        &automatic, ZSTD_CONTENTSIZE_UNKNOWN, 0, ZSTD_CParamMode_e::ZSTD_cpm_noAttachDict,
+    );
+    let mut explicit = automatic;
+    explicit.useRowMatchFinder = ZSTD_resolveRowMatchFinderMode(ZSTD_ps_auto, &effective);
+    assert_eq!(explicit.useRowMatchFinder, ZSTD_ps_enable);
+    // CCtx estimate resolves from the derived cParams: same as explicit.
+    assert_eq!(
+        ZSTD_estimateCCtxSize_usingCCtxParams(&automatic),
+        ZSTD_estimateCCtxSize_usingCCtxParams(&explicit),
+    );
+    // CStream estimate resolves from the raw cParams: differs.
+    assert_ne!(
+        ZSTD_estimateCStreamSize_usingCCtxParams(&automatic),
+        ZSTD_estimateCStreamSize_usingCCtxParams(&explicit),
+    );
+
+    automatic.cParams.strategy = crate::compress::zstd_compress_sequences::ZSTD_btopt;
+    automatic.cParams.windowLog = 27;
+    explicit = automatic;
+    explicit.ldmEnable = ZSTD_ps_enable;
+    explicit.ldmParams.enableLdm = ZSTD_ps_enable;
+    for estimate in [ZSTD_estimateCCtxSize_usingCCtxParams, ZSTD_estimateCStreamSize_usingCCtxParams] {
+        let size = estimate(&automatic);
+        assert!(!ERR_isError(size));
+        assert!(size < estimate(&explicit), "auto LDM is not counted");
     }
 }
 
 #[test]
-fn get1BlockSummary_stops_at_terminator_and_sums_packed_halves() {
+fn dedicated_dictionary_reset_reserves_the_chain_with_row_matching() {
+    use crate::compress::match_state::ZSTD_MatchState_t;
+    use crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable;
+
+    let cparams = ZSTD_dedicatedDictSearch_getCParams(5, 4096);
+    assert!(ZSTD_dedicatedDictSearch_isSupported(&cparams));
+    let mut state = ZSTD_MatchState_t::without_tables(cparams);
+    state.dedicatedDictSearch = 1;
+    assert_eq!(ZSTD_reset_matchState(
+        &mut state, &cparams, ZSTD_ps_enable, ZSTD_compResetPolicy_e::ZSTDcrp_makeClean,
+        ZSTD_indexResetPolicy_e::ZSTDirp_reset, ZSTD_resetTarget_e::ZSTD_resetTarget_CDict,
+    ), 0);
+    assert_eq!(state.chainTable.len(), 1 << cparams.chainLog);
+}
+
+#[test]
+fn get1BlockSummary_rejects_overflowing_lengths() {
+    let seqs = [
+        ZSTD_Sequence { offset: 1, litLength: u32::MAX - 4, matchLength: 4, rep: 0 },
+        ZSTD_Sequence { offset: 0, litLength: 5, matchLength: 0, rep: 0 },
+    ];
+    let summary = ZSTD_get1BlockSummary(&seqs);
+    assert_eq!(summary.nbSequences, ERROR(ErrorCode::ExternalSequencesInvalid));
+}
+
+#[test]
+fn convertBlockSequences_rejects_lengths_beyond_the_extended_field() {
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    for (litLength, matchLength) in [(1 << 17, 4), (0, (1 << 17) + crate::compress::seq_store::MINMATCH)] {
+        let seqs = [
+            ZSTD_Sequence { offset: 1, litLength, matchLength, rep: 0 },
+            ZSTD_Sequence::default(),
+        ];
+        assert_eq!(ZSTD_convertBlockSequences(&mut cctx, &seqs, false), ERROR(ErrorCode::ExternalSequencesInvalid));
+    }
+}
+
+#[test]
+fn get1BlockSummary_stops_at_terminator_and_totals_lengths() {
     let seqs = [
         ZSTD_Sequence {
             offset: 11,
@@ -763,6 +833,22 @@ fn CCtx_refThreadPool_and_sizeof_mtctx_track_attached_pool() {
     );
     assert_eq!(ZSTD_CCtx_refThreadPool(&mut cctx, None), 0);
     assert_eq!(ZSTD_sizeof_mtctx(&cctx), 0);
+}
+
+#[cfg(feature = "mt")]
+#[test]
+fn sizeof_cctx_includes_its_live_mt_context() {
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    assert_eq!(ZSTD_sizeof_mtctx(&cctx), 0);
+    let status = ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_nbWorkers, 1);
+    assert!(!ERR_isError(status));
+    let src = vec![b'a'; 2 * 1024 * 1024];
+    let mut dst = vec![0; ZSTD_compressBound(src.len())];
+    assert!(!ERR_isError(ZSTD_compress2(&mut cctx, &mut dst, &src)));
+    let mt_size = crate::compress::zstdmt_compress::ZSTDMT_sizeof_CCtx(cctx.mtctx.as_ref().unwrap());
+    assert!(mt_size >= ZSTD_BLOCKSIZE_MAX);
+    assert_eq!(ZSTD_sizeof_mtctx(&cctx), mt_size);
+    assert!(ZSTD_sizeof_CStream(&cctx) >= mt_size + core::mem::size_of::<ZSTD_CCtx>());
 }
 
 #[cfg(feature = "mt")]
@@ -4804,7 +4890,7 @@ fn zstd_public_api_surface_touches_every_entry_point() {
         let cstream = ZSTD_initStaticCStream(bytes).expect("static cstream");
         assert_eq!(cstream.stage, ZSTD_compressionStage_e::ZSTDcs_created);
         let cp = ZSTD_getCParams(3, 0, 0);
-        let cdict = ZSTD_initStaticCDict(bytes, b"dict", cp).expect("static cdict");
+        let cdict = ZSTD_initStaticCDict(bytes, b"dict", crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto, cp).expect("static cdict");
         assert_eq!(cdict.dictContent, b"dict");
         assert_eq!(cdict.cParams.strategy as u32, cp.strategy as u32);
         assert_eq!(cdict.cParams.windowLog, cp.windowLog);
@@ -5406,6 +5492,15 @@ fn zstd_public_api_surface_touches_every_entry_point() {
     assert_eq!(ZSTD_checkCParams(fixed), 0);
     assert!(fixed.minMatch <= 7);
 
+    // srcSize 0 means "unknown" (upstream maps it), so level-19 params
+    // pass through unshrunk instead of being sized for an empty input.
+    let l19 = ZSTD_getCParams(19, 0, 0);
+    let adj = ZSTD_adjustCParams(l19, 0, 0);
+    assert_eq!(
+        (adj.windowLog, adj.chainLog, adj.hashLog),
+        (l19.windowLog, l19.chainLog, l19.hashLog)
+    );
+
     // cycleLog: btlazy2+ → hashLog-1, others → hashLog.
     assert_eq!(ZSTD_cycleLog(20, 5), 20); // lazy2
     assert_eq!(ZSTD_cycleLog(20, 6), 19); // btlazy2
@@ -5580,6 +5675,23 @@ fn zstd_public_api_surface_touches_every_entry_point() {
 
     assert!(ZSTD_cycleLog(17, 6) < 17);
     assert!(ZSTD_dictAndWindowLog(20, 1 << 10, 0) >= 1);
+}
+
+#[test]
+fn static_cdict_requires_an_aligned_workspace_for_the_dictionary() {
+    use crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy;
+
+    let dict = b"static dictionary contents";
+    let cparams = ZSTD_getCParams(3, 0, dict.len());
+    let needed = ZSTD_estimateCDictSize_advanced(dict.len(), cparams, ZSTD_dlm_byCopy);
+    assert!(!ERR_isError(needed));
+    let mut buffer = vec![0; needed + 12];
+    let offset = buffer.as_ptr().align_offset(8);
+    let workspace = &mut buffer[offset..];
+    assert!(ZSTD_initStaticCDict(&mut workspace[..needed - 1], dict, crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto, cparams).is_none());
+    assert!(ZSTD_initStaticCDict(&mut workspace[4..], dict, crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto, cparams).is_none());
+    let cdict = ZSTD_initStaticCDict(&mut workspace[..needed], dict, crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto, cparams).unwrap();
+    assert_eq!(cdict.compressionLevel, ZSTD_NO_CLEVEL);
 }
 
 #[test]
@@ -7419,6 +7531,86 @@ fn build_seq_store_uses_registered_sequence_producer() {
 }
 
 #[test]
+fn panicking_sequence_producer_preserves_stream_buffers() {
+    fn producer(
+        _: usize,
+        _: &mut [ZSTD_Sequence],
+        _: &[u8],
+        _: &[u8],
+        _: i32,
+        _: usize,
+    ) -> usize {
+        panic!("sequence producer failed")
+    }
+
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    ZSTD_registerSequenceProducer(&mut cctx, 0, Some(producer));
+    let source = [b'a'; 128];
+    let (mut input_pos, mut output_pos) = (0, 0);
+    let status = ZSTD_compressStream2(
+        &mut cctx, &mut [0; 1], &mut output_pos, &source, &mut input_pos,
+        ZSTD_EndDirective::ZSTD_e_end,
+    );
+    assert_eq!(status, ERROR(ErrorCode::SequenceProducerFailed));
+    assert!(cctx.inBuffSize > 0 && cctx.outBuffSize > 0);
+    assert_eq!(cctx.inBuff.len(), cctx.inBuffSize);
+    assert_eq!(cctx.outBuff.len(), cctx.outBuffSize);
+
+    assert_eq!(ZSTD_CCtx_reset(&mut cctx, ZSTD_ResetDirective::ZSTD_reset_session_only), 0);
+    assert!(!ERR_isError(ZSTD_CCtx_setParameter(
+        &mut cctx, ZSTD_cParameter::ZSTD_c_enableSeqProducerFallback, 1,
+    )));
+    let mut frame = vec![0; ZSTD_compressBound(source.len())];
+    let size = ZSTD_compress2(&mut cctx, &mut frame, &source);
+    assert!(!ERR_isError(size));
+    let mut restored = [0; 128];
+    assert_eq!(
+        crate::decompress::zstd_decompress::ZSTD_decompress(&mut restored, &frame[..size]),
+        source.len(),
+    );
+    assert_eq!(restored, source);
+}
+
+#[test]
+fn bufferless_frame_header_failure_does_not_retain_input() {
+    type CompressChunk = fn(&mut ZSTD_CCtx, &mut [u8], &[u8]) -> usize;
+    for compress in [ZSTD_compressContinue as CompressChunk, ZSTD_compressEnd] {
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        let source = [b'a'; 128];
+        let mut small = [0; ZSTD_FRAMEHEADERSIZE_MAX - 1];
+        assert_eq!(compress(&mut cctx, &mut small, &source), ERROR(ErrorCode::StageWrong));
+        assert_eq!(ZSTD_compressBegin(&mut cctx, 3), 0);
+        assert_eq!(compress(&mut cctx, &mut small, &source), ERROR(ErrorCode::DstSizeTooSmall));
+        assert_eq!(cctx.winRetainAddr, 0);
+        assert!(cctx.winOwned.iter().all(Vec::is_empty));
+        assert_eq!(cctx.stage, ZSTD_compressionStage_e::ZSTDcs_init);
+        let mut output = vec![0; ZSTD_compressBound(source.len())];
+        assert!(!ERR_isError(compress(&mut cctx, &mut output, &source)));
+    }
+}
+
+#[test]
+fn copy_cctx_keeps_block_input_contiguous() {
+    let src: Vec<u8> = (0..=255).cycle().take(512).collect();
+    let mut original = ZSTD_createCCtx().unwrap();
+    let mut copied = ZSTD_createCCtx().unwrap();
+    assert_eq!(ZSTD_compressBegin(&mut original, 1), 0);
+    let mut scratch = [0; 1024];
+    let first = ZSTD_compressBlock(&mut original, &mut scratch, &src[..256]);
+    assert!(!ERR_isError(first));
+    assert_eq!(ZSTD_copyCCtx(&mut copied, &original, 0), 0);
+    assert_eq!(copied.winRetainAddr, src[256..].as_ptr() as usize);
+
+    let mut out = [0; 1024];
+    let a = ZSTD_compressBlock(&mut original, &mut scratch, &src[256..]);
+    let b = ZSTD_compressBlock(&mut copied, &mut out, &src[256..]);
+    assert!((1..out.len()).contains(&a));
+    assert_eq!(a, b);
+    assert_eq!(&scratch[..a], &out[..b]);
+    assert_eq!(copied.winOwned[0].len(), src.len());
+}
+
+#[test]
 fn build_seq_store_falls_back_when_sequence_producer_errors_and_fallback_enabled() {
     fn failing_producer(
         _state: usize,
@@ -7588,7 +7780,7 @@ fn build_seq_store_rejects_invalid_sequence_producer_output() {
     let rc = zstd_test_buildSeqStore(&mut cctx, b"0123456789abcdef");
     assert_eq!(
         crate::common::error::ERR_getErrorCode(rc),
-        ErrorCode::Generic
+        ErrorCode::SequenceProducerFailed
     );
 }
 

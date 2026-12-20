@@ -5,6 +5,26 @@
 use zstd_pure_rs::common::xxhash::XXH64;
 use zstd_pure_rs::prelude::*;
 
+#[test]
+fn static_dstream_enforces_workspace_budget_and_rejects_multiple_dicts() {
+    let mut workspace = vec![0u64; ZSTD_estimateDCtxSize().div_ceil(8)];
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(workspace.as_mut_ptr().cast::<u8>(), workspace.len() * 8)
+    };
+    let dctx = ZSTD_initStaticDStream(bytes).unwrap();
+    assert_eq!(ZSTD_getErrorCode(ZSTD_DCtx_setParameter(
+        dctx, ZSTD_dParameter::ZSTD_d_refMultipleDDicts, 1,
+    )), ErrorCode::ParameterUnsupported);
+
+    let src = vec![b'x'; ZSTD_BLOCKSIZE_MAX];
+    let mut frame = vec![0; ZSTD_compressBound(src.len())];
+    let size = ZSTD_compress(&mut frame, &src, 3);
+    assert!(!ZSTD_isError(size));
+    let (mut ip, mut op) = (0, 0);
+    let rc = ZSTD_decompressStream(dctx, &mut [], &mut op, &frame[..size - 1], &mut ip);
+    assert_eq!(ZSTD_getErrorCode(rc), ErrorCode::MemoryAllocation);
+}
+
 struct Xs32(u32);
 impl Xs32 {
     fn next(&mut self) -> u32 {
@@ -227,4 +247,19 @@ fn failed_block_keeps_saved_repcodes() {
         assert_eq!(r, 1000);
         assert_eq!(fnv(&out[op..op + r]), expected, "fail={fail}");
     }
+}
+
+/// The prefetching ("long") sequence decoder runs for a freshly loaded
+/// DDict. Upstream rejects an unfinished bitstream before executing the
+/// last queued sequences, so a corrupted frame reports corruption even when
+/// one of those sequences would also overflow `dst`.
+#[test]
+fn long_decoder_checks_bitstream_end_before_finishing_queue() {
+    let frame = include_bytes!("fixtures/long_decoder_unfinished_bitstream.zst");
+    let dict = include_bytes!("fixtures/long_decoder_unfinished_bitstream.dict");
+    let ddict = ZSTD_createDDict(dict).unwrap();
+    let mut dctx = ZSTD_createDCtx();
+    let mut out = vec![0u8; 1962];
+    let r = ZSTD_decompress_usingDDict(&mut dctx, &mut out, frame, &ddict);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::CorruptionDetected); // upstream
 }

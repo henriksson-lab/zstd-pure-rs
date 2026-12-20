@@ -91,19 +91,28 @@ impl SeqStore_t {
     /// can write past `litLength` without checking — mirroring
     /// upstream's `litLimit_w = litLimit - WILDCOPY_OVERLENGTH` slack.
     pub fn with_capacity(maxNbSeq: usize, maxNbLit: usize) -> Self {
-        Self {
-            sequences: Vec::with_capacity(maxNbSeq),
-            literals: Vec::with_capacity(
-                maxNbLit + crate::common::zstd_internal::WILDCOPY_OVERLENGTH,
-            ),
-            llCode: Vec::with_capacity(maxNbSeq),
-            mlCode: Vec::with_capacity(maxNbSeq),
-            ofCode: Vec::with_capacity(maxNbSeq),
+        Self::try_with_capacity(maxNbSeq, maxNbLit).expect("sequence store allocation")
+    }
+
+    pub(crate) fn try_with_capacity(maxNbSeq: usize, maxNbLit: usize) -> Option<Self> {
+        fn reserve<T>(capacity: usize) -> Option<Vec<T>> {
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(capacity).ok()?;
+            Some(buffer)
+        }
+
+        let litCapacity = maxNbLit.checked_add(crate::common::zstd_internal::WILDCOPY_OVERLENGTH)?;
+        Some(Self {
+            sequences: reserve(maxNbSeq)?,
+            literals: reserve(litCapacity)?,
+            llCode: reserve(maxNbSeq)?,
+            mlCode: reserve(maxNbSeq)?,
+            ofCode: reserve(maxNbSeq)?,
             maxNbSeq,
             maxNbLit,
             longLengthType: ZSTD_longLengthType_e::ZSTD_llt_none,
             longLengthPos: 0,
-        }
+        })
     }
 
     pub fn reset(&mut self) {

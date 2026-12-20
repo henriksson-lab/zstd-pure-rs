@@ -221,10 +221,8 @@ memory, the copies make Rust's output differ (it stays decodable):
   allocation, or in fastCover reads out of bounds or (training part one
   byte short, so zero d-mers) divides by zero in `COVER_computeEpochs`.
   Rust returns `srcSize_wrong` there.
-- Multi-threaded jobs are always handed to the pool (`POOL_add` waits for a
-  free thread; upstream's `POOL_tryAdd` keeps a ready job and stops reading
-  input until it is accepted) and a job's output is flushed once it is
-  complete (upstream flushes finished blocks of running jobs). Output is the
+- Rust flushes a multi-threaded job's output once the job completes. Upstream
+  can also flush finished blocks of running jobs. Output is the
   same whenever upstream's is deterministic; upstream's own job boundaries
   depend on worker timing when `ZSTD_e_flush` stops on a full output buffer
   and more input arrives before the flush completes; there Rust's frames
@@ -250,9 +248,14 @@ memory, the copies make Rust's output differ (it stays decodable):
     copies it past the end of `dst` (heap overflow); Rust treats the
     literals as not compressible there (the frame then fails with
     `dstSize_tooSmall`).
-  - `ZSTD_compressSequencesAndLiterals` with `dstCapacity` below the frame
-    header size: upstream ignores the frame-header error and advances its
-    output pointer by the error code; Rust returns `dstSize_tooSmall`.
+  - `ZSTD_compressSequences` / `ZSTD_compressSequencesAndLiterals` with
+    `dstCapacity` below the frame header size: upstream ignores the
+    frame-header error and advances its output pointer by the error code;
+    Rust returns `dstSize_tooSmall`.
+  - `ZSTD_compressSequencesAndLiterals` with a block whose sequences cover
+    more than the 128 KiB block maximum: upstream emits a frame it cannot
+    decode itself (`dstSize_tooSmall`); Rust returns
+    `externalSequences_invalid`.
 - Upstream reads uninitialized memory when an accepted dictionary's
   match-length (or literal-length / offset) table does not cover every
   symbol and the optimal parser seeds its prices from the dictionary
@@ -292,7 +295,9 @@ errors too).
   buffer), so a corrupted block can report `dstSize_tooSmall` where
   upstream reports `corruption_detected` or the reverse, and near the end
   of upstream's ring a block upstream rejects can decode. Valid frames are
-  unaffected.
+  unaffected, except that a frame whose blocks exceed a smaller
+  `ZSTD_d_maxBlockSize` fails with `dstSize_tooSmall` instead of upstream's
+  `corruption_detected` (both reject it).
 - Literals that upstream would split between `dst` and its extra buffer
   are staged outside `dst` (soundness, see `ZSTD_allocateLiteralsBuffer`),
   so upstream's incidental limit on how far such a block may regenerate
@@ -331,12 +336,10 @@ errors too).
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.
 - Speed vs upstream: `tools/parity/BENCH_BASELINE.txt`.
-- Shared with upstream (same bytes, wrong result): a multi-threaded frame
-  of several jobs with a wrong pledged source size
-  (`ZSTD_CCtx_setPledgedSrcSize`) is completed without error, with the
-  pledged size in its header, and does not decode (upstream's
-  multi-threaded path only checks the size within the first job; one-job
-  frames and single-threaded compression fail with `srcSize_wrong`).
+- Multi-threaded compression returns `srcSize_wrong` when accepted input
+  exceeds the pledge or a completed frame has received fewer bytes than
+  pledged. Upstream can report success when those frames span several jobs,
+  leaving the wrong pledged size in the frame header.
 - Shared with upstream (same bytes, wrong result): after
   `ZSTD_compressBegin_usingCDict` with an attached dictionary, a first
   `ZSTD_compressBlock` of 1-7 bytes (stored, not compressed) followed by

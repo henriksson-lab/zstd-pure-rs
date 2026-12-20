@@ -3050,7 +3050,7 @@ unsafe fn construct_BWT_indexes(
 /* ------------------------------------------------------------------------ */
 
 /// Port of `divsufsort`. Constructs the suffix array of `T[0..n]` into
-/// `SA[0..n]`. Returns 0 on success, -1 on bad arguments. (`openMP` is
+/// `SA[0..n]`. Returns 0 on success, -1 on bad arguments, -2 on allocation failure. (`openMP` is
 /// dropped — not built in zstd.)
 pub fn divsufsort(T: &[u8], SA: &mut [i32], n: i32) -> i32 {
     /* Check arguments. */
@@ -3070,8 +3070,15 @@ pub fn divsufsort(T: &[u8], SA: &mut [i32], n: i32) -> i32 {
         return 0;
     }
 
-    let mut bucket_A = vec![0i32; BUCKET_A_SIZE];
-    let mut bucket_B = vec![0i32; BUCKET_B_SIZE];
+    let mut bucket_A = Vec::new();
+    let mut bucket_B = Vec::new();
+    if bucket_A.try_reserve_exact(BUCKET_A_SIZE).is_err()
+        || bucket_B.try_reserve_exact(BUCKET_B_SIZE).is_err()
+    {
+        return -2;
+    }
+    bucket_A.resize(BUCKET_A_SIZE, 0i32);
+    bucket_B.resize(BUCKET_B_SIZE, 0i32);
 
     // SAFETY: T and SA have length >= n (caller contract); bucket arrays are
     // sized to the C constants. All internal pointer arithmetic stays within

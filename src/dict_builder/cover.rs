@@ -199,18 +199,22 @@ pub fn COVER_sum(samplesSizes: &[usize], nbSamples: u32) -> usize {
 use crate::common::error::{ErrorCode, ERROR};
 use crate::dict_builder::zdict::ZDICT_cover_params_t;
 
-/// `COVER_MAX_SAMPLES_SIZE` on 64-bit (`sizeof(size_t) == 8`): `(unsigned)-1`.
-const COVER_MAX_SAMPLES_SIZE: usize = u32::MAX as usize;
+/// Upstream corpus limit, which depends on `sizeof(size_t)`.
+const COVER_MAX_SAMPLES_SIZE: usize = if usize::BITS == 64 {
+    u32::MAX as usize
+} else {
+    1 << 30
+};
 /// `COVER_DEFAULT_SPLITPOINT`.
 pub const COVER_DEFAULT_SPLITPOINT: f64 = 1.0;
 
-/// Port of the anonymous `COVER_ctx_t` struct. Owned scratch arrays are
-/// `Vec`s (C `malloc`s them); `samples` / `samplesSizes` are raw pointers
-/// into the caller's buffers, as in C.
-pub struct COVER_ctx_t {
-    pub samples: *const u8,
+/// Port of the anonymous `COVER_ctx_t` struct. The scratch arrays are
+/// owned and the input slices borrow the caller's samples.
+#[derive(Default)]
+pub struct COVER_ctx_t<'a> {
+    pub samples: &'a [u8],
     pub offsets: Vec<usize>,
-    pub samplesSizes: *const usize,
+    pub samplesSizes: &'a [usize],
     pub nbSamples: usize,
     pub nbTrainSamples: usize,
     pub nbTestSamples: usize,
@@ -222,173 +226,62 @@ pub struct COVER_ctx_t {
     pub displayLevel: i32,
 }
 
-impl Default for COVER_ctx_t {
-    fn default() -> Self {
-        COVER_ctx_t {
-            samples: core::ptr::null(),
-            offsets: Vec::new(),
-            samplesSizes: core::ptr::null(),
-            nbSamples: 0,
-            nbTrainSamples: 0,
-            nbTestSamples: 0,
-            suffix: Vec::new(),
-            suffixSize: 0,
-            freqs: Vec::new(),
-            dmerAt: Vec::new(),
-            d: 0,
-            displayLevel: 0,
-        }
-    }
-}
-
-/// Rust-only helper: C `memcmp`.
-#[inline]
-unsafe fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let mut i = 0;
-    while i < n {
-        let x = *a.add(i);
-        let y = *b.add(i);
-        if x != y {
-            return x as i32 - y as i32;
-        }
-        i += 1;
-    }
-    0
-}
-
-/// Rust-only helper: little-endian 8-byte read (`MEM_readLE64`).
-#[inline]
-unsafe fn mem_read_le64(p: *const u8) -> u64 {
-    (p as *const u64).read_unaligned().to_le()
-}
-
-/// Port of `COVER_cmp`. -1/0/1 by the first `ctx.d` bytes of the dmers.
-unsafe fn COVER_cmp(ctx: &COVER_ctx_t, lp: *const u8, rp: *const u8) -> i32 {
-    let lhs = *(lp as *const u32);
-    let rhs = *(rp as *const u32);
-    memcmp(
-        ctx.samples.add(lhs as usize),
-        ctx.samples.add(rhs as usize),
-        ctx.d as usize,
-    )
-}
-
-/// Port of `COVER_cmp8`. Faster version for `d <= 8`.
-unsafe fn COVER_cmp8(ctx: &COVER_ctx_t, lp: *const u8, rp: *const u8) -> i32 {
-    let mask: u64 = if ctx.d == 8 {
-        u64::MAX
+/// Compare the first `d` bytes using the same ordering as `COVER_cmp8`
+/// for short dmers and `COVER_cmp` otherwise.
+fn COVER_compareDmers(samples: &[u8], d: usize, lhs: u32, rhs: u32) -> core::cmp::Ordering {
+    let (a, b) = (lhs as usize, rhs as usize);
+    if d <= 8 {
+        use crate::common::mem::MEM_readLE64;
+        let mask = if d == 8 { u64::MAX } else { (1u64 << (8 * d)) - 1 };
+        let left = MEM_readLE64(&samples[a..]) & mask;
+        let right = MEM_readLE64(&samples[b..]) & mask;
+        left.cmp(&right)
     } else {
-        (1u64 << (8 * ctx.d)) - 1
-    };
-    let lhs = mem_read_le64(ctx.samples.add(*(lp as *const u32) as usize)) & mask;
-    let rhs = mem_read_le64(ctx.samples.add(*(rp as *const u32) as usize)) & mask;
-    if lhs < rhs {
-        -1
-    } else {
-        (lhs > rhs) as i32
+        samples[a..a + d].cmp(&samples[b..b + d])
     }
 }
 
-/// Port of `stableSort`. Upstream uses `qsort_r` with `COVER_strict_cmp`
-/// (ties broken by element address); the documented intent (cover.c:695)
-/// is a stable sort by dmer content. Compare equal dmers by input position
-/// to get that ordering with an in-place sort.
-fn stableSort(ctx: &mut COVER_ctx_t) {
+/// Equal dmers are ordered by input position, as in upstream's stable sort.
+fn stableSort(ctx: &mut COVER_ctx_t<'_>) {
     let samples = ctx.samples;
-    let d = ctx.d;
-    ctx.suffix.sort_unstable_by(|&a, &b| unsafe {
-        let order = if d <= 8 {
-            let mask: u64 = if d == 8 {
-                u64::MAX
-            } else {
-                (1u64 << (8 * d)) - 1
-            };
-            let lhs = mem_read_le64(samples.add(a as usize)) & mask;
-            let rhs = mem_read_le64(samples.add(b as usize)) & mask;
-            lhs.cmp(&rhs)
-        } else {
-            let la = core::slice::from_raw_parts(samples.add(a as usize), d as usize);
-            let lb = core::slice::from_raw_parts(samples.add(b as usize), d as usize);
-            la.cmp(lb)
-        };
-        order.then_with(|| a.cmp(&b))
-    });
+    let d = ctx.d as usize;
+    ctx.suffix.sort_unstable_by(|&a, &b| COVER_compareDmers(samples, d, a, b).then_with(|| a.cmp(&b)));
 }
 
-/// Port of `COVER_lower_bound`.
-unsafe fn COVER_lower_bound(first: *const usize, last: *const usize, value: usize) -> *const usize {
-    let mut first = first;
-    let mut count = last.offset_from(first) as usize;
-    while count != 0 {
-        let step = count / 2;
-        let mut ptr = first.add(step);
-        if *ptr < value {
-            ptr = ptr.add(1);
-            first = ptr;
-            count -= step + 1;
-        } else {
-            count = step;
+/// Count the sample frequency of each group, reusing its first suffix slot
+/// for the result after all positions in the group have been visited.
+fn COVER_groupBy(ctx: &mut COVER_ctx_t<'_>) {
+    let mut group = 0;
+    while group < ctx.suffix.len() {
+        let start = ctx.suffix[group];
+        let mut end = group + 1;
+        while end < ctx.suffix.len()
+            && COVER_compareDmers(ctx.samples, ctx.d as usize, start, ctx.suffix[end]).is_eq()
+        {
+            end += 1;
         }
-    }
-    first
-}
 
-/// Port of `COVER_groupBy`. Groups an array sorted by `cmp` into groups
-/// with equivalent values, calling `grp` for each group.
-unsafe fn COVER_groupBy(
-    data: *const u8,
-    count: usize,
-    size: usize,
-    ctx: &mut COVER_ctx_t,
-    cmp: unsafe fn(&COVER_ctx_t, *const u8, *const u8) -> i32,
-    grp: unsafe fn(&mut COVER_ctx_t, *const u8, *const u8),
-) {
-    let mut ptr = data;
-    let mut num: usize = 0;
-    while num < count {
-        let mut grpEnd = ptr.add(size);
-        num += 1;
-        while num < count && cmp(ctx, ptr, grpEnd) == 0 {
-            grpEnd = grpEnd.add(size);
-            num += 1;
+        let mut freq = 0;
+        let mut sampleIndex = 0;
+        let mut sampleEnd = ctx.offsets[0];
+        let positions = &ctx.suffix[group..end];
+        for (i, &pos) in positions.iter().enumerate() {
+            let pos = pos as usize;
+            ctx.dmerAt[pos] = group as u32;
+            if pos < sampleEnd {
+                continue;
+            }
+            freq += 1;
+            if i + 1 < positions.len() {
+                sampleIndex += ctx.offsets[sampleIndex..ctx.nbSamples]
+                    .partition_point(|&offset| offset < pos);
+                sampleEnd = ctx.offsets[sampleIndex];
+                sampleIndex += 1;
+            }
         }
-        grp(ctx, ptr, grpEnd);
-        ptr = grpEnd;
+        ctx.suffix[group] = freq;
+        group = end;
     }
-}
-
-/// Port of `COVER_group`. Called on each group of positions with the same
-/// dmer; counts the frequency of each dmer and saves it in the suffix
-/// array, filling `ctx.dmerAt`.
-unsafe fn COVER_group(ctx: &mut COVER_ctx_t, group: *const u8, groupEnd: *const u8) {
-    let suffix_base = ctx.suffix.as_mut_ptr();
-    let dmerAt_base = ctx.dmerAt.as_mut_ptr();
-    let offsets_base = ctx.offsets.as_ptr();
-    let nbSamples = ctx.nbSamples;
-
-    let mut grpPtr = group as *const u32;
-    let grpEnd = groupEnd as *const u32;
-    let dmerId: u32 = grpPtr.offset_from(suffix_base) as u32;
-    let mut freq: u32 = 0;
-    let mut curOffsetPtr = offsets_base;
-    let offsetsEnd = offsets_base.add(nbSamples);
-    let mut curSampleEnd = *offsets_base; // ctx->offsets[0]
-    while grpPtr != grpEnd {
-        let pos = *grpPtr;
-        *dmerAt_base.add(pos as usize) = dmerId;
-        if (pos as usize) < curSampleEnd {
-            grpPtr = grpPtr.add(1);
-            continue;
-        }
-        freq += 1;
-        if grpPtr.add(1) != grpEnd {
-            let sampleEndPtr = COVER_lower_bound(curOffsetPtr, offsetsEnd, pos as usize);
-            curSampleEnd = *sampleEndPtr;
-            curOffsetPtr = sampleEndPtr.add(1);
-        }
-        grpPtr = grpPtr.add(1);
-    }
-    *suffix_base.add(dmerId as usize) = freq;
 }
 
 /* ======================================================================== */
@@ -398,7 +291,7 @@ unsafe fn COVER_group(ctx: &mut COVER_ctx_t, group: *const u8, groupEnd: *const 
 /// Port of `COVER_selectSegment`. Selects the best segment in an epoch.
 /// `freqs` is the (mutable) per-dmer frequency array.
 fn COVER_selectSegment(
-    ctx: &COVER_ctx_t,
+    ctx: &COVER_ctx_t<'_>,
     freqs: &mut [u32],
     activeDmers: &mut COVER_map_t,
     begin: u32,
@@ -493,11 +386,12 @@ fn COVER_checkParameters(parameters: ZDICT_cover_params_t, maxDictSize: usize) -
     1
 }
 
-/// Rust-only bound on `COVER_map_init`'s `size` (sizeLog ≤ 31).
-const COVER_MAP_MAX_SIZE: u32 = 1 << 29;
+/// Rust-only bound on `COVER_map_init`'s `size`: below 1<<30 sizeLog stays ≤ 31;
+/// at 1<<30 upstream computes `1 << 32`.
+const COVER_MAP_MAX_SIZE: u32 = 1 << 30;
 
 /// Port of `COVER_ctx_destroy`.
-fn COVER_ctx_destroy(ctx: &mut COVER_ctx_t) {
+fn COVER_ctx_destroy(ctx: &mut COVER_ctx_t<'_>) {
     ctx.suffix = Vec::new();
     ctx.freqs = Vec::new();
     ctx.dmerAt = Vec::new();
@@ -505,12 +399,10 @@ fn COVER_ctx_destroy(ctx: &mut COVER_ctx_t) {
 }
 
 /// Port of `COVER_ctx_init`. Returns 0 on success or an error code.
-/// `samples` / `samplesSizes` are borrowed by raw pointer into `ctx` for
-/// the lifetime of subsequent use (caller must keep them alive).
-fn COVER_ctx_init(
-    ctx: &mut COVER_ctx_t,
-    samples: &[u8],
-    samplesSizes: &[usize],
+fn COVER_ctx_init<'a>(
+    ctx: &mut COVER_ctx_t<'a>,
+    samples: &'a [u8],
+    samplesSizes: &'a [usize],
     nbSamples: u32,
     d: u32,
     splitPoint: f64,
@@ -553,8 +445,8 @@ fn COVER_ctx_init(
     /* Zero the context (fresh fields). */
     *ctx = COVER_ctx_t::default();
     ctx.displayLevel = displayLevel;
-    ctx.samples = samples.as_ptr();
-    ctx.samplesSizes = samplesSizes.as_ptr();
+    ctx.samples = &samples[..totalSamplesSize];
+    ctx.samplesSizes = &samplesSizes[..nbSamples as usize];
     ctx.nbSamples = nbSamples as usize;
     ctx.nbTrainSamples = nbTrainSamples as usize;
     ctx.nbTestSamples = nbTestSamples as usize;
@@ -588,20 +480,7 @@ fn COVER_ctx_init(
     }
     stableSort(ctx);
 
-    /* Compute frequencies via groupBy. */
-    let cmp: unsafe fn(&COVER_ctx_t, *const u8, *const u8) -> i32 =
-        if ctx.d <= 8 { COVER_cmp8 } else { COVER_cmp };
-    unsafe {
-        let data = ctx.suffix.as_ptr() as *const u8;
-        COVER_groupBy(
-            data,
-            ctx.suffixSize,
-            core::mem::size_of::<u32>(),
-            ctx,
-            cmp,
-            COVER_group,
-        );
-    }
+    COVER_groupBy(ctx);
     /* ctx->freqs = ctx->suffix; ctx->suffix = NULL; */
     ctx.freqs = core::mem::take(&mut ctx.suffix);
     0
@@ -711,7 +590,7 @@ pub fn COVER_checkTotalCompressedSize(
 /// dictionary into `dict`; returns the `tail` offset (the dict content
 /// occupies `dict[tail..]`).
 fn COVER_buildDictionary(
-    ctx: &COVER_ctx_t,
+    ctx: &COVER_ctx_t<'_>,
     freqs: &mut [u32],
     activeDmers: &mut COVER_map_t,
     dict: &mut [u8],
@@ -760,11 +639,8 @@ fn COVER_buildDictionary(
          * smallest offsets. */
         tail -= segmentSize;
         // memcpy(dict + tail, ctx->samples + segment.begin, segmentSize)
-        unsafe {
-            let src =
-                core::slice::from_raw_parts(ctx.samples.add(segment.begin as usize), segmentSize);
-            dict[tail..tail + segmentSize].copy_from_slice(src);
-        }
+        let start = segment.begin as usize;
+        dict[tail..tail + segmentSize].copy_from_slice(&ctx.samples[start..start + segmentSize]);
         epoch = (epoch + 1) % epochs.num as usize;
     }
     tail
@@ -1055,7 +931,10 @@ pub fn ZDICT_trainFromBuffer_cover(
         // ZDICT_finalizeDictionary(dict, cap, dict + tail, cap - tail, ...).
         // `customDictContent` overlaps `dictBuffer`; copy it out to break the
         // borrow.
-        let content: Vec<u8> = dictBuffer[tail..dictBufferCapacity].to_vec();
+        let content = match super::training_copy(&dictBuffer[tail..dictBufferCapacity]) {
+            Ok(content) => content,
+            Err(error) => return error,
+        };
         dictionarySize = ZDICT_finalizeDictionary(
             dictBuffer,
             dictBufferCapacity,
@@ -1076,7 +955,7 @@ pub fn ZDICT_trainFromBuffer_cover(
 /// `best`. (C passes an owning opaque pointer for threading; here a plain
 /// sequential call.)
 fn COVER_tryParameters(
-    ctx: &COVER_ctx_t,
+    ctx: &COVER_ctx_t<'_>,
     best: &mut COVER_best_t,
     dictBufferCapacity: usize,
     parameters: ZDICT_cover_params_t,
@@ -1109,15 +988,12 @@ fn COVER_tryParameters(
             dictBufferCapacity,
             parameters,
         );
-        let total_samples_size = ctx.offsets[ctx.nbSamples];
-        let samples = unsafe { core::slice::from_raw_parts(ctx.samples, total_samples_size) };
-        let samplesSizes = unsafe { core::slice::from_raw_parts(ctx.samplesSizes, ctx.nbSamples) };
         selection = COVER_selectDict(
             &dict[tail..dictBufferCapacity],
             dictBufferCapacity,
             dictBufferCapacity - tail,
-            samples,
-            samplesSizes,
+            ctx.samples,
+            ctx.samplesSizes,
             ctx.nbTrainSamples as u32,
             ctx.nbTrainSamples,
             ctx.nbSamples,

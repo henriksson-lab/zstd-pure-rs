@@ -12,17 +12,20 @@ pub mod fastcover_c {
     use crate::dict_builder::cover::{COVER_computeEpochs, COVER_segment_t, COVER_sum};
     use crate::dict_builder::zdict::ZDICT_cover_params_t;
 
-    pub const FASTCOVER_MAX_SAMPLES_SIZE: usize = u32::MAX as usize; // 64-bit
+    pub const FASTCOVER_MAX_SAMPLES_SIZE: usize = if usize::BITS == 64 {
+        u32::MAX as usize
+    } else {
+        1 << 30
+    };
     pub const FASTCOVER_MAX_F: u32 = 31;
     pub const FASTCOVER_MAX_ACCEL: usize = 10;
     pub const FASTCOVER_DEFAULT_SPLITPOINT: f64 = 0.75;
     pub const DEFAULT_F: u32 = 20;
     pub const DEFAULT_ACCEL: u32 = 1;
 
-    /// Port of `FASTCOVER_hashPtrToIndex`. `p` must have >= 8 readable bytes.
+    /// Port of `FASTCOVER_hashPtrToIndex`. The sample suffix has at least eight bytes.
     #[inline]
-    unsafe fn FASTCOVER_hashPtrToIndex(p: *const u8, f: u32, d: u32) -> usize {
-        let slice = core::slice::from_raw_parts(p, 8);
+    fn FASTCOVER_hashPtrToIndex(slice: &[u8], f: u32, d: u32) -> usize {
         if d == 6 {
             ZSTD_hash6Ptr(slice, f)
         } else {
@@ -86,10 +89,11 @@ pub mod fastcover_c {
     ];
 
     /// Port of `FASTCOVER_ctx_t`.
-    pub struct FASTCOVER_ctx_t {
-        pub samples: *const u8,
+    #[derive(Default)]
+    pub struct FASTCOVER_ctx_t<'a> {
+        pub samples: &'a [u8],
         pub offsets: Vec<usize>,
-        pub samplesSizes: *const usize,
+        pub samplesSizes: &'a [usize],
         pub nbSamples: usize,
         pub nbTrainSamples: usize,
         pub nbTestSamples: usize,
@@ -101,28 +105,9 @@ pub mod fastcover_c {
         pub displayLevel: i32,
     }
 
-    impl Default for FASTCOVER_ctx_t {
-        fn default() -> Self {
-            FASTCOVER_ctx_t {
-                samples: core::ptr::null(),
-                offsets: Vec::new(),
-                samplesSizes: core::ptr::null(),
-                nbSamples: 0,
-                nbTrainSamples: 0,
-                nbTestSamples: 0,
-                nbDmers: 0,
-                freqs: Vec::new(),
-                d: 0,
-                f: 0,
-                accelParams: FASTCOVER_accel_t::default(),
-                displayLevel: 0,
-            }
-        }
-    }
-
     /// Port of `FASTCOVER_selectSegment`.
     pub fn FASTCOVER_selectSegment(
-        ctx: &FASTCOVER_ctx_t,
+        ctx: &FASTCOVER_ctx_t<'_>,
         freqs: &mut [u32],
         begin: u32,
         end: u32,
@@ -146,9 +131,7 @@ pub mod fastcover_c {
         };
 
         while activeSegment.end < end {
-            let idx = unsafe {
-                FASTCOVER_hashPtrToIndex(ctx.samples.add(activeSegment.end as usize), f, d)
-            };
+            let idx = FASTCOVER_hashPtrToIndex(&ctx.samples[activeSegment.end as usize..], f, d);
             if segmentFreqs[idx] == 0 {
                 // U32 arithmetic wraps as upstream's does.
                 activeSegment.score = activeSegment.score.wrapping_add(freqs[idx]);
@@ -157,9 +140,7 @@ pub mod fastcover_c {
             // U16 counters wrap as upstream's do (> 65535 hits in one window).
             segmentFreqs[idx] = segmentFreqs[idx].wrapping_add(1);
             if activeSegment.end - activeSegment.begin == dmersInK + 1 {
-                let delIndex = unsafe {
-                    FASTCOVER_hashPtrToIndex(ctx.samples.add(activeSegment.begin as usize), f, d)
-                };
+                let delIndex = FASTCOVER_hashPtrToIndex(&ctx.samples[activeSegment.begin as usize..], f, d);
                 segmentFreqs[delIndex] = segmentFreqs[delIndex].wrapping_sub(1);
                 if segmentFreqs[delIndex] == 0 {
                     activeSegment.score = activeSegment.score.wrapping_sub(freqs[delIndex]);
@@ -173,9 +154,7 @@ pub mod fastcover_c {
 
         /* Zero out rest of segmentFreqs array */
         while activeSegment.begin < end {
-            let delIndex = unsafe {
-                FASTCOVER_hashPtrToIndex(ctx.samples.add(activeSegment.begin as usize), f, d)
-            };
+            let delIndex = FASTCOVER_hashPtrToIndex(&ctx.samples[activeSegment.begin as usize..], f, d);
             segmentFreqs[delIndex] = segmentFreqs[delIndex].wrapping_sub(1);
             activeSegment.begin += 1;
         }
@@ -183,7 +162,7 @@ pub mod fastcover_c {
         {
             let mut pos = bestSegment.begin;
             while pos != bestSegment.end {
-                let i = unsafe { FASTCOVER_hashPtrToIndex(ctx.samples.add(pos as usize), f, d) };
+                let i = FASTCOVER_hashPtrToIndex(&ctx.samples[pos as usize..], f, d);
                 freqs[i] = 0;
                 pos += 1;
             }
@@ -224,13 +203,13 @@ pub mod fastcover_c {
     }
 
     /// Port of `FASTCOVER_ctx_destroy`.
-    pub fn FASTCOVER_ctx_destroy(ctx: &mut FASTCOVER_ctx_t) {
+    pub fn FASTCOVER_ctx_destroy(ctx: &mut FASTCOVER_ctx_t<'_>) {
         ctx.freqs = Vec::new();
         ctx.offsets = Vec::new();
     }
 
     /// Port of `FASTCOVER_computeFrequency`.
-    pub fn FASTCOVER_computeFrequency(freqs: &mut [u32], ctx: &FASTCOVER_ctx_t) {
+    pub fn FASTCOVER_computeFrequency(freqs: &mut [u32], ctx: &FASTCOVER_ctx_t<'_>) {
         let f = ctx.f;
         let d = ctx.d;
         let skip = ctx.accelParams.skip;
@@ -239,7 +218,7 @@ pub mod fastcover_c {
             let mut start = ctx.offsets[i]; /* start of current dmer */
             let currSampleEnd = ctx.offsets[i + 1];
             while start + readLength <= currSampleEnd {
-                let dmerIndex = unsafe { FASTCOVER_hashPtrToIndex(ctx.samples.add(start), f, d) };
+                let dmerIndex = FASTCOVER_hashPtrToIndex(&ctx.samples[start..], f, d);
                 freqs[dmerIndex] += 1;
                 start = start + skip as usize + 1;
             }
@@ -248,10 +227,10 @@ pub mod fastcover_c {
 
     /// Port of `FASTCOVER_ctx_init`. Returns 0 on success or an error code.
     #[allow(clippy::too_many_arguments)]
-    pub fn FASTCOVER_ctx_init(
-        ctx: &mut FASTCOVER_ctx_t,
-        samples: &[u8],
-        samplesSizes: &[usize],
+    pub fn FASTCOVER_ctx_init<'a>(
+        ctx: &mut FASTCOVER_ctx_t<'a>,
+        samples: &'a [u8],
+        samplesSizes: &'a [usize],
         nbSamples: u32,
         d: u32,
         splitPoint: f64,
@@ -298,8 +277,8 @@ pub mod fastcover_c {
         /* Zero the context (fresh) */
         *ctx = FASTCOVER_ctx_t::default();
         ctx.displayLevel = displayLevel;
-        ctx.samples = samples.as_ptr();
-        ctx.samplesSizes = samplesSizes.as_ptr();
+        ctx.samples = &samples[..totalSamplesSize];
+        ctx.samplesSizes = &samplesSizes[..nbSamples as usize];
         ctx.nbSamples = nbSamples as usize;
         ctx.nbTrainSamples = nbTrainSamples as usize;
         ctx.nbTestSamples = nbTestSamples as usize;
@@ -345,7 +324,7 @@ pub mod fastcover_c {
     /// Port of `FASTCOVER_buildDictionary`.
     #[allow(clippy::too_many_arguments)]
     pub fn FASTCOVER_buildDictionary(
-        ctx: &FASTCOVER_ctx_t,
+        ctx: &FASTCOVER_ctx_t<'_>,
         freqs: &mut [u32],
         dict: &mut [u8],
         dictBufferCapacity: usize,
@@ -384,13 +363,8 @@ pub mod fastcover_c {
                 break;
             }
             tail -= segmentSize;
-            unsafe {
-                let src = core::slice::from_raw_parts(
-                    ctx.samples.add(segment.begin as usize),
-                    segmentSize,
-                );
-                dict[tail..tail + segmentSize].copy_from_slice(src);
-            }
+            let start = segment.begin as usize;
+            dict[tail..tail + segmentSize].copy_from_slice(&ctx.samples[start..start + segmentSize]);
             epoch = (epoch + 1) % epochs.num as usize;
         }
         tail
@@ -522,9 +496,12 @@ pub mod fastcover_c {
             );
             ctx.freqs = freqs;
             let nbFinalizeSamples =
-                (ctx.nbTrainSamples * ctx.accelParams.finalize as usize / 100) as u32;
+                (ctx.nbTrainSamples.wrapping_mul(ctx.accelParams.finalize as usize) / 100) as u32;
             // customDictContent == dict + tail overlaps dictBuffer; copy out.
-            let content: Vec<u8> = dictBuffer[tail..dictBufferCapacity].to_vec();
+            let content = match crate::dict_builder::training_copy(&dictBuffer[tail..dictBufferCapacity]) {
+                Ok(content) => content,
+                Err(error) => return error,
+            };
             dictionarySize = ZDICT_finalizeDictionary(
                 dictBuffer,
                 dictBufferCapacity,
@@ -544,7 +521,7 @@ pub mod fastcover_c {
     /// `best`. (C passes an owning opaque pointer for threading; here it is a
     /// plain sequential call.)
     fn FASTCOVER_tryParameters(
-        ctx: &FASTCOVER_ctx_t,
+        ctx: &FASTCOVER_ctx_t<'_>,
         best: &mut crate::dict_builder::cover::COVER_best_t,
         dictBufferCapacity: usize,
         parameters: ZDICT_cover_params_t,
@@ -589,17 +566,13 @@ pub mod fastcover_c {
                 &mut segmentFreqs,
             );
             let nbFinalizeSamples =
-                (ctx.nbTrainSamples * ctx.accelParams.finalize as usize / 100) as u32;
-            let total_samples_size = ctx.offsets[ctx.nbSamples];
-            let samples = unsafe { core::slice::from_raw_parts(ctx.samples, total_samples_size) };
-            let samplesSizes =
-                unsafe { core::slice::from_raw_parts(ctx.samplesSizes, ctx.nbSamples) };
+            (ctx.nbTrainSamples.wrapping_mul(ctx.accelParams.finalize as usize) / 100) as u32;
             let selection = COVER_selectDict(
                 &dict[tail..dictBufferCapacity],
                 dictBufferCapacity,
                 dictBufferCapacity - tail,
-                samples,
-                samplesSizes,
+                ctx.samples,
+                ctx.samplesSizes,
                 nbFinalizeSamples,
                 ctx.nbTrainSamples,
                 ctx.nbSamples,

@@ -945,7 +945,7 @@ pub fn ZSTD_rescaleFreqs(
             for ll in 0..=MaxLL as usize {
                 let scaleLog = 10u32;
                 let lltt = symbolTT_read(&symbolCosts.fse.litlengthCTable, llstate.stateLog, ll);
-                let bitCost = (lltt.deltaNbBits + ((1 << 16) - 1)) >> 16;
+                let bitCost = lltt.deltaNbBits.wrapping_add((1 << 16) - 1) >> 16;
                 optPtr.litLengthFreq[ll] = if bitCost != 0 {
                     1u32.wrapping_shl(scaleLog.wrapping_sub(bitCost))
                 } else {
@@ -965,7 +965,7 @@ pub fn ZSTD_rescaleFreqs(
             for ml in 0..=MaxML as usize {
                 let scaleLog = 10u32;
                 let mltt = symbolTT_read(&symbolCosts.fse.matchlengthCTable, mlstate.stateLog, ml);
-                let bitCost = (mltt.deltaNbBits + ((1 << 16) - 1)) >> 16;
+                let bitCost = mltt.deltaNbBits.wrapping_add((1 << 16) - 1) >> 16;
                 optPtr.matchLengthFreq[ml] = if bitCost != 0 {
                     1u32.wrapping_shl(scaleLog.wrapping_sub(bitCost))
                 } else {
@@ -985,7 +985,7 @@ pub fn ZSTD_rescaleFreqs(
             for of in 0..=MaxOff as usize {
                 let scaleLog = 10u32;
                 let oftt = symbolTT_read(&symbolCosts.fse.offcodeCTable, ofstate.stateLog, of);
-                let bitCost = (oftt.deltaNbBits + ((1 << 16) - 1)) >> 16;
+                let bitCost = oftt.deltaNbBits.wrapping_add((1 << 16) - 1) >> 16;
                 optPtr.offCodeFreq[of] = if bitCost != 0 {
                     1u32.wrapping_shl(scaleLog.wrapping_sub(bitCost))
                 } else {
@@ -1792,18 +1792,15 @@ fn ZSTD_compressBlock_opt_generic(
     // below rejects.
     let mut optStateOwned = core::mem::replace(&mut ms.opt, optState_t::detached());
     let optState: &mut optState_t = &mut optStateOwned;
-    let activeLdmSeqStore = if let Some(src) = ms.ldmSeqStore.as_ref() {
-        let end = src.size.min(src.seq.len());
-        RawSeqStore_t {
-            seq: src.seq[..end].to_vec(),
-            pos: src.pos.min(end),
-            posInSequence: src.posInSequence,
-            size: end,
-            capacity: end,
-        }
-    } else {
-        RawSeqStore_t::default()
-    };
+    let active = ms.ldmSeqStore.take();
+    let savedLdm = active.as_ref().map(|store| {
+        (store.pos, store.posInSequence, store.size, store.capacity)
+    });
+    let mut activeLdmSeqStore = active.unwrap_or_default();
+    let end = activeLdmSeqStore.size.min(activeLdmSeqStore.seq.len());
+    activeLdmSeqStore.pos = activeLdmSeqStore.pos.min(end);
+    activeLdmSeqStore.size = end;
+    activeLdmSeqStore.capacity = end;
     let mut optLdm = ZSTD_optLdm_t {
         seqStore: activeLdmSeqStore,
         ..Default::default()
@@ -2119,6 +2116,11 @@ fn ZSTD_compressBlock_opt_generic(
         );
     }
 
+    if let Some(saved) = savedLdm {
+        let mut store = optLdm.seqStore;
+        (store.pos, store.posInSequence, store.size, store.capacity) = saved;
+        ms.ldmSeqStore = Some(store);
+    }
     ms.opt = optStateOwned;
     iend - anchor
 }

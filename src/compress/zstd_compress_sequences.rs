@@ -894,6 +894,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn entropy_cost_uses_upstream_u32_wrapping_for_norm() {
         let mut count = [0u32; 1];

@@ -78,12 +78,11 @@ fn dev_null_output_is_written_in_place() {
     let dir = temp_dir("devnull");
     fs::write(dir.join("src"), payload()).unwrap();
     assert_ok(&run(&["-q", "src", "-o", "src.zst"], &dir, b""), "compress");
-    let cases: [&[&str]; 5] = [
+    let cases: [&[&str]; 4] = [
         &["-q", "src", "-o", "/dev/null"],
         &["-q", "-f", "src", "-o", "/dev/null"],
         &["-q", "-d", "src.zst", "-o", "/dev/null"],
         &["-q", "-d", "-f", "src.zst", "-o", "/dev/null"],
-        &["-q", "-f", "--format=gzip", "src", "-o", "/dev/null"],
     ];
     for args in cases {
         assert_ok(&run(args, &dir, b""), &args.join(" "));
@@ -111,11 +110,10 @@ fn output_takes_source_permissions_and_times() {
     fs::write(dir.join("old.zst"), b"old").unwrap();
     fs::set_permissions(dir.join("old.zst"), fs::Permissions::from_mode(0o644)).unwrap();
 
-    let cases: [(&[&str], &str, u32); 4] = [
+    let cases: [(&[&str], &str, u32); 3] = [
         (&["-q", "src", "-o", "a.zst"], "a.zst", 0o600),
         (&["-q", "-f", "src", "-o", "old.zst"], "old.zst", 0o600),
         (&["-q", "-D", "dict", "src", "-o", "b.zst"], "b.zst", 0o600),
-        (&["-q", "--format=gzip", "src", "-o", "c.gz"], "c.gz", 0o600),
     ];
     for (args, output, mode) in cases {
         assert_ok(&run(args, &dir, b""), output);

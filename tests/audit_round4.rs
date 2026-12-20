@@ -455,13 +455,22 @@ fn bufferless_header_longer_than_magicless_header() {
 fn static_cdict_applies_table_size_limits() {
     use ZSTD_cParameter::*;
     let dict: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8 ^ (i / 300) as u8).collect();
-    let mut ws = vec![0u8; 1 << 16];
-    let off = ws.as_ptr().align_offset(64);
     for (strategy, hashLog, chainLog) in [(ZSTD_fast, 25, 6), (ZSTD_dfast, 16, 25), (ZSTD_dfast, 25, 16)] {
         let cps = ZSTD_compressionParameters {
             windowLog: 20, chainLog, hashLog, searchLog: 1, minMatch: 4, targetLength: 0, strategy,
         };
-        let Some(cdict) = ZSTD_initStaticCDict(&mut ws[off..], &dict, cps) else { continue };
+        let constrained = ZSTD_compressionParameters {
+            hashLog: hashLog.min(24),
+            chainLog: chainLog.min(24),
+            ..cps
+        };
+        let needed = ZSTD_estimateCDictSize_advanced(
+            dict.len(), constrained, ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy,
+        );
+        assert!(!ZSTD_isError(needed));
+        let mut ws = vec![0u8; needed + 8];
+        let off = ws.as_ptr().align_offset(8);
+        let cdict = ZSTD_initStaticCDict(&mut ws[off..], &dict, ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, ZSTD_dictContentType_e::ZSTD_dct_auto, cps).unwrap();
         for force in [1, 2] {
             let mut c = ZSTD_createCCtx().unwrap();
             ZSTD_CCtx_setParameter(&mut c, ZSTD_c_forceAttachDict, force);

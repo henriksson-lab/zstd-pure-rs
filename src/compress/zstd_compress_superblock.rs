@@ -151,7 +151,6 @@ pub fn ZSTD_compressSubBlock_sequences(
     llCode: &[u8],
     mlCode: &[u8],
     ofCode: &[u8],
-    cctxParams: &ZSTD_CCtx_params,
     dst: &mut [u8],
     bmi2: i32,
     writeEntropy: bool,
@@ -162,7 +161,6 @@ pub fn ZSTD_compressSubBlock_sequences(
     use crate::compress::zstd_compress_sequences::ZSTD_encodeSequences;
     use crate::decompress::zstd_decompress_block::LONGNBSEQ;
 
-    let longOffsets = (cctxParams.cParams.windowLog > STREAM_ACCUMULATOR_MIN()) as i32;
     let mut op = 0usize;
 
     *entropyWritten = 0;
@@ -202,6 +200,11 @@ pub fn ZSTD_compressSubBlock_sequences(
         dst[seqHead] = (repeat << 6) | (repeat << 4) | (repeat << 2);
     }
 
+    // A dictionary match can reach the accumulator limit even when the
+    // window log does not exceed it. Check the codes this subblock emits.
+    let longOffsets = (cfg!(target_pointer_width = "32")
+        && ofCode[..nbSeq].iter().any(|&code| u32::from(code) >= STREAM_ACCUMULATOR_MIN()))
+        as i32;
     let bitstreamSize = ZSTD_encodeSequences(
         &mut dst[op..],
         &fseTables.matchlengthCTable,
@@ -245,7 +248,6 @@ pub fn ZSTD_compressSubBlock(
     llCode: &[u8],
     mlCode: &[u8],
     ofCode: &[u8],
-    cctxParams: &ZSTD_CCtx_params,
     dst: &mut [u8],
     bmi2: i32,
     writeLitEntropy: bool,
@@ -283,7 +285,6 @@ pub fn ZSTD_compressSubBlock(
         llCode,
         mlCode,
         ofCode,
-        cctxParams,
         &mut dst[op..],
         bmi2,
         writeSeqEntropy,
@@ -305,18 +306,13 @@ pub fn ZSTD_compressSubBlock(
 /// Port of `ZSTD_seqDecompressedSize`.
 pub fn ZSTD_seqDecompressedSize(
     seqStore: &SeqStore_t,
-    sequences: &[SeqDef],
+    start_idx: usize,
     nbSeqs: usize,
     litSize: usize,
     lastSubBlock: i32,
 ) -> usize {
     let mut matchLengthSum = 0usize;
     let mut litLengthSum = 0usize;
-    let base = seqStore.sequences.as_ptr();
-    let start = sequences.as_ptr();
-    let start_idx = unsafe { start.offset_from(base) };
-    debug_assert!(start_idx >= 0);
-    let start_idx = start_idx as usize;
     debug_assert!(start_idx + nbSeqs <= seqStore.sequences.len());
 
     for n in 0..nbSeqs {
@@ -417,10 +413,10 @@ pub fn ZSTD_compressSubBlock_multi(
 
             let mut litEntropyWritten = 0;
             let mut seqEntropyWritten = 0;
-            let litSize = countLiterals(seqStorePtr, &seqStorePtr.sequences[sp..], seqCount);
+            let litSize = countLiterals(seqStorePtr, sp, seqCount);
             let decompressedSize = ZSTD_seqDecompressedSize(
                 seqStorePtr,
-                &seqStorePtr.sequences[sp..],
+                sp,
                 seqCount,
                 litSize,
                 0,
@@ -434,7 +430,6 @@ pub fn ZSTD_compressSubBlock_multi(
                 &seqStorePtr.llCode[ll_code_ptr..ll_code_ptr + seqCount],
                 &seqStorePtr.mlCode[ml_code_ptr..ml_code_ptr + seqCount],
                 &seqStorePtr.ofCode[of_code_ptr..of_code_ptr + seqCount],
-                cctxParams,
                 &mut dst[op..],
                 bmi2,
                 writeLitEntropy != 0,
@@ -472,7 +467,7 @@ pub fn ZSTD_compressSubBlock_multi(
     let seqCount = seqStorePtr.sequences.len() - sp;
     let decompressedSize = ZSTD_seqDecompressedSize(
         seqStorePtr,
-        &seqStorePtr.sequences[sp..],
+        sp,
         seqCount,
         litSize,
         1,
@@ -486,7 +481,6 @@ pub fn ZSTD_compressSubBlock_multi(
         &seqStorePtr.llCode[ll_code_ptr..],
         &seqStorePtr.mlCode[ml_code_ptr..],
         &seqStorePtr.ofCode[of_code_ptr..],
-        cctxParams,
         &mut dst[op..],
         bmi2,
         writeLitEntropy != 0,
@@ -519,7 +513,7 @@ pub fn ZSTD_compressSubBlock_multi(
     debug_assert!(of_code_ptr <= seqStorePtr.ofCode.len());
 
     if writeLitEntropy != 0 {
-        nextEntropy.huf = prevEntropy.huf.clone();
+        nextEntropy.huf.copy_from(&prevEntropy.huf);
     }
     if writeSeqEntropy != 0 && ZSTD_needSequenceEntropyTables(&entropyMetadata.fseMetadata) != 0 {
         return 0;
@@ -777,14 +771,8 @@ pub fn ZSTD_needSequenceEntropyTables(fseMetadata: &ZSTD_fseCTablesMetadata_t) -
 }
 
 /// Port of `countLiterals`.
-pub fn countLiterals(seqStore: &SeqStore_t, sp: &[SeqDef], seqCount: usize) -> usize {
+pub fn countLiterals(seqStore: &SeqStore_t, start_idx: usize, seqCount: usize) -> usize {
     let mut total = 0usize;
-    debug_assert!(seqCount <= sp.len());
-    let base = seqStore.sequences.as_ptr();
-    let start = sp.as_ptr();
-    let start_idx = unsafe { start.offset_from(base) };
-    debug_assert!(start_idx >= 0);
-    let start_idx = start_idx as usize;
     debug_assert!(start_idx + seqCount <= seqStore.sequences.len());
     for n in 0..seqCount {
         total += ZSTD_getSequenceLength(seqStore, start_idx + n).litLength as usize;
@@ -960,7 +948,7 @@ mod tests {
         };
 
         assert_eq!(
-            countLiterals(&seq_store, &seq_store.sequences, 3),
+            countLiterals(&seq_store, 0, 3),
             2 + (9 + 0x10000) + 1
         );
     }
@@ -1229,7 +1217,6 @@ mod tests {
     fn compress_subblock_sequences_zero_seq_writes_count_only() {
         let fse = crate::compress::zstd_compress::ZSTD_fseCTables_t::default();
         let meta = ZSTD_fseCTablesMetadata_t::default();
-        let params = ZSTD_CCtx_params::default();
         let mut dst = [0u8; 16];
         let mut entropy_written = -1;
 
@@ -1241,7 +1228,6 @@ mod tests {
             &[],
             &[],
             &[],
-            &params,
             &mut dst,
             0,
             false,
@@ -1254,11 +1240,41 @@ mod tests {
     }
 
     #[test]
+    fn compress_subblock_sequences_packs_a_25_bit_offset() {
+        use crate::compress::fse_compress::FSE_buildCTable_rle;
+        use crate::compress::zstd_compress::ZSTD_fseCTables_t;
+
+        let mut fse = ZSTD_fseCTables_t::default();
+        assert_eq!(FSE_buildCTable_rle(&mut fse.litlengthCTable, 26), 0);
+        assert_eq!(FSE_buildCTable_rle(&mut fse.matchlengthCTable, 3), 0);
+        assert_eq!(FSE_buildCTable_rle(&mut fse.offcodeCTable, 25), 0);
+        let seq = [SeqDef { litLength: 133, mlBase: 3, offBase: (1 << 25) | 0x1234 }];
+        let mut dst = [0u8; 32];
+        let mut entropy_written = 0;
+        let n = ZSTD_compressSubBlock_sequences(
+            &fse,
+            &ZSTD_fseCTablesMetadata_t::default(),
+            &seq,
+            seq.len(),
+            &[26],
+            &[3],
+            &[25],
+            &mut dst,
+            0,
+            false,
+            &mut entropy_written,
+        );
+
+        assert_eq!(entropy_written, 1);
+        // Repeat-table header, then 7 literal bits, 25 offset bits, and the end marker.
+        assert_eq!(&dst[..n], &[1, 0xfc, 0x05, 0x1a, 0x09, 0x00, 0x01]);
+    }
+
+    #[test]
     fn compress_subblock_sequences_tiny_dst_rejects_entropy_table_copy() {
         let fse = crate::compress::zstd_compress::ZSTD_fseCTables_t::default();
         let mut meta = ZSTD_fseCTablesMetadata_t::default();
         meta.fseTablesSize = 4;
-        let params = ZSTD_CCtx_params::default();
         let seq = [SeqDef {
             offBase: 4,
             litLength: 1,
@@ -1276,7 +1292,6 @@ mod tests {
             &codes,
             &codes,
             &codes,
-            &params,
             &mut dst,
             0,
             true,
@@ -1291,7 +1306,6 @@ mod tests {
     fn compress_subblock_with_raw_literals_and_no_sequences_builds_compressed_block_header() {
         let entropy = ZSTD_entropyCTables_t::default();
         let meta = ZSTD_entropyCTablesMetadata_t::default();
-        let params = ZSTD_CCtx_params::default();
         let mut dst = [0u8; 64];
         let mut lit_entropy_written = -1;
         let mut seq_entropy_written = -1;
@@ -1305,7 +1319,6 @@ mod tests {
             &[],
             &[],
             &[],
-            &params,
             &mut dst,
             0,
             false,
@@ -1325,7 +1338,6 @@ mod tests {
     fn compress_subblock_tiny_dst_returns_zero() {
         let entropy = ZSTD_entropyCTables_t::default();
         let meta = ZSTD_entropyCTablesMetadata_t::default();
-        let params = ZSTD_CCtx_params::default();
         let mut dst = [0u8; 2];
         let mut lit_entropy_written = -1;
         let mut seq_entropy_written = -1;
@@ -1339,7 +1351,6 @@ mod tests {
             &[],
             &[],
             &[],
-            &params,
             &mut dst,
             0,
             false,
@@ -1377,7 +1388,7 @@ mod tests {
             longLengthPos: 0,
         };
 
-        let got = ZSTD_seqDecompressedSize(&seq_store, &seq_store.sequences, 2, 6, 0);
+        let got = ZSTD_seqDecompressedSize(&seq_store, 0, 2, 6, 0);
         assert_eq!(got, 6 + (3 + 3) + (7 + 3));
     }
 

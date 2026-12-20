@@ -2113,6 +2113,45 @@ mod tests {
     }
 
     #[test]
+    fn prepared_dictionary_huffman_table_survives_failed_fresh_literals() {
+        use crate::compress::huf_compress::{HUF_compress1X_usingCTable, HUF_readCTable};
+        use crate::decompress::zstd_ddict::ZSTD_createDDict;
+
+        let payload = b"prepared huffman table ".repeat(2);
+        let dict = build_minimal_zstd_dict(0x1357_2468, &payload);
+        let ddict = ZSTD_createDDict(&dict).unwrap();
+        let mut dctx = ZSTD_createDCtx();
+        assert_eq!(ZSTD_decompressBegin_usingDDict(&mut dctx, &ddict), 0);
+
+        // A valid fresh Huffman table followed by a missing bitstream
+        // end marker. The block fails after building the fresh table.
+        let fresh_header = (2u32 | (32 << 4) | (4 << 14)).to_le_bytes();
+        let mut failed_block = fresh_header[..3].to_vec();
+        failed_block.extend_from_slice(&[130, 0x12, 0x10, 0, 0]);
+        let mut output = [0; 128];
+        assert_eq!(
+            ZSTD_decompressBlock(&mut dctx, &mut output, &failed_block),
+            ERROR(ErrorCode::CorruptionDetected),
+        );
+
+        let mut ctable = [0; 257];
+        let (mut max_symbol, mut zero_weights) = (255, 0);
+        assert!(!crate::common::error::ERR_isError(HUF_readCTable(
+            &mut ctable, &mut max_symbol, &dict[8..], &mut zero_weights,
+        )));
+        let mut compressed = [0; 128];
+        let size = HUF_compress1X_usingCTable(&mut compressed, &payload, &ctable, 0);
+        assert!((1..compressed.len()).contains(&size));
+        let repeat_header = (3u32 | ((payload.len() as u32) << 4) | ((size as u32) << 14)).to_le_bytes();
+        let mut repeat_block = repeat_header[..3].to_vec();
+        repeat_block.extend_from_slice(&compressed[..size]);
+        repeat_block.push(0); // no sequences
+        let restored = ZSTD_decompressBlock(&mut dctx, &mut output, &repeat_block);
+        assert_eq!(restored, payload.len());
+        assert_eq!(&output[..restored], payload);
+    }
+
+    #[test]
     fn initDStream_usingDict_parses_magic_prefix_dict_entropy() {
         // Upstream contract (zstd_decompress.c:1744): the streaming
         // init helper routes through `ZSTD_DCtx_loadDictionary`, so
@@ -2348,6 +2387,7 @@ mod tests {
 
         ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only);
         assert_eq!(dctx.format, ZSTD_format_e::ZSTD_f_zstd1_magicless);
+        assert_eq!(ZSTD_nextSrcSizeToDecompress(&dctx), 1);
 
         ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_parameters);
         assert_eq!(dctx.format, ZSTD_format_e::ZSTD_f_zstd1);
@@ -2358,6 +2398,19 @@ mod tests {
             ZSTD_DResetDirective::ZSTD_reset_session_and_parameters,
         );
         assert_eq!(dctx.format, ZSTD_format_e::ZSTD_f_zstd1);
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
+        let mut pos = 0;
+        assert_eq!(ZSTD_nextSrcSizeToDecompress(&dctx), 5);
+        while pos < frame.len() {
+            let size = ZSTD_nextSrcSizeToDecompress(&dctx);
+            assert_ne!(size, 0);
+            assert_eq!(
+                ZSTD_decompressContinue(&mut dctx, &mut [], &frame[pos..pos + size]),
+                0,
+            );
+            pos += size;
+        }
+        assert_eq!(ZSTD_nextSrcSizeToDecompress(&dctx), 0);
     }
 
     #[test]
@@ -2996,6 +3049,35 @@ mod tests {
     }
 
     #[test]
+    fn stream_workspace_shrinks_across_session_resets() {
+        use crate::common::zstd_internal::ZSTD_WORKSPACETOOLARGE_MAXDURATION;
+
+        let frame = make_raw_hello_frame();
+        let headerSize = ZSTD_FRAMEHEADERSIZE_MIN(ZSTD_format_e::ZSTD_f_zstd1);
+        let mut dctx = ZSTD_createDCtx();
+        dctx.stream_in_buffer.resize(1024, 0);
+        dctx.outBuffSize = 1024;
+        dctx.historyBuffer.reserve_exact(1024);
+        dctx.oversizedDuration = ZSTD_WORKSPACETOOLARGE_MAXDURATION - 2;
+
+        for _ in 0..2 {
+            assert_eq!(ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only), 0);
+            let mut out = [0; 5];
+            let mut op = 0;
+            let mut hp = 0;
+            let rc = ZSTD_decompressStream(&mut dctx, &mut out, &mut op, &frame[..headerSize], &mut hp);
+            assert!(!crate::common::error::ERR_isError(rc));
+            assert_eq!(hp, headerSize);
+            let mut ip = 0;
+            assert_eq!(ZSTD_decompressStream(&mut dctx, &mut out, &mut op, &frame[headerSize..], &mut ip), 0);
+            assert_eq!(&out, b"HELLO");
+        }
+
+        assert!(dctx.stream_in_buffer.len() < 1024);
+        assert!(dctx.historyBuffer.capacity() < 1024);
+    }
+
+    #[test]
     fn stream_workspace_helpers_track_overflow_and_continue_wrapper() {
         use crate::common::mem::MEM_writeLE24;
         use crate::compress::zstd_compress::{
@@ -3132,7 +3214,7 @@ mod tests {
 
         let first = make_ddict(7, b"first");
         let replacement = make_ddict(7, b"replacement");
-        let mut set = ZSTD_createDDictHashSet(ZSTD_customMem::default());
+        let mut set = ZSTD_createDDictHashSet(ZSTD_customMem::default()).unwrap();
         assert_eq!(
             ZSTD_DDictHashSet_addDDict(&mut set, &first, ZSTD_customMem::default()),
             0
@@ -3932,6 +4014,22 @@ mod tests {
     }
 
     #[test]
+    fn decoding_size_estimators_reject_results_in_the_error_range() {
+        use crate::common::error::ERR_isError;
+        use crate::common::zstd_internal::WILDCOPY_OVERLENGTH;
+        use crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX;
+        let extra = 2 * ZSTD_BLOCKSIZE_MAX + 2 * WILDCOPY_OVERLENGTH;
+        let window = usize::MAX - extra;
+        let expected = ERROR(ErrorCode::FrameParameterWindowTooLarge);
+        assert_eq!(ZSTD_decodingBufferSize_min(window as u64, ZSTD_CONTENTSIZE_UNKNOWN), expected);
+
+        let window = window - ZSTD_BLOCKSIZE_MAX - ZSTD_estimateDCtxSize();
+        assert!(!ERR_isError(ZSTD_decodingBufferSize_min(window as u64, ZSTD_CONTENTSIZE_UNKNOWN)));
+        assert_eq!(ZSTD_estimateDStreamSize(window), expected);
+        assert_eq!(ZSTD_estimateDStreamSize(window + 1), expected);
+    }
+
+    #[test]
     fn decodingBufferSize_min_matches_upstream_formula() {
         // Regression gate for upstream's formula in
         // `ZSTD_decodingBufferSize_internal`:
@@ -4078,6 +4176,55 @@ mod tests {
             pos += chunk.len();
         }
         assert!(out == text);
+    }
+
+    #[test]
+    fn bufferless_large_single_segment_window_keeps_history() {
+        use crate::compress::zstd_compress::{
+            ZSTD_compressBegin_usingDict, ZSTD_compressBlock, ZSTD_createCCtx,
+        };
+
+        let payload: Vec<u8> = (0..=255).collect();
+        let mut compressor = ZSTD_createCCtx().unwrap();
+        assert_eq!(ZSTD_compressBegin_usingDict(&mut compressor, &payload, 1), 0);
+        let mut body = [0; 256];
+        let size = ZSTD_compressBlock(&mut compressor, &mut body, &payload);
+        assert!((1..body.len()).contains(&size));
+
+        // A prefix of a large single-segment frame, with a raw block
+        // followed by a compressed block that references the first.
+        let mut header = [0u8; 13];
+        header[..4].copy_from_slice(&ZSTD_MAGICNUMBER.to_le_bytes());
+        header[4] = 0xe0;
+        header[5..].copy_from_slice(&((1u64 << 32) + 1).to_le_bytes());
+        let raw_header = ((payload.len() as u32) << 3).to_le_bytes();
+        let compressed_header = (((size as u32) << 3) | (2 << 1)).to_le_bytes();
+        let chunks = [
+            &header[..5], &header[5..], &raw_header[..3], &payload,
+            &compressed_header[..3], &body[..size],
+        ];
+        let mut dctx = ZSTD_DCtx::new();
+        assert_eq!(ZSTD_decompressBegin(&mut dctx), 0);
+        let mut out = [0u8; 512];
+        let mut pos = 0;
+        for chunk in chunks {
+            let decoded = ZSTD_decompressContinue(&mut dctx, &mut out[pos..], chunk);
+            assert!(!crate::common::error::ERR_isError(decoded));
+            pos += decoded;
+        }
+        assert_eq!(pos, out.len());
+        assert_eq!(&out[..256], payload);
+        assert_eq!(&out[256..], payload);
+
+        assert_eq!(ZSTD_decompressBegin(&mut dctx), 0);
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let result = ZSTD_decompressContinue_into_history_limited(&mut dctx, chunk, 256).unwrap();
+            if matches!(i, 3 | 5) {
+                assert_eq!(result, payload);
+            } else {
+                assert!(result.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -4923,8 +5070,8 @@ mod tests {
         let rc = ZSTD_DCtx_loadDictionary_advanced(
             &mut raw,
             &dict,
-            ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy,
-            ZSTD_dictContentType_e::ZSTD_dct_rawContent,
+            crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy,
+            crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_rawContent,
         );
         assert_eq!(rc, 0);
         begin_with_ref(&mut raw);
@@ -5145,7 +5292,10 @@ mod tests {
                 buf.len() * core::mem::size_of::<u64>(),
             )
         };
-        let dctx = ZSTD_initStaticDCtx(bytes).expect("static dctx");
+        let ctxSize = ZSTD_estimateDCtxSize();
+        assert!(ZSTD_initStaticDCtx(&mut bytes[..ctxSize - 1]).is_none());
+        assert!(ZSTD_initStaticDCtx(&mut bytes[4..]).is_none());
+        let dctx = ZSTD_initStaticDCtx(&mut bytes[..ctxSize]).expect("static dctx");
         assert_eq!(
             ZSTD_nextSrcSizeToDecompress(dctx),
             ZSTD_startingInputLength(ZSTD_format_e::ZSTD_f_zstd1)
@@ -5156,7 +5306,13 @@ mod tests {
             ZSTD_startingInputLength(ZSTD_format_e::ZSTD_f_zstd1)
         );
         let dict_bytes = b"dict";
-        let ddict = ZSTD_initStaticDDict(bytes, dict_bytes).expect("static ddict");
+        let dictSize = crate::decompress::zstd_ddict::ZSTD_estimateDDictSize(
+            dict_bytes.len(),
+            crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
+        );
+        assert!(ZSTD_initStaticDDict(&mut bytes[..dictSize - 1], dict_bytes, crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto).is_none());
+        assert!(ZSTD_initStaticDDict(&mut bytes[4..], dict_bytes, crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto).is_none());
+        let ddict = ZSTD_initStaticDDict(&mut bytes[..dictSize], dict_bytes, crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto).expect("static ddict");
         assert_eq!(
             crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(ddict),
             dict_bytes
@@ -5165,7 +5321,7 @@ mod tests {
 
     #[test]
     fn initStaticDDict_auto_rejects_malformed_magic_prefix_dict() {
-        let mut buf = vec![0u64; 128];
+        let mut buf = vec![0u64; 8192];
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
                 buf.as_mut_ptr() as *mut u8,
@@ -5176,12 +5332,47 @@ mod tests {
         dict.extend_from_slice(&ZSTD_MAGIC_DICTIONARY.to_le_bytes());
         dict.extend_from_slice(&0x1234ABCDu32.to_le_bytes());
 
-        assert!(ZSTD_initStaticDDict(bytes, &dict).is_none());
+        assert!(ZSTD_initStaticDDict(bytes, &dict, crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto).is_none());
+    }
+
+    #[test]
+    fn initStaticDDict_honours_content_type() {
+        let mut buf = vec![0u64; 8192];
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                buf.as_mut_ptr() as *mut u8,
+                buf.len() * core::mem::size_of::<u64>(),
+            )
+        };
+        let mut dict = Vec::new();
+        dict.extend_from_slice(&ZSTD_MAGIC_DICTIONARY.to_le_bytes());
+        dict.extend_from_slice(&0x1234ABCDu32.to_le_bytes());
+        // Upstream: rawContent takes a magic-prefixed buffer as plain bytes.
+        let ddict = ZSTD_initStaticDDict(
+            &mut bytes[..],
+            &dict,
+            crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy,
+            crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_rawContent,
+        )
+        .expect("raw-content static ddict");
+        assert_eq!(crate::decompress::zstd_ddict::ZSTD_getDictID_fromDDict(ddict), 0);
+        // ... and fullDict rejects a buffer without the magic.
+        let mut buf2 = vec![0u64; 8192];
+        let bytes2 = unsafe {
+            core::slice::from_raw_parts_mut(buf2.as_mut_ptr() as *mut u8, buf2.len() * 8)
+        };
+        assert!(ZSTD_initStaticDDict(
+            bytes2,
+            b"hello world raw",
+            crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
+            crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_fullDict,
+        )
+        .is_none());
     }
 
     #[test]
     fn initStaticDDict_full_dict_replays_entropy_from_referenced_bytes() {
-        let mut buf = vec![0u64; 1024];
+        let mut buf = vec![0u64; 8192];
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
                 buf.as_mut_ptr() as *mut u8,
@@ -5191,7 +5382,7 @@ mod tests {
         let content = b"initDStream_usingDDict-magic-dict-content ".repeat(2);
         let dict = build_minimal_zstd_dict(0x1357_2468, &content);
 
-        let ddict = ZSTD_initStaticDDict(bytes, &dict).expect("static full ddict");
+        let ddict = ZSTD_initStaticDDict(bytes, &dict, crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef, crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto).expect("static full ddict");
         assert_eq!(
             crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(ddict),
             dict.as_slice()
@@ -5230,14 +5421,10 @@ mod tests {
         assert!(crate::common::error::ERR_isError(
             ZSTD_DCtx_setMaxWindowSize(&mut dctx, 100)
         ));
-        // Above max: upper bound is ZSTD_WINDOWLOG_MAX (31 on 64-bit,
-        // 30 on 32-bit). 1 << (max+1) is the first out-of-range byte
-        // count on 64-bit; on 32-bit it would overflow usize so skip.
-        if crate::common::mem::MEM_32bits() == 0 {
-            assert!(crate::common::error::ERR_isError(
-                ZSTD_DCtx_setMaxWindowSize(&mut dctx, 1usize << 32)
-            ));
-        }
+        let upper = ZSTD_dParam_getBounds(ZSTD_dParameter::ZSTD_d_windowLogMax).upperBound;
+        assert!(crate::common::error::ERR_isError(
+            ZSTD_DCtx_setMaxWindowSize(&mut dctx, (1usize << upper) + 1)
+        ));
     }
 
     #[test]
@@ -5510,6 +5697,26 @@ mod tests {
     }
 
     #[test]
+    fn frame_decoders_check_first_block_header_before_dictionary_id() {
+        use crate::common::xxhash::XXH64_state_t;
+        use crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep;
+
+        // A single-segment frame with a four-byte dictionary ID and content
+        // size, truncated before the first block header.
+        let src = [0x28, 0xb5, 0x2f, 0xfd, 0xa3, 1, 0, 0, 0, 0, 1, 0, 0];
+        let mut dctx = ZSTD_createDCtx();
+        let mut rep = ZSTD_decoder_entropy_rep::default();
+        let mut xxh = XXH64_state_t::default();
+        let mut dst = [0; 256];
+        let mut consumed = 0;
+        assert_eq!(ZSTD_decompressDCtx(&mut dctx, &mut dst, &src), ERROR(ErrorCode::SrcSizeWrong));
+        assert_eq!(ZSTD_decompressFrame_withOpStart(
+            &mut dctx, &mut rep, &mut xxh, &mut dst, 1, &src, &mut consumed,
+        ), ERROR(ErrorCode::SrcSizeWrong));
+        assert_eq!(consumed, 0);
+    }
+
+    #[test]
     fn one_shot_frame_decoders_do_not_enforce_explicit_dctx_window_limit() {
         use crate::common::xxhash::XXH64_state_t;
         use crate::decompress::zstd_decompress_block::{
@@ -5643,10 +5850,7 @@ pub use crate::decompress::zstd_decompress_block::ZSTD_DCtx;
 /// Port of `ZSTD_createDCtx`. Rust port returns an owned `ZSTD_DCtx`
 /// with default seq-tables pre-built.
 pub fn ZSTD_createDCtx() -> Box<ZSTD_DCtx> {
-    let mut d = ZSTD_createDCtx_internal(crate::compress::zstd_compress::ZSTD_customMem::default())
-        .expect("default customMem allocation must succeed");
-    crate::decompress::zstd_decompress_block::ZSTD_buildDefaultSeqTables(&mut d);
-    d
+    ZSTD_createDStream().expect("could not allocate a decompression context")
 }
 
 /// Port of `ZSTD_freeDCtx`. In the Rust port, dropping the Box frees.
@@ -5712,7 +5916,7 @@ pub fn ZSTD_decompressFrame_withOpStart(
     if crate::common::error::ERR_isError(headerSize) {
         return headerSize;
     }
-    if headerSize > src.len() {
+    if remaining < headerSize + ZSTD_blockHeaderSize {
         return ERROR(ErrorCode::SrcSizeWrong);
     }
     let saved_window_cap = dctx.d_maxWindowSize;
@@ -6000,7 +6204,9 @@ pub fn ZSTD_decompress(dst: &mut [u8], src: &[u8]) -> usize {
     use crate::decompress::zstd_decompress_block::{
         ZSTD_DCtx, ZSTD_buildDefaultSeqTables, ZSTD_decoder_entropy_rep,
     };
-    let mut dctx = ZSTD_DCtx::new();
+    let Some(mut dctx) = ZSTD_DCtx::try_new() else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
     ZSTD_buildDefaultSeqTables(&mut dctx);
     let mut rep = ZSTD_decoder_entropy_rep::default();
     let mut xxh = XXH64_state_t::default();
@@ -6228,9 +6434,16 @@ pub(crate) fn ZSTD_DDictHashSet_expand(
     hashSet: &mut ZSTD_DDictHashSet,
     _customMem: crate::compress::zstd_compress::ZSTD_customMem,
 ) -> usize {
-    let oldTable = core::mem::take(&mut hashSet.ddictPtrTable);
-    hashSet.ddictPtrTableSize *= DDICT_HASHSET_RESIZE_FACTOR;
-    hashSet.ddictPtrTable = vec![None; hashSet.ddictPtrTableSize];
+    let Some(newSize) = hashSet.ddictPtrTableSize.checked_mul(DDICT_HASHSET_RESIZE_FACTOR) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
+    let mut newTable = Vec::new();
+    if newTable.try_reserve_exact(newSize).is_err() {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
+    newTable.resize(newSize, None);
+    let oldTable = core::mem::replace(&mut hashSet.ddictPtrTable, newTable);
+    hashSet.ddictPtrTableSize = newSize;
     hashSet.ddictPtrCount = 0;
     for ddict in oldTable.into_iter().flatten() {
         let rc = ZSTD_DDictHashSet_emplaceDDict(hashSet, &ddict);
@@ -6262,12 +6475,15 @@ pub(crate) fn ZSTD_DDictHashSet_getDDict(
 /// Port of `ZSTD_createDDictHashSet`.
 pub(crate) fn ZSTD_createDDictHashSet(
     _customMem: crate::compress::zstd_compress::ZSTD_customMem,
-) -> ZSTD_DDictHashSet {
-    ZSTD_DDictHashSet {
-        ddictPtrTable: vec![None; DDICT_HASHSET_TABLE_BASE_SIZE],
+) -> Option<ZSTD_DDictHashSet> {
+    let mut ddictPtrTable = Vec::new();
+    ddictPtrTable.try_reserve_exact(DDICT_HASHSET_TABLE_BASE_SIZE).ok()?;
+    ddictPtrTable.resize(DDICT_HASHSET_TABLE_BASE_SIZE, None);
+    Some(ZSTD_DDictHashSet {
+        ddictPtrTable,
         ddictPtrTableSize: DDICT_HASHSET_TABLE_BASE_SIZE,
         ddictPtrCount: 0,
-    }
+    })
 }
 
 /// Port of `ZSTD_DDictHashSet_addDDict`.
@@ -6329,15 +6545,13 @@ pub(crate) fn ZSTD_getDDict(
 
 /// Port of `ZSTD_createDCtx_internal` (`zstd_decompress.c:294`).
 /// Upstream mallocs a DCtx from the customMem allocator, sets
-/// `customMem`, then calls `ZSTD_initDCtx_internal`. Rust port's
-/// `Box::new(ZSTD_DCtx::default())` gives an already-initialized
-/// DCtx; this helper adds the explicit init-internal call for
-/// upstream-parity behavior on field resets.
+/// `customMem`, then calls `ZSTD_initDCtx_internal`. The Rust port
+/// allocates the context and its tables through the global allocator.
 pub fn ZSTD_createDCtx_internal(
     customMem: crate::compress::zstd_compress::ZSTD_customMem,
 ) -> Option<Box<ZSTD_DCtx>> {
     let mut dctx =
-        crate::compress::zstd_compress::ZSTD_customAllocBox(ZSTD_DCtx::new(), customMem)?;
+        crate::compress::zstd_compress::ZSTD_customAllocBox(ZSTD_DCtx::try_new()?, customMem)?;
     dctx.customMem = customMem;
     ZSTD_initDCtx_internal(&mut dctx);
     Some(dctx)
@@ -6451,7 +6665,10 @@ pub type ZSTD_DStream = ZSTD_DCtx;
 
 /// Port of `ZSTD_createDStream`. Alias for `ZSTD_createDCtx`.
 pub fn ZSTD_createDStream() -> Option<Box<ZSTD_DStream>> {
-    Some(ZSTD_createDCtx())
+    let mut dctx =
+        ZSTD_createDCtx_internal(crate::compress::zstd_compress::ZSTD_customMem::default())?;
+    crate::decompress::zstd_decompress_block::ZSTD_buildDefaultSeqTables(&mut dctx);
+    Some(dctx)
 }
 
 /// Port of `ZSTD_freeDStream`. Alias for `ZSTD_freeDCtx`.
@@ -6474,7 +6691,6 @@ fn dctx_is_in_init_stage(dctx: &ZSTD_DCtx) -> bool {
 fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
     dctx.streamStage = ZSTD_dStreamStage::zdss_init;
     dctx.noForwardProgress = 0;
-    dctx.oversizedDuration = 0;
     ZSTD_DCtx_resetFrameState(dctx);
 }
 
@@ -6485,6 +6701,9 @@ fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
 /// `ZSTD_decompressBegin_usingDDict`, as upstream.
 fn ZSTD_DCtx_resetFrameState(dctx: &mut ZSTD_DCtx) {
     dctx.isFrameDecompression = 1;
+    if dctx.hufDict.take().is_some() {
+        dctx.litEntropy = 0;
+    }
     dctx.expected = ZSTD_startingInputLength(dctx.format);
     dctx.stage = ZSTD_dStage::ZSTDds_getFrameHeaderSize;
     dctx.processedCSize = 0;
@@ -6609,9 +6828,13 @@ pub fn ZSTD_DCtx_refDDict(
         == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
     {
         let customMem = dctx.customMem;
-        let set = dctx
-            .ddictSet
-            .get_or_insert_with(|| ZSTD_createDDictHashSet(customMem));
+        if dctx.ddictSet.is_none() {
+            let Some(set) = ZSTD_createDDictHashSet(customMem) else {
+                return ERROR(ErrorCode::MemoryAllocation);
+            };
+            dctx.ddictSet = Some(set);
+        }
+        let set = dctx.ddictSet.as_mut().unwrap();
         let rc = ZSTD_DDictHashSet_addDDict(set, ddict, customMem);
         if crate::common::error::ERR_isError(rc) {
             return rc;
@@ -6807,9 +7030,6 @@ pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usi
     if clear_params && !clear_session && !dctx_is_in_init_stage(dctx) {
         return ERROR(ErrorCode::StageWrong);
     }
-    if clear_session {
-        ZSTD_DCtx_resetSession(dctx);
-    }
     if clear_params {
         // Upstream (zstd_decompress.c:1958) routes through
         // `ZSTD_clearDict` + `ZSTD_DCtx_resetParameters` so every
@@ -6819,6 +7039,10 @@ pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usi
         // field-by-field reset would miss.
         ZSTD_clearDict(dctx);
         ZSTD_DCtx_resetParameters(dctx);
+    }
+    if clear_session {
+        // The bufferless input hint must use the format of the new session.
+        ZSTD_DCtx_resetSession(dctx);
     }
     0
 }
@@ -6862,14 +7086,18 @@ pub fn ZSTD_sizeof_DStream(zds: &ZSTD_DStream) -> usize {
     ZSTD_sizeof_DCtx(zds)
 }
 
-/// Port of `ZSTD_estimateDCtxSize` (`zstd_decompress.c:229`) — upstream
-/// returns a single `sizeof(ZSTD_DCtx)`. All the HUF / FSE / litbuffer
-/// tables live inside the upstream DCtx struct as arrays; in our port
-/// they're `Vec` fields, so this constant undercount-s the true heap
-/// footprint. Use `ZSTD_sizeof_DCtx(&dctx)` on a live context to get
-/// the Rust-accurate total including owned allocations.
+/// Port of `ZSTD_estimateDCtxSize`. Includes the tables and buffers that
+/// upstream keeps inline and the Rust context stores in separate allocations.
 pub fn ZSTD_estimateDCtxSize() -> usize {
+    use crate::decompress::huf_decompress::HUF_DECOMPRESS_WORKSPACE_SIZE;
+    use crate::decompress::zstd_decompress_block::{
+        ENTROPY_TABLE_BYTES, WILDCOPY_OVERLENGTH, ZSTD_LITBUFFEREXTRASIZE,
+    };
     core::mem::size_of::<ZSTD_DCtx>()
+        + ENTROPY_TABLE_BYTES
+        + HUF_DECOMPRESS_WORKSPACE_SIZE
+        + ZSTD_LITBUFFEREXTRASIZE
+        + WILDCOPY_OVERLENGTH
 }
 
 /// Port of `ZSTD_estimateDStreamSize` (`zstd_decompress.c:1993`).
@@ -6885,9 +7113,13 @@ pub fn ZSTD_estimateDStreamSize(windowSize: usize) -> usize {
     if crate::common::error::ERR_isError(outBuffSize) {
         return outBuffSize;
     }
-    ZSTD_estimateDCtxSize()
-        .saturating_add(inBuffSize)
-        .saturating_add(outBuffSize)
+    match ZSTD_estimateDCtxSize()
+        .checked_add(inBuffSize)
+        .and_then(|size| size.checked_add(outBuffSize))
+    {
+        Some(size) if !crate::common::error::ERR_isError(size) => size,
+        _ => ERROR(ErrorCode::FrameParameterWindowTooLarge),
+    }
 }
 
 /// Port of `ZSTD_estimateDStreamSize_fromFrame`. Parses the frame
@@ -6916,6 +7148,9 @@ pub fn ZSTD_estimateDStreamSize_fromFrame(src: &[u8]) -> usize {
 /// `block` as raw history into the DCtx — useful when a frameless
 /// protocol tracks uncompressed blocks alongside compressed ones.
 pub fn ZSTD_insertBlock(dctx: &mut ZSTD_DCtx, block: &[u8]) -> usize {
+    if dctx.historyBuffer.try_reserve(block.len()).is_err() {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
     ZSTD_blockHistory_checkContinuity(dctx, block, block.len());
     // Upstream keeps a pointer to `block`; keep a copy.
     dctx.historyBuffer.extend_from_slice(block);
@@ -6991,6 +7226,9 @@ pub fn ZSTD_decompressBlock(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8]) ->
     // so they stick even when the block then fails.
     dctx.ddict_rep = entropy_rep.rep;
     if !crate::common::error::ERR_isError(decoded) {
+        if dctx.historyBuffer.try_reserve(decoded).is_err() {
+            return ERROR(ErrorCode::MemoryAllocation);
+        }
         dctx.historyBuffer.extend_from_slice(&dst[..decoded]);
         dctx.previousDstEnd = Some(dst.as_ptr() as usize + decoded);
     }
@@ -7181,12 +7419,15 @@ pub fn ZSTD_decompress_insertDictionary(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> us
 
     // Magic-prefixed zstd dict: parse dictID, entropy, rep, content.
     dctx.dictID = MEM_readLE32(&dict[4..8]);
-    let mut rep = [0u32; 3];
+    // Upstream writes each rep into the context as it passes its check,
+    // so a later invalid rep leaves the earlier ones in place.
+    let mut rep = dctx.ddict_rep;
     let eSize = ZSTD_loadDEntropy(dctx, &mut rep, dict);
+    dctx.ddict_rep = rep;
     if ERR_isError(eSize) {
         return ERROR(ErrorCode::DictionaryCorrupted);
     }
-    dctx.ddict_rep = rep;
+    dctx.hufDict = None;
     dctx.litEntropy = 1;
     dctx.fseEntropy = 1;
     // Content starts after the entropy-tables region.
@@ -7200,6 +7441,10 @@ pub fn ZSTD_decompress_insertDictionary(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> us
 /// also copies the bytes into `stream_dict`, which is the owned backing
 /// used by the safe dictionary decompression paths.
 pub fn ZSTD_refDictContent(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> usize {
+    let additional = dict.len().saturating_sub(dctx.stream_dict.len());
+    if dctx.stream_dict.try_reserve_exact(additional).is_err() {
+        return ERROR(ErrorCode::MemoryAllocation);
+    }
     let dict_start = dict.as_ptr() as usize;
     let dict_end = dict_start + dict.len();
     let previous_dst_end = dctx.previousDstEnd.unwrap_or(0);
@@ -7244,8 +7489,7 @@ pub fn ZSTD_loadDEntropy(dctx: &mut ZSTD_DCtx, repOut: &mut [u32; 3], dict: &[u8
     let mut pos = 8usize; // skip magic + dictID
 
     // --- HUF DTable ---
-    let mut hufWorkspace = vec![0u32; 1024];
-    let hSize = HUF_readDTableX2(&mut dctx.hufTable, &dict[pos..], &mut hufWorkspace, 0);
+    let hSize = HUF_readDTableX2(&mut dctx.hufTable, &dict[pos..], &mut dctx.workspace, 0);
     if ERR_isError(hSize) {
         return ERROR(ErrorCode::DictionaryCorrupted);
     }
@@ -7709,7 +7953,7 @@ pub fn ZSTD_decodingBufferSize_internal(
     };
     let neededSize = frameContentSize.min(neededRBSize);
     let minRBSize = neededSize as usize;
-    if minRBSize as u64 != neededSize {
+    if minRBSize as u64 != neededSize || crate::common::error::ERR_isError(minRBSize) {
         return ERROR(ErrorCode::FrameParameterWindowTooLarge);
     }
     minRBSize
@@ -7742,16 +7986,14 @@ pub fn ZSTD_createDStream_advanced(
     ZSTD_createDCtx_advanced(customMem)
 }
 
-/// Port of `ZSTD_initStaticDCtx`. Places a `ZSTD_DCtx` header inside
-/// the caller's workspace when alignment and size allow it.
+/// Port of `ZSTD_initStaticDCtx`. The workspace sets the decoder's buffer budget.
 pub fn ZSTD_initStaticDCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_DCtx> {
-    use core::mem::{align_of, size_of};
+    use core::mem::align_of;
 
-    if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DCtx>().max(align_of::<u64>()) - 1) != 0
-    {
+    if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DCtx>().max(8) - 1) != 0 {
         return None;
     }
-    if workspace.len() < size_of::<ZSTD_DCtx>() {
+    if workspace.len() < ZSTD_estimateDCtxSize() {
         return None;
     }
 
@@ -7759,8 +8001,10 @@ pub fn ZSTD_initStaticDCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_DCtx> {
     // caller's bytes, where a typed write would leave padding bytes
     // uninitialized for safe code to read once the borrow ends. Like
     // upstream, a static context is never freed.
-    let dctx: &mut ZSTD_DCtx = Box::leak(Box::default());
-    ZSTD_initDCtx_internal(dctx);
+    let dctx = Box::leak(ZSTD_createDCtx_internal(
+        crate::compress::zstd_compress::ZSTD_customMem::default(),
+    )?);
+    dctx.staticSize = workspace.len();
     Some(dctx)
 }
 
@@ -7769,34 +8013,27 @@ pub fn ZSTD_initStaticDStream(workspace: &mut [u8]) -> Option<&mut ZSTD_DStream>
     ZSTD_initStaticDCtx(workspace)
 }
 
-/// Port of `ZSTD_initStaticDDict`. Places a `ZSTD_DDict` header in
-/// caller workspace and references the caller's `dict` bytes.
+/// Port of `ZSTD_initStaticDDict`. Validates the workspace and creates an
+/// owned dictionary with the same lifetime as the workspace borrow.
 pub fn ZSTD_initStaticDDict<'a>(
     workspace: &'a mut [u8],
     dict: &'a [u8],
+    dictLoadMethod: crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e,
+    dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
 ) -> Option<&'a mut crate::decompress::zstd_ddict::ZSTD_DDict> {
-    use crate::decompress::zstd_ddict::{ZSTD_DDict, ZSTD_dictContentType_e};
-    use core::mem::{align_of, size_of};
+    use crate::decompress::zstd_ddict::{ZSTD_createDDict_advanced, ZSTD_estimateDDictSize, ZSTD_DDict};
+    use core::mem::align_of;
 
-    if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DDict>().max(align_of::<u64>()) - 1)
-        != 0
-    {
+    if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DDict>().max(8) - 1) != 0 {
         return None;
     }
-    if workspace.len() < size_of::<ZSTD_DDict>() {
+    if workspace.len() < ZSTD_estimateDDictSize(dict.len(), dictLoadMethod) {
         return None;
     }
 
     // Soundness divergence, as in `ZSTD_initStaticDCtx`.
     // Leak only on success: a failed load drops the box.
-    let mut ddict = Box::new(ZSTD_DDict::borrowed(dict));
-    let rc = crate::decompress::zstd_ddict::ZSTD_loadEntropy_intoDDict(
-        &mut ddict,
-        ZSTD_dictContentType_e::ZSTD_dct_auto,
-    );
-    if crate::common::error::ERR_isError(rc) {
-        return None;
-    }
+    let ddict = ZSTD_createDDict_advanced(dict, dictLoadMethod, dictContentType)?;
     Some(Box::leak(ddict))
 }
 
@@ -7882,6 +8119,7 @@ pub fn ZSTD_decompressBegin(dctx: &mut ZSTD_DCtx) -> usize {
     // branches in block-0 find valid defaults.
     dctx.hufTable[0] = crate::decompress::zstd_decompress_block::ZSTD_HUFFDTABLE_CAPACITY_LOG
         * 0x01_00_00_01;
+    dctx.hufDict = None;
     dctx.litEntropy = 0;
     dctx.fseEntropy = 0;
     dctx.dictID = 0;
@@ -7919,7 +8157,7 @@ pub fn ZSTD_decompressBegin(dctx: &mut ZSTD_DCtx) -> usize {
 /// `ZSTD_decompress_insertDictionary` which handles magic-prefix vs
 /// raw-content dicts.
 pub fn ZSTD_decompressBegin_usingDict(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> usize {
-    use crate::common::error::{ERR_isError, ErrorCode, ERROR};
+    use crate::common::error::ERR_isError;
     let rc = ZSTD_decompressBegin(dctx);
     if ERR_isError(rc) {
         return rc;
@@ -7927,11 +8165,7 @@ pub fn ZSTD_decompressBegin_usingDict(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> usiz
     if dict.is_empty() {
         return 0;
     }
-    let rc = ZSTD_decompress_insertDictionary(dctx, dict);
-    if ERR_isError(rc) {
-        return ERROR(ErrorCode::DictionaryCorrupted);
-    }
-    0
+    ZSTD_decompress_insertDictionary(dctx, dict)
 }
 
 /// Port of `ZSTD_decompressBegin_usingDDict` (`zstd_decompress.c:1601`).
@@ -7949,8 +8183,7 @@ pub fn ZSTD_decompressBegin_usingDDict(
     if ERR_isError(rc) {
         return rc;
     }
-    crate::decompress::zstd_ddict::ZSTD_copyDDictParameters(dctx, ddict);
-    0
+    crate::decompress::zstd_ddict::ZSTD_copyDDictParameters(dctx, ddict)
 }
 
 /// Rust-only: `ZSTD_decompressBegin_usingDDict` with upstream's nullable
@@ -8032,8 +8265,9 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
         ZSTD_dStage::ZSTDds_decodeFrameHeader => {
             let offset = dctx.headerSize - src.len();
             dctx.headerBuffer[offset..offset + src.len()].copy_from_slice(src);
-            let header = dctx.headerBuffer[..dctx.headerSize].to_vec();
-            let rc = ZSTD_decodeFrameHeader(dctx, &header, header.len());
+            let header = dctx.headerBuffer;
+            let headerSize = dctx.headerSize;
+            let rc = ZSTD_decodeFrameHeader(dctx, &header[..headerSize], headerSize);
             if crate::common::error::ERR_isError(rc) {
                 return rc;
             }
@@ -8125,6 +8359,10 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
             if rSize > dctx.fParams.blockSizeMax as usize {
                 return ERROR(ErrorCode::CorruptionDetected);
             }
+            if dctx.historyBuffer.try_reserve(rSize).is_err() {
+                dctx.expected = 0;
+                return ERROR(ErrorCode::MemoryAllocation);
+            }
             dctx.previousDstEnd = Some(dst.as_ptr() as usize + rSize);
             dctx.decodedSize = dctx.decodedSize.wrapping_add(rSize as u64);
             if dctx.validateChecksum != 0 && rSize > 0 {
@@ -8136,11 +8374,7 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
             // frame-window suffix; keep a few blocks of slack to avoid
             // shifting the retained window on every block.
             if rSize > 0 {
-                let cap = if dctx.fParams.windowSize > 0 {
-                    dctx.fParams.windowSize as usize
-                } else {
-                    crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX
-                };
+                let cap = dctx.history_window_size();
                 dctx.historyBuffer.extend_from_slice(&dst[..rSize]);
                 let compact_at = cap.saturating_add(
                     crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX
@@ -8260,11 +8494,7 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
 
     dctx.processedCSize = dctx.processedCSize.wrapping_add(src.len() as u64);
 
-    let cap = if dctx.fParams.windowSize > 0 {
-        dctx.fParams.windowSize as usize
-    } else {
-        ZSTD_BLOCKSIZE_MAX
-    };
+    let cap = dctx.history_window_size();
     let compact_at = cap.saturating_add(ZSTD_BLOCKSIZE_MAX * ZSTD_HISTORY_COMPACT_SLACK_BLOCKS);
     if dctx.historyBuffer.len() > compact_at {
         let drop = dctx.historyBuffer.len() - cap;
@@ -8283,6 +8513,9 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
     // must cover initialized bytes), then restore the length: the bytes
     // stay initialized in the allocation, and ext-history lookups keep
     // seeing only bytes from previous blocks.
+    if dctx.historyBuffer.try_reserve(dst_capacity).is_err() {
+        return Err(ERROR(ErrorCode::MemoryAllocation));
+    }
     dctx.historyBuffer.resize(old_len + dst_capacity, 0);
     // SAFETY: shrinking the length; the elements are plain bytes.
     unsafe { dctx.historyBuffer.set_len(old_len) };
@@ -8910,13 +9143,34 @@ pub fn ZSTD_decompressStream(
                     } else {
                         0
                     };
+                    if ERR_isError(neededOutBuffSize) {
+                        return neededOutBuffSize;
+                    }
                     ZSTD_DCtx_updateOversizedDuration(zds, neededInBuffSize, neededOutBuffSize);
                     let tooSmall = zds.stream_in_buffer.len() < neededInBuffSize
                         || zds.outBuffSize < neededOutBuffSize;
                     let tooLarge = ZSTD_DCtx_isOversizedTooLong(zds) != 0;
                     if tooSmall || tooLarge {
-                        zds.stream_in_buffer = vec![0u8; neededInBuffSize];
+                        if zds.staticSize != 0 {
+                            let available = zds.staticSize - ZSTD_estimateDCtxSize();
+                            if neededInBuffSize > available
+                                || neededOutBuffSize > available - neededInBuffSize
+                            {
+                                return ERROR(ErrorCode::MemoryAllocation);
+                            }
+                        }
+                        let mut inputBuffer = Vec::new();
+                        if inputBuffer.try_reserve_exact(neededInBuffSize).is_err() {
+                            return ERROR(ErrorCode::MemoryAllocation);
+                        }
+                        inputBuffer.resize(neededInBuffSize, 0);
+                        zds.stream_in_buffer = inputBuffer;
                         zds.outBuffSize = neededOutBuffSize;
+                        if tooLarge {
+                            // The frame begin above cleared the previous output history.
+                            debug_assert!(zds.historyBuffer.is_empty());
+                            zds.historyBuffer = Vec::new();
+                        }
                     }
                 }
                 zds.streamStage = ZSTD_dStreamStage::zdss_read;

@@ -3064,6 +3064,48 @@ mod tests {
         }
     }
 
+    /// Long codes over a wide alphabet: each reload of a 32-bit bit
+    /// container holds only two symbols, so the decode loops must skip
+    /// upstream's 64-bit-only steps there (`HUF_DECODE_SYMBOLX*_2`).
+    #[test]
+    fn all_decoders_roundtrip_long_codes() {
+        use crate::compress::huf_compress::{HUF_compress1X_repeat, HUF_compress4X_repeat};
+        // Deterministic, steeply skewed bytes: code lengths reach 11 bits.
+        let mut x = 0x1234_5678u32;
+        let src: Vec<u8> = (0..6000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let r = x % 1024;
+                (if r < 512 { r % 4 } else if r < 896 { 4 + r % 28 } else { 32 + r % 224 }) as u8
+            })
+            .collect();
+        type Dec = fn(&mut [HUF_DTable], &mut [u8], &[u8], &mut [u32], i32) -> usize;
+        let decoders: [(bool, Dec); 4] = [
+            (false, HUF_decompress1X1_DCtx_wksp),
+            (false, HUF_decompress1X2_DCtx_wksp),
+            (true, HUF_decompress4X1_DCtx_wksp),
+            (true, HUF_decompress4X2_DCtx_wksp),
+        ];
+        for (four, dec) in decoders {
+            let mut c = vec![0u8; src.len() + 512];
+            let n = if four {
+                HUF_compress4X_repeat(&mut c, &src, 255, 11, None, None, 0)
+            } else {
+                HUF_compress1X_repeat(&mut c, &src, 255, 11, None, None, 0)
+            };
+            assert!(!crate::common::error::ERR_isError(n) && n > 0 && n < src.len());
+            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
+            dtable[0] = (HUF_TABLELOG_MAX - 1) * 0x01_00_00_01;
+            let mut wksp = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
+            let mut out = vec![0u8; src.len()];
+            let r = dec(&mut dtable, &mut out, &c[..n], &mut wksp, 0);
+            assert_eq!(r, src.len(), "four={four}: {}", crate::common::error::ERR_getErrorName(r));
+            assert!(out == src, "four={four}: output differs");
+        }
+    }
+
     #[test]
     fn decompress1X2_DCtx_roundtrips_compress1X_output() {
         // Force the single-stream X2 decode path. `HUF_compress1X_repeat`

@@ -1,0 +1,352 @@
+# Upstream sync plan
+
+Goal: bring the port from the vendored upstream snapshot to **zstd v1.6.0**,
+commit by commit. Then port only the **security and robustness fixes** made
+upstream after v1.6.0. The full move to upstream `dev` is deferred.
+
+## Baseline
+
+| | Commit | Date |
+|---|---|---|
+| Vendored `zstd/` (start) | `48c0ed73` (`dev`) | 2026-04-01 |
+| Target, phase 1 | `v1.6.0` = `916e8e70b` | 2026-11-23 |
+| Reference for phase 2 | `origin/dev` = `6b69fd7c7` | 2026-12-18 |
+
+Upstream's first-parent history from `48c0ed73` to `origin/dev` has 199
+steps that touch `lib/` or `programs/`. One step is one merged PR or one
+direct commit, numbered S1–S199 below. In `lib/` and `programs/`, v1.6.0 is
+identical to `dev` at S111 (`01ddf4c41`).
+
+## Scope
+
+- **Port:** `lib/common`, `lib/compress`, `lib/decompress`,
+  `lib/dictBuilder`, the public headers (`zstd.h`, `zdict.h`,
+  `zstd_errors.h`), and the parts of `programs/` that `src/bin/zstd.rs`
+  implements.
+- **n/a:** legacy decoders (not ported), build files, BUCK, dll examples,
+  man pages, zstdgrep/zstdless, the benchmark programs, async I/O, and APX
+  and other assembly.
+- **Rust-only divergences stay** where they exist for soundness (see
+  `docs/PARITY_STATUS.md`). If an upstream change makes a divergence
+  unnecessary, remove the divergence and its PARITY_STATUS entry.
+
+## Phase 1: to v1.6.0 (S1–S111)
+
+Steps are grouped into contiguous windows W1–W10. A window may be extended
+to take in a later step that fixes a regression from an earlier one
+(translate related commits together). Windows are processed in order, so
+the C reference always matches what has been ported.
+
+Per window:
+
+1. Check out the window's last step in the vendored repo:
+   `git -C zstd checkout <step hash>`. The C reference for `tools/parity`,
+   `fuzz/` and the tests follows `zstd/`, so rebuild those
+   (`tools/parity` `build.rs`).
+2. For every commit in the window, read `git -C zstd show <hash>` and
+   classify it:
+   - **todo → ported:** translate 1-1, with the same function names
+     (update `FUNCTIONS.md` / `ccc_mapping.toml` for new or renamed
+     functions).
+   - **already:** the port already has the behaviour (many fixes from our
+     audit rounds overlap with upstream's). Note the Rust commit or test.
+   - **n/a:** not applicable (see Scope).
+3. Port upstream's tests where they test library behaviour that a Rust test
+   can reach. Each behaviour change gets a regression test.
+4. Gates:
+   - `cargo test --features mt` and `cargo test --release --features cli`
+   - clippy (`--features mt`) lib warnings don't increase
+   - `tools/parity`: `parity` (filtered to the touched areas per window,
+     in full at phase ends), `decparams`, `dicttrain`; the random
+     harnesses (`capiseq`, `dapiseq`, `extreme`, `mtfuzz`, `dictfuzz`) only
+     as small runs. No cargo-fuzz or long fuzz loops (shared machine, RAM).
+   - Miri on single new tests that cover new or changed unsafe.
+   - for perf-relevant steps, `bench --check BENCH_BASELINE.txt`
+5. Commit, with the window and upstream hashes in the message, e.g.
+   `upstream W3 (S18–S24): COVER/FASTCOVER fixes (c3e2c0d4c, …)`. Fill in
+   the Status and Rust-commit columns below.
+
+At the end of phase 1: update `docs/PARITY_STATUS.md`, README and
+CLAUDE.md (vendored version), and make a local `upstream-v1.6.0`
+checkpoint tag.
+
+## Phase 2: security fixes after v1.6.0
+
+The vendored reference stays at v1.6.0. For bitwise parity to keep holding,
+the C side must contain the same fixes. **Approach:** in the vendored repo,
+make a local branch `v1.6.0-sec` from `v1.6.0` and cherry-pick the upstream
+fixes as they are ported. The parity harnesses then compare against
+"v1.6.0 + the same fixes".
+
+Steps marked **security** below are candidates. The rest are `deferred`
+(features, perf, refactors, the decoder restructuring S178–S183) until a
+full move to `dev`. Order of work:
+
+1. Memory safety and UB in the decoder and entropy code: S190, S193, S196,
+   S198, S199, S155, S157.
+2. Input validation and limits: S156, S167, S164, S197, S149, S130.
+3. Compressor: S185, S186, S187, S168, S174.
+4. Dictionary builder: S145, S160, S195.
+5. CLI: S133, S141, S143, S144, S147, S150, S151, S159.
+6. Decide: S154 (11-bit Huffman code limit in frames). It is format
+   compliance on the decoder side, but it also changes compressed output.
+
+## Step table
+
+Status values: `todo`, `ported`, `already`, `n/a`, `check` (header or API
+only: check whether the prelude is affected), `deferred`, `**security**`.
+
+
+#### W1: S1–S8
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S1 | `0716f554d` | 2026-08-22 | decompress | `c6f91a41a` fix: prevent OOB read/write in DDict hashset probe T283341343 | todo | |
+| S2 | `10da6ba6d` | 2026-08-27 | compress, decompress | `b89e8c2aa` perf: skip CPUID probe in CCtx when BMI2 is enabled at compile time<br>`1fcad5618` doc: clarify that ZSTD_[CD]Ctx_get_bmi2() is not a CPU capability test | todo | |
+| S3 | `25218bd00` | 2026-09-11 | legacy | `30b43e375` remove X6 huffman decoder from legacy v0.2<br>`62daca7c0` Apply suggestion from @terrelln | n/a | |
+| S4 | `d79e72359` | 2026-09-11 | BUCK, README.md | `e5278409a` buck: add missing comma in the :errors target<br>`cbaf011e6` build: align remaining legacy defaults with ZSTD_LEGACY_SUPPORT=0<br>`96c4d2529` buck: stop compiling unreachable legacy decoders | n/a | |
+| S5 | `942937f39` | 2026-09-07 | common, compress, decompress | `942937f39` lib: add fallback aliases for disabled BMI2 variants | todo | |
+| S6 | `cbbc114e5` | 2026-09-07 | BUCK, common, compress, decompress | `cbbc114e5` lib: allow integrations to override BMI2 dispatch | todo | |
+| S7 | `fdfa3b802` | 2026-09-18 | compress | `ae7034256` compress: Elide long-offset path on 64-bit | todo | |
+| S8 | `01b7154f1` | 2026-09-18 | decompress | `cc1019598` decompress: sink nextState/nbBits loads in ZSTD_decodeSequence | todo | |
+
+#### W2: S9–S17
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S9 | `49bf1d14c` | 2026-11-04 | zstdcli.c | `895f83399` programs: mark the LDM and overlap globals used in decompress-only builds | todo | |
+| S10 | `5633b0e20` | 2026-11-07 | fileio.c, zstd.1.md | `b276bea24` programs: apply --memory to .xz and .lzma decompression | todo | |
+| S11 | `8b985c516` | 2026-11-07 | fileio.c | `e47dfb3f1` programs: fix zstd -l infinite loop on a large skippable frame | todo | |
+| S12 | `4b0e377d7` | 2026-11-07 | util.c | `6bdc1d32b` programs: don't follow symbolic links and junctions in -r on Windows | todo | |
+| S13 | `75aeac489` | 2026-11-05 | decompress | `75aeac489` decompress: reject output overrunning split literals and oversized blocks | todo | |
+| S14 | `cc536937c` | 2026-11-09 | fileio.c | `cec5da450` programs: don't write the output through a symbolic link | todo | |
+| S15 | `3b8634e05` | 2026-11-09 | api, decompress | `81c441487` decompress: drop the DDict hashset on ZSTD_DCtx_reset and ZSTD_DCtx_refDDict(NULL)<br>`75dd154d3` doc: ZSTD_DCtx_refDDict() table is freed by reset and refDDict(NULL) | todo | |
+| S16 | `ad2018ca1` | 2026-11-10 | api, compress | `ed26f948c` compress: wait for an abandoned frame's jobs before freeing what they use<br>`54ade3a78` compress: wait for an empty job before releasing it<br>`a8af53bb3` compress: clear jobReady when the jobs are released | todo | |
+| S17 | `c2095c7af` | 2026-11-10 | api, compress | `a2026f948` compress: stop using the previous pool after ZSTD_CCtx_refThreadPool()<br>`31db1af29` compress: don't resize a thread pool provided by the application | todo | |
+
+#### W3: S18–S24
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S18 | `c3e2c0d4c` | 2026-11-11 | dictBuilder | `c3e2c0d4c` Fix out-of-bounds read in FASTCOVER on small training samples (#4710) | todo | |
+| S19 | `39ec35413` | 2026-11-11 | dictBuilder | `39ec35413` Fix size_t underflow in COVER_ctx_init for small training sets (#4690) | todo | |
+| S20 | `ac5660ce3` | 2026-11-10 | dictBuilder | `ac5660ce3` dictBuilder: break COVER sort ties by position, not by address (#4765) | todo | |
+| S21 | `35a056ae0` | 2026-11-10 | dictBuilder | `35a056ae0` Revert "Fix size_t underflow in COVER_ctx_init for small training sets (#4690)" (#491 | todo | |
+| S22 | `01136999e` | 2026-06-05 | dictBuilder | `01136999e` Fix size_t underflow in COVER_ctx_init for small training sets | todo | |
+| S23 | `8fcf03f95` | 2026-11-10 | dictBuilder | `8fcf03f95` Factor out COVER read length calculation | todo | |
+| S24 | `4dde8bf8c` | 2026-11-10 | legacy | `4dde8bf8c` Fix legacy dictionary magic out-of-bounds reads | n/a | |
+
+#### W4: S25–S35
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S25 | `974238ca9` | 2026-11-10 | compress | `974238ca9` Fix block splitter partition bounds | todo | |
+| S26 | `a7b60c8ad` | 2026-11-10 | api, compress | `7d777bbfe` Reject a too large block in ZSTD_compressSequencesAndLiterals()<br>`918ade2db` zstd.h: state the block size limit of ZSTD_compressSequencesAndLiterals() | todo | |
+| S27 | `719e52875` | 2026-11-10 | compress | `719e52875` compress: validate repcodes against retained dictionary content | todo | |
+| S28 | `4cf889e60` | 2026-11-10 | compress | `61da23ab4` Enforce literal buffer capacity contract | todo | |
+| S29 | `f01fa3ccc` | 2026-11-11 | fileio_asyncio.c | `3ea103de2` Fix overlapping copies in CLI read-buffer coalescing | n/a | |
+| S30 | `56cb18011` | 2026-11-10 | api, compress | `56cb18011` Reject overflowing CDict workspace sizes | todo | |
+| S31 | `7d4671262` | 2026-11-11 | api, decompress | `7d4671262` Reject overflowing DDict workspace sizes | todo | |
+| S32 | `eb1c85884` | 2026-11-10 | api, decompress | `eb1c85884` Fix static DCtx allocator initialization and dictionary loading | todo | |
+| S33 | `7c2b35973` | 2026-10-15 | decompress | `7c2b35973` Drop single-use prefix in ZSTD_DCtx_reset if frame started | todo | |
+| S34 | `52dac33ba` | 2026-11-11 | dictBuilder | `52dac33ba` Fix out-of-bounds read in COVER_selectDict shrink loop (#4922) | todo | |
+| S35 | `3ff3b8efd` | 2026-11-11 | legacy | `038be8f27` legacy: check the v0.5 litlength header error before its table log | n/a | |
+
+#### W5: S36–S46
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S36 | `96e0943c5` | 2026-11-11 | decompress | `e6dc2fbee` decompress: Remove stale Clang branch-hint comments | todo | |
+| S37 | `07fedcd67` | 2026-11-11 | decompress | `f40479334` lib: report corrupted dictionaries in ZSTD_DCtx_loadDictionary() | todo | |
+| S38 | `be8784e8f` | 2026-11-11 | api, decompress | `be8784e8f` Clarify bufferless decompression initialization requirements | todo | |
+| S39 | `a75f1365a` | 2026-11-12 | decompress | `13192827d` Reject ZSTD_decompressContinue() without ZSTD_decompressBegin() | todo | |
+| S40 | `5cfc430b0` | 2026-11-12 | compress | `308bfb66d` compress: drop pending stable input when the session is reset<br>`35eb4e691` compress: check pending stable input when compression starts<br>`c55665add` compress: let ZSTD_flushStream() and ZSTD_endStream() resume pending stable input | todo | |
+| S41 | `e34256124` | 2026-11-11 | decompress | `e34256124` decompress: distinguish raw DDicts from empty hash slots | todo | |
+| S42 | `f8936f645` | 2026-11-11 | decompress | `f8936f645` decompress: grow the DDict hash table at the intended load factor | todo | |
+| S43 | `91f8d02e4` | 2026-11-11 | api, decompress | `91f8d02e4` decompress: clear remaining multi-DDict references | todo | |
+| S44 | `b7ea60678` | 2026-11-11 | api, decompress | `b7ea60678` decompress: make local dictionaries and DDict sets mutually exclusive | todo | |
+| S45 | `924411448` | 2026-11-11 | api, decompress | `924411448` decompress: require exact multi-DDict matches for nonzero frame IDs | todo | |
+| S46 | `9eabb4c8c` | 2026-11-11 | api, decompress | `9eabb4c8c` decompress: resolve DDict-set entries per frame without a default | todo | |
+
+#### W6: S47–S58
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S47 | `5a01e8f23` | 2026-11-13 | compress | `5a01e8f23` Fix 32-bit zstdmt round buffer size overflow (#4948) | todo | |
+| S48 | `07490bdc4` | 2026-11-13 | compress | `07490bdc4` Reduce 32-bit zstdmt maximum job size to 256 MB (#4946) | todo | |
+| S49 | `baaa8ab5d` | 2026-11-12 | fileio.c | `baaa8ab5d` programs: reject incomplete skippable headers in list mode | todo | |
+| S50 | `e6285083f` | 2026-10-17 | zstd.1, zstd.1.md | `e6285083f` man: fix default thread counts for -T#, ZSTD_NBTHREADS and benchmark mode | n/a | |
+| S51 | `9948edfbb` | 2026-11-13 | libzstd.mk, Makefile | `ea8db4fa7` build: link the 32-bit targets without -z cet-report=error | n/a | |
+| S52 | `3813e81fe` | 2026-06-10 | README.md, zstd.1, zstd.1.md, zstdcli.c | `3813e81fe` Document --max large-window decompression | todo | |
+| S53 | `16b63fd43` | 2026-11-13 | README.md | `16b63fd43` update readme wording | n/a | |
+| S54 | `66d34c31d` | 2026-04-07 | compress | `66d34c31d` zstd_preSplit: change abs64 name to ZSTD_abs64 | todo | |
+| S55 | `854d1e000` | 2026-11-13 | dibio.c | `854d1e000` programs: reject overflowing dictionary sample counts | todo | |
+| S56 | `440519767` | 2026-07-23 | benchzstd.c | `440519767` fix result buffer overrun in decode-only benchmark | n/a | |
+| S57 | `b7a09933c` | 2026-09-30 | benchfn.c | `b7a09933c` benchfn: don't memset a NULL dst buffer of size 0 | n/a | |
+| S58 | `f2347f44d` | 2026-11-13 | api, compress, decompress | `f2347f44d` Remove deprecated ZSTD_copyCCtx() and ZSTD_copyDCtx() | todo | |
+
+#### W7: S59–S70
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S59 | `64047114e` | 2026-11-13 | api, decompress | `64047114e` decompress: reject unrepresentable decompression bounds | todo | |
+| S60 | `06e948c68` | 2026-11-13 | decompress | `06e948c68` decompress: preserve history after zero-byte output | todo | |
+| S61 | `2cc947d6a` | 2026-11-13 | legacy | `2cc947d6a` legacy: reject zero match offsets in v0.1 and v0.2 | n/a | |
+| S62 | `7f02a2899` | 2026-11-15 | util.c | `9776f6d64` programs: strip trailing '\r' from --filelist entries on Windows | todo | |
+| S63 | `5c4b8142b` | 2026-11-13 | fileio.c | `5c4b8142b` programs: verify source file identity after opening | todo | |
+| S64 | `bb1b5e05d` | 2026-11-13 | legacy | `bb1b5e05d` legacy: enforce the decoded block-size limit | n/a | |
+| S65 | `b60740ed3` | 2026-11-12 | legacy | `b60740ed3` legacy: copy raw literals after their header | n/a | |
+| S66 | `b20b5bc60` | 2026-11-13 | decompress | `b20b5bc60` decompress: require a Huffman table in forced-X2 literals | todo | |
+| S67 | `8656d43bf` | 2026-11-12 | benchzstd.c | `8656d43bf` programs: bound decode-only benchmark output slices | n/a | |
+| S68 | `63995ec06` | 2026-11-12 | benchzstd.c | `63995ec06` programs: clarify benchmark result-buffer invariants | n/a | |
+| S69 | `cbf6ae941` | 2026-11-12 | benchzstd.c | `cbf6ae941` programs: reuse validated benchmark decoded sizes | n/a | |
+| S70 | `fa7136c49` | 2026-11-13 | common, decompress | `fa7136c49` decompress: avoid NULL and out-of-range pointer arithmetic in the decoder | todo | |
+
+#### W8: S71–S80
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S71 | `d7e982e93` | 2026-11-16 | legacy | `7f41ad06f` legacy/v0.5: fix streaming regression from the wrap history fix | n/a | |
+| S72 | `de6359d7e` | 2026-11-16 | legacy | `12864804a` legacy/v0.4: size the streaming output buffer for one extra block | n/a | |
+| S73 | `56dd53151` | 2026-11-16 | common | `56dd53151` common: fix clang-cl ARM64 build errors, add CI | todo | |
+| S74 | `5f919857d` | 2026-11-02 | decompress | `5f919857d` decompress: check content size on empty last block in streaming | todo | |
+| S75 | `24a1aff15` | 2026-11-16 | decompress | `24a1aff15` decompress: complete empty-block validation and tracing | todo | |
+| S76 | `756e62a9c` | 2026-11-17 | legacy | `1496cdf85` legacy/v0.2, v0.3: stop truncating the offset bound to 32 bits | n/a | |
+| S77 | `c0523aa5f` | 2026-11-13 | decompress | `c0523aa5f` decompress: fix streaming split frame header issue | todo | |
+| S78 | `7ecc5bea9` | 2026-11-17 | compress | `7ecc5bea9` Check pledged src size in multithreaded streaming compression (#4931) | todo | |
+| S79 | `cfd06da02` | 2026-11-17 | compress | `cfd06da02` compress: fix dictionary IDs near UINT32_MAX on 32-bit builds (#4976) | todo | |
+| S80 | `98e7b6ac7` | 2026-11-17 | compress | `98e7b6ac7` compress: fix target-block bounds check | todo | |
+
+#### W9: S81–S90
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S81 | `7763ed3a6` | 2026-11-18 | legacy | `7763ed3a6` Merge pull request #4680 from evilgensec/fix-zstd-v01-offset-check | n/a | |
+| S82 | `ae0791674` | 2026-11-16 | api, decompress | `ae0791674` decompress: reset streaming session in one-shot APIs, document prefix lifetime | todo | |
+| S83 | `e41dea515` | 2026-11-18 | legacy | `342f7e408` legacy: drop the offset checks against pointer addresses in v0.1-v0.3 | n/a | |
+| S84 | `f148665f9` | 2026-11-02 | util.c | `f148665f9` util: compare file identity in UTIL_isSameFile on Windows | todo | |
+| S85 | `779f7338b` | 2026-11-18 | fileio.c, fileio.h, zstd.1.md | `779f7338b` Fail on output filename collisions before processing (#4974) | todo | |
+| S86 | `35f14d320` | 2026-11-16 | compress | `35f14d320` Fix optimal-parser dictionary frequency initialization | todo | |
+| S87 | `47dc19bfd` | 2026-11-18 | compress | `47dc19bfd` Fix sequence length overflow in ZSTD_compressSequences | todo | |
+| S88 | `56b0b168b` | 2026-11-18 | decompress | `56b0b168b` decompress: exclude formatted DDict headers from match history | todo | |
+| S89 | `efd56a380` | 2026-11-19 | fileio.c | `41e64e53a` programs: only remove the source file --rm just processed | todo | |
+| S90 | `7141f247e` | 2026-11-18 | compress | `7141f247e` Fix SVE2 histogram counter overflow | todo | |
+
+#### W10: S91–S111
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S91 | `33e4fb9c0` | 2026-11-18 | dll | `33e4fb9c0` Copy lib file and add ci | n/a | |
+| S92 | `78ddee1b4` | 2026-11-18 | dll | `78ddee1b4` Fix windows package example build error | n/a | |
+| S93 | `1658a42d7` | 2026-11-19 | fileio.c | `4fd7ff9b2` programs: only remove the output file a failed operation created | todo | |
+| S94 | `c6415ed16` | 2026-11-20 | compress | `c6415ed16` compress: check ZSTD_writeFrameHeader error in ZSTD_compressSequences | todo | |
+| S95 | `0b9c8641c` | 2026-11-09 | fileio.c | `0b9c8641c` Fix type casting for contentChecksumFlag | todo | |
+| S96 | `03e6c9ffe` | 2026-11-20 | fileio.c | `03e6c9ffe` fileio: define LZ4F_contentChecksum_t for lz4 <= v1.6.0 | todo | |
+| S97 | `44b5d31ba` | 2026-11-20 | fileio.c | `44b5d31ba` fileio: honor --check in lz4 frames | todo | |
+| S98 | `1fe007c2d` | 2026-11-20 | compress | `1fe007c2d` compress: exclude long lengths at a sequence chunk's end | todo | |
+| S99 | `cf2bae0bf` | 2026-11-20 | compress | `cf2bae0bf` compress: preserve the reset LDM gear hash | todo | |
+| S100 | `20e37a702` | 2026-11-20 | util.c, util.h | `20e37a702` programs: add directory-relative file helpers | todo | |
+| S101 | `dca70ea1c` | 2026-11-20 | fileio.c | `dca70ea1c` programs: keep file handling consistent across directory renames | todo | |
+| S102 | `2f5bb3951` | 2026-11-10 | zstdcli.c | `2f5bb3951` cli: fix --memlimit-decompress= argument parsing | todo | |
+| S103 | `18e2fe4d1` | 2026-11-04 | fileio.c | `18e2fe4d1` fileio: don't call FIO_highbit64(0) for an empty --patch-from source | todo | |
+| S104 | `d1b607918` | 2026-11-17 | zstdcli.c | `d1b607918` cli: clamp --adapt=min= and max= to the supported levels | todo | |
+| S105 | `2b72723ac` | 2026-11-20 | zstdcli.c | `2b72723ac` cli: clamp --adapt bounds before comparing them | todo | |
+| S106 | `b4875c86e` | 2026-11-20 | zstdcli.c | `b4875c86e` cli: reject --adapt bounds beyond int | todo | |
+| S107 | `6db854ca3` | 2026-11-14 | zstdgrep, zstdgrep.1, zstdgrep.1.md | `6db854ca3` zstdgrep: exit 0 when any of several files matches | n/a | |
+| S108 | `2b9c78315` | 2026-11-20 | compress | `2b9c78315` compress: protect MT ring input with external prefixes | todo | |
+| S109 | `b1063773c` | 2026-11-23 | api | `b1063773c` api: move frame header and advanced dictionary loaders to stable | check | |
+| S110 | `0c9d29753` | 2026-11-06 | decompress | `0c9d29753` decompress: prevent stale literal leaks after output buffer wraps | todo | |
+| S111 | `01ddf4c41` | 2026-11-23 | zstd.1, zstdgrep.1, zstdless.1 | `01ddf4c41` docs: update man pages | n/a | |
+
+### Phase 2: S112–S199, security fixes only
+
+| Step | Upstream | Date | Area | Commits | Status | Rust commit / note |
+|---|---|---|---|---|---|---|
+| S112 | `439044eeb` | 2026-11-21 | zstd.1, zstd.1.md, zstdcli.c | `439044eeb` cli: - still means standard input after -- | deferred | |
+| S113 | `2d91690fb` | 2026-11-21 | zstdless | `2d91690fb` zstdless: pass file names to zstd after -- | n/a | |
+| S114 | `bbcc6389c` | 2026-11-23 | api | `bbcc6389c` doc: decompression may use the whole dst buffer as workspace | deferred | |
+| S115 | `230eede35` | 2026-10-04 | common | `230eede35` Fix MSVC x86 prefetch architecture check | deferred | |
+| S116 | `28c9bdb01` | 2026-11-24 | Makefile, README.md | `28c9bdb01` lib/Makefile: fix MinGW installation issues (#4441) | n/a | |
+| S117 | `b022b64ea` | 2026-09-16 | api, deprecated | `b022b64ea` headers: fix GCC version checks for deprecation messages | deferred | |
+| S118 | `e50cdb0d4` | 2026-11-10 | decompress | `e50cdb0d4` Store FSE statePtr and force-inline ZSTD_initFseState | deferred | |
+| S119 | `9a576818d` | 2026-11-30 | compress | `9a576818d` Fix AArch64 Neon C++ narrowing in sequence conversion | deferred | |
+| S120 | `ead87912d` | 2026-11-25 | dibio.c, dibio.h, README.md, zstd.1, zstd.1.md, zstdcli.c | `ead87912d` cli: --raw-dict saves a raw dictionary | deferred | |
+| S121 | `9e8dde20a` | 2026-11-25 | README.md, zstd.1, zstd.1.md, zstdcli.c | `9e8dde20a` cli: ZSTD_MEMORY sets the default memory limit | deferred | |
+| S122 | `4903dfb42` | 2026-11-25 | README.md, zstdcli.c | `4903dfb42` cli: -M# is in bytes, not megabytes | deferred | |
+| S123 | `769239558` | 2026-11-16 | zstdcli.c | `769239558` cli: allow symlink input when reading to stdout | deferred | |
+| S124 | `42f1caa91` | 2026-11-25 | zstd.1.md, zstdcli.c | `42f1caa91` Keep symlink filter for -r, add -r test coverage, update docs | deferred | |
+| S125 | `7d2b066ca` | 2026-11-30 | zstd.1.md | `7d2b066ca` Update man page | n/a | |
+| S126 | `397e33c27` | 2026-10-15 | zstd.1.md | `397e33c27` docs: clarify --fast level bounds and selection | n/a | |
+| S127 | `fc6f0e9f3` | 2026-08-19 | api, compress | `fc6f0e9f3` Make opt-in option ZSTD_c_deterministicRefPrefix apply to ZSTD_createCDict_byReferenc | deferred | |
+| S128 | `0da59039d` | 2026-11-13 | compress | `0da59039d` Optimze compress, use fake index instead of fake address. | deferred | |
+| S129 | `a0f279f53` | 2026-12-01 | util.c | `a0f279f53` util: strip trailing '/' in convertPathnameToDirName() | deferred | |
+| S130 | `d395b7486` | 2026-11-04 | decompress | `d395b7486` decompress: return 0 from ZSTD_getDictID_fromFrame() for skippable frames | **security** (correctness) | |
+| S131 | `a6e4045a4` | 2026-11-30 | api | `a6e4045a4` Document compatibility and determinism guarantees in zstd.h | deferred | |
+| S132 | `f338caecb` | 2026-12-02 | zstd.1.md | `f338caecb` man: document --progress | n/a | |
+| S133 | `f8ebfae68` | 2026-06-05 | util.c | `f8ebfae68` Fix hang on cyclic symlinks with -r -f | **security** (CLI: hang) | |
+| S134 | `2da2b9c8c` | 2026-11-26 | fileio.c | `2da2b9c8c` cli: don't pre-split blocks with --patch-from | deferred | |
+| S135 | `965a3aa14` | 2026-11-26 | api | `965a3aa14` lib: hide ZSTD_isDeterministicBuild() with the experimental API | deferred | |
+| S136 | `a7d94d256` | 2026-11-24 | api | `a7d94d256` swift: expose the static-only API in the libzstd module | deferred | |
+| S137 | `230880794` | 2026-11-20 | util.c | `230880794` programs: consolidate recursive filename-list construction | deferred | |
+| S138 | `75f39ebe3` | 2026-11-23 | util.c | `75f39ebe3` programs: skip non-regular files found during -r recursion | deferred | |
+| S139 | `3a82fd581` | 2026-12-03 | util.c, util.h, zstdcli.c | `3a82fd581` programs: report non-regular files skipped by -r in the exit code | deferred | |
+| S140 | `12192f820` | 2026-11-20 | util.c, util.h | `12192f820` programs: retain file identities during recursive expansion | deferred | |
+| S141 | `3a66c73e9` | 2026-11-20 | fileio.c, fileio.h, zstdcli.c | `3a66c73e9` programs: check recursive inputs when opening | **security** (CLI: file identity) | |
+| S142 | `b59b23fe4` | 2026-12-03 | util.c | `b59b23fe4` programs: simplify the identity-table growth checks | deferred | |
+| S143 | `1282daee6` | 2026-12-03 | util.c, util.h, zstdcli.c | `1282daee6` programs: skip recursive entries that cannot be stat()-ed | **security** (CLI) | |
+| S144 | `42aeb1f5b` | 2026-12-03 | util.c | `42aeb1f5b` cli: fix a heap read with --output-dir-mirror=/ | **security** (CLI: heap read) | |
+| S145 | `2737692a9` | 2026-11-30 | dictBuilder | `2737692a9` dictBuilder: keep dictionary content suffix on finalize truncation | **security** (dict builder) | |
+| S146 | `8fe7ad923` | 2026-12-03 | fileio.c, util.c, util.h | `8fe7ad923` programs: check recursive inputs on Windows too | deferred | |
+| S147 | `b9e790798` | 2026-12-03 | fileio.c | `b9e790798` programs: bind output directories before opening inputs | **security** (CLI: file identity) | |
+| S148 | `2fbcab63d` | 2026-11-20 | zstdgrep, zstdgrep.1, zstdgrep.1.md | `2fbcab63d` zstdgrep: rewrite, to parse options as grep does | n/a | |
+| S149 | `539a64c42` | 2026-10-09 | api, decompress | `539a64c42` decompress: return the skippable header size from ZSTD_frameHeaderSize() | **security** (API) | |
+| S150 | `f9c899e04` | 2026-12-03 | fileio.c, util.c, util.h | `f9c899e04` programs: report output-directory lookup errors | **security** (CLI) | |
+| S151 | `2270c8ce5` | 2026-12-04 | fileio.c, util.c, util.h | `2270c8ce5` programs: check file identities on Windows when opening and removing | **security** (CLI (Windows)) | |
+| S152 | `1801af5a2` | 2026-12-04 | api | `1801af5a2` manual: list error codes from zstd_errors.h | deferred | |
+| S153 | `9f432920b` | 2026-11-26 | decompress | `9f432920b` decompress: keep prevOffset in local scalars in ZSTD_decodeSequence | deferred | |
+| S154 | `9c4a5eab7` | 2026-12-03 | common, compress, decompress | `9c4a5eab7` huf: limit Huffman codes in frames to 11 bits, as the Zstandard format requires | **security** (format compliance; changes compressed output: decide) | |
+| S155 | `5e8fa6177` | 2026-12-07 | decompress | `f6ec32585` decompress: require Huffman streams to be exactly consumed | **security** (validation) | |
+| S156 | `b5645df97` | 2026-12-07 | decompress | `d5cd7f28b` decompress: check block compressed size against Block_Maximum_Size in one-shot | **security** (validation) | |
+| S157 | `d1296a2bb` | 2026-12-07 | common | `d8bd91a27` common: reject FSE table descriptions with a single symbol | **security** (validation) | |
+| S158 | `da7c19884` | 2026-12-07 | api | `9238c019a` doc: allow raw content dictionaries smaller than 8 bytes | deferred | |
+| S159 | `340e1c5f0` | 2026-12-09 | dibio.c | `340e1c5f0` dibio: fix unsigned underflow in DiB_findMaxMem, guard nbSamples overflow (#4708) | **security** (CLI dibio: underflow) | |
+| S160 | `7c1d37c3b` | 2026-12-09 | dictBuilder | `7c1d37c3b` fix(dictBuilder): keep dictItem slot index valid across the merge fixpoint (#4724) | **security** (dict builder: memory) | |
+| S161 | `53a5d56c4` | 2026-12-08 | common | `53a5d56c4` compiler: make TARGET_ATTRIBUTE and LIKELY/UNLIKELY capability checks consistent unde | deferred | |
+| S162 | `557458318` | 2026-11-23 | dll | `557458318` build_package: copy libzstd.lib and preserve zstd.dll for CMake package | n/a | |
+| S163 | `52b43d1fd` | 2026-12-08 | dll | `52b43d1fd` make win-arm64 DLL and lib match win32/win64 | n/a | |
+| S164 | `38853a77c` | 2026-12-09 | decompress | `38853a77c` decompress: accept skippable frames with Frame_Size >= 0xFFFFFFF8 (#4966) | **security** (format compliance) | |
+| S165 | `8e67f08ca` | 2026-10-01 | decompress | `8e67f08ca` decompress: decode legacy frames whose header is split across calls | deferred | |
+| S166 | `a815f31b8` | 2026-12-10 | common, compress | `a815f31b8` lib: add restrict qualifiers to row match finder (#4867) | deferred | |
+| S167 | `fc21513f4` | 2026-12-09 | api, compress, decompress | `d470a4592` Reject a Frame_Content_Size of 2^64-2 or 2^64-1 | **security** (validation) | |
+| S168 | `ec54f30ac` | 2026-11-27 | compress | `ec54f30ac` compress: reset the sequence collector in ZSTD_generateSequences() | **security** (correctness) | |
+| S169 | `e72c172d6` | 2026-07-09 | common, libzstd.mk | `e72c172d6` common: add APX (Intel Advanced Performance Extensions) detection and target attribut | n/a | |
+| S170 | `75f082cde` | 2026-11-17 | common, libzstd.mk | `75f082cde` build: detect assembler support for APX | n/a | |
+| S171 | `2670b9d2b` | 2026-07-09 | common | `2670b9d2b` common: add HUF_flags_apxf flag | n/a | |
+| S172 | `ae354200e` | 2026-11-17 | decompress | `ae354200e` huf: add APX versions of the 4X1 and 4X2 fast asm loops | n/a | |
+| S173 | `40cafd54f` | 2026-07-09 | common, decompress | `40cafd54f` decompress: add APX dynamic dispatch for sequence decoding | n/a | |
+| S174 | `a1afcaade` | 2026-11-24 | api, compress | `a1afcaade` compress: reset streaming session in one-shot APIs | **security** (correctness) | |
+| S175 | `4a4124a21` | 2026-12-10 | compress | `4a4124a21` compress: replace redundant cctx NULL checks with asserts | deferred | |
+| S176 | `caf525e49` | 2026-12-14 | compress | `caf525e49` zstdmt: switch rsyncable mode to the LDM gear hash (#5146) | deferred | |
+| S177 | `a0391b6fd` | 2026-11-18 | fileio.c | `a0391b6fd` programs: keep `zstd -l` DictID at 0 after a dictionary ID mismatch | deferred | |
+| S178 | `b8272f6fc` | 2026-12-04 | decompress, README.md | `b8272f6fc` decompress: remove split literals | deferred | |
+| S179 | `1031dc53f` | 2026-12-08 | decompress | `1031dc53f` decompress: replace virtualStart with extDictSize | deferred | |
+| S180 | `7b12d679f` | 2026-12-04 | decompress | `7b12d679f` decompress: cap the block output space instead of passing a streaming flag | deferred | |
+| S181 | `cca3dffe8` | 2026-12-04 | decompress | `cca3dffe8` decompress: let the decoder write blockSizeMax + 2 * WILDCOPY_OVERLENGTH | deferred | |
+| S182 | `fbd1c876c` | 2026-12-04 | common, decompress | `fbd1c876c` decompress: add a call-free fast sequence decoding loop | deferred | |
+| S183 | `3df9f4d4b` | 2026-12-07 | decompress | `3df9f4d4b` decompress: store large literals at the end of dst, shrink litBuffer to 4KB | deferred | |
+| S184 | `711dc1565` | 2026-12-14 | benchfn.c, benchfn.h, benchzstd.c, benchzstd.h, zstd.1.md, zstdcli.c | `711dc1565` cli: add --perf-counters to benchmark mode (Linux perf_event_open) | deferred | |
+| S185 | `f7219934b` | 2026-12-07 | api, compress, zstd.1.md | `f7219934b` Cap hashLog and ldmHashLog on 32-bit so table sizes fit in size_t | **security** (32-bit overflow) | |
+| S186 | `92ab1b09c` | 2026-12-06 | compress | `92ab1b09c` compress: validate sequences before converting their offsets | **security** (validation) | |
+| S187 | `b092c919a` | 2026-12-14 | compress | `b092c919a` compress: also reject zero offset and cap offsetBound in ZSTD_validateSequence() | **security** (validation) | |
+| S188 | `2a83dc5cd` | 2026-12-08 | fileio.c | `2a83dc5cd` cli: catch --output-dir-flat collisions on Windows that differ in case or use / | deferred | |
+| S189 | `6735d686c` | 2026-03-31 | BUCK, common, compress, legacy, README.md | `6735d686c` Fix typos | deferred | |
+| S190 | `99e319817` | 2026-12-15 | common | `99e319817` [bitstream] Clamp limitPtr to the container size | **security** (UB) | |
+| S191 | `8a31a7849` | 2026-09-06 | dictBuilder, README.md | `8a31a7849` dictBuilder: sort COVER dmers with a multi-key quicksort | deferred | |
+| S192 | `c858aa3ed` | 2026-11-10 | common | `c858aa3ed` common: remove leftovers of the qsort_r dispatch | deferred | |
+| S193 | `b8ec98084` | 2026-12-16 | decompress | `b8ec98084` decompress: avoid forming an out-of-bounds pointer in ZSTD_loadDEntropy() | **security** (UB) | |
+| S194 | `631d986d3` | 2026-12-16 | decompress | `631d986d3` decompress: remove obsolete invalid dst check | deferred | |
+| S195 | `929d86c5c` | 2026-12-16 | dictBuilder | `8fd1b8163` dictBuilder: prevent shift UB and allocation overflow in COVER_map_init | **security** (UB / alloc overflow) | |
+| S196 | `8c24c160a` | 2026-12-16 | common, decompress | `8c24c160a` huf: reject weights tables naming symbols beyond the maximum weight | **security** (validation) | |
+| S197 | `b65d2f634` | 2026-12-16 | decompress | `e632f3e18` decompress: enforce windowLogMax before the single-pass shortcut | **security** (memory limit) | |
+| S198 | `da39a838e` | 2026-12-16 | common | `da39a838e` decompress: Validate FSE_readNCount does not read past end | **security** (OOB read) | |
+| S199 | `5a241e625` | 2026-12-16 | common | `5a241e625` decompress: HUF_readStats defensive changes | **security** (validation) | |

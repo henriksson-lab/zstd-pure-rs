@@ -279,7 +279,6 @@ extern "C" {
     pub fn ZSTD_compressBegin_usingCDict_advanced(c: *mut CCtx, cd: *const CDict, fp: ZSTD_frameParameters, pss: u64) -> usize;
     pub fn ZSTD_compressBlock(c: *mut CCtx, d: *mut c_void, cap: usize, s: *const c_void, n: usize) -> usize;
     pub fn ZSTD_getBlockSize(c: *const CCtx) -> usize;
-    pub fn ZSTD_copyCCtx(dst: *mut CCtx, src: *const CCtx, pss: u64) -> usize;
     pub fn ZSTD_compressSequences(c: *mut CCtx, d: *mut c_void, cap: usize, seqs: *const ZSTD_Sequence, ns: usize, s: *const c_void, n: usize) -> usize;
     pub fn ZSTD_compressSequencesAndLiterals(c: *mut CCtx, d: *mut c_void, cap: usize, seqs: *const ZSTD_Sequence, ns: usize, lits: *const c_void, litSize: usize, litCap: usize, dsize: usize) -> usize;
     pub fn ZSTD_sequenceBound(n: usize) -> usize;

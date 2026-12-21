@@ -367,10 +367,9 @@ fn decompressBegin_drops_previous_dictionary_content() {
     assert!(ZSTD_isError(bufferless(&mut dctx, &fp)));
 }
 
-/// Upstream's bufferless API does not enforce `ZSTD_d_windowLogMax`, and
-/// `ZSTD_copyDCtx` does not copy it (it follows `inBuff` in the struct).
+/// Upstream's bufferless API does not enforce `ZSTD_d_windowLogMax`.
 #[test]
-fn window_limit_is_streaming_only_and_not_copied() {
+fn window_limit_is_streaming_only() {
     let corpus = text(300_000, 13);
     let src = &corpus[..200_000];
     let f = compress(src, 3, |c| {
@@ -394,18 +393,6 @@ fn window_limit_is_streaming_only_and_not_copied() {
         op += r;
     }
     assert_eq!(&out[..op], src);
-
-    // copyDCtx keeps the destination's limit
-    let mut copy = ZSTD_createDCtx();
-    ZSTD_copyDCtx(&mut copy, &limited);
-    let mut out = vec![0u8; src.len()];
-    let (mut ip, mut op) = (0, 0);
-    while op < src.len() {
-        let oend = (op + 1000).min(src.len());
-        let r = ZSTD_decompressStream(&mut copy, &mut out[..oend], &mut op, &f, &mut ip);
-        assert!(!ZSTD_isError(r), "{}", err(r));
-    }
-    assert_eq!(out, src);
 }
 
 /// K5: with raw literals copied into `dst` (after `blockSizeMax`), a block

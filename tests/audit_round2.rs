@@ -64,10 +64,12 @@ fn static_cdict_rejects_invalid_cparams() {
     }
 }
 
-/// `ZSTD_copyCCtx` into a static CCtx too small for the source's parameters
-/// used to report success after a failed reset, leaving stale table entries.
+/// A static CCtx too small for new parameters: the failed reset must be
+/// reported, and the context must not compress afterwards with tables that
+/// no longer match its parameters. (This was the `ZSTD_copyCCtx` case before
+/// upstream removed `ZSTD_copyCCtx`; the reset path is shared.)
 #[test]
-fn copy_cctx_into_small_static_cctx_reports_error() {
+fn reset_of_small_static_cctx_to_larger_params_reports_error() {
     let fp = ZSTD_FrameParameters { contentSizeFlag: 0, checksumFlag: 0, noDictIDFlag: 0 };
     let (dst_cp, src_cp) = (cp(10, 12, ZSTD_fast), cp(17, 10, ZSTD_fast));
     let w = ZSTD_estimateCCtxSize_usingCParams(dst_cp);
@@ -83,18 +85,17 @@ fn copy_cctx_into_small_static_cctx_reports_error() {
     let big = noise(400_000, 2);
     let mut out = vec![0u8; ZSTD_compressBound(big.len())];
     assert!(!ZSTD_isError(ZSTD_compressContinue(dst, &mut out, &big)));
-    let mut src = ZSTD_createCCtx().unwrap();
     let dict = noise(2000, 3);
-    assert!(!ZSTD_isError(ZSTD_compressBegin_advanced(
-        &mut src,
+    let rc = ZSTD_compressBegin_advanced(
+        dst,
         &dict,
         ZSTD_parameters { cParams: src_cp, fParams: fp },
         ZSTD_CONTENTSIZE_UNKNOWN,
-    )));
-    let rc = ZSTD_copyCCtx(dst, &src, 0);
-    assert!(ZSTD_isError(rc), "copy into an undersized static CCtx must fail");
-    // Whatever state the destination is left in, using it must stay in bounds.
-    let _ = ZSTD_compressContinue(dst, &mut out, &big[..1000]);
+    );
+    assert!(ZSTD_isError(rc), "reset of an undersized static CCtx must fail");
+    // The context is left in the `created` stage: it refuses to compress
+    // with tables that no longer match its parameters.
+    assert!(ZSTD_isError(ZSTD_compressContinue(dst, &mut out, &big[..1000])));
 }
 
 /// A 7-byte input with the row matcher and mls 5/6 used to hash position 0

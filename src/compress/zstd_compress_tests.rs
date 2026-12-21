@@ -5641,14 +5641,6 @@ fn zstd_public_api_surface_touches_every_entry_point() {
     let _ = ZSTD_compressEnd_public(&mut ZSTD_createCCtx().unwrap(), &mut dst, zsrc(&src));
     {
         let mut a = ZSTD_createCCtx().unwrap();
-        let mut b = ZSTD_createCCtx().unwrap();
-        // Upstream: only a context in the init stage can be copied.
-        assert!(ERR_isError(ZSTD_copyCCtx(&mut a, &b, u64::MAX)));
-        assert_eq!(ZSTD_compressBegin(&mut b, 3), 0);
-        assert_eq!(ZSTD_copyCCtx(&mut a, &b, u64::MAX), 0);
-    }
-    {
-        let mut a = ZSTD_createCCtx().unwrap();
         let params = ZSTD_parameters {
             cParams: ZSTD_getCParams(3, 0, 0),
             fParams: ZSTD_FrameParameters {
@@ -7597,27 +7589,6 @@ fn bufferless_frame_header_failure_does_not_retain_input() {
         let mut output = vec![0; ZSTD_compressBound(source.len())];
         assert!(!ERR_isError(compress(&mut cctx, &mut output, &source)));
     }
-}
-
-#[test]
-fn copy_cctx_keeps_block_input_contiguous() {
-    let src: Vec<u8> = (0..=255).cycle().take(512).collect();
-    let mut original = ZSTD_createCCtx().unwrap();
-    let mut copied = ZSTD_createCCtx().unwrap();
-    assert_eq!(ZSTD_compressBegin(&mut original, 1), 0);
-    let mut scratch = [0; 1024];
-    let first = ZSTD_compressBlock(&mut original, &mut scratch, &src[..256]);
-    assert!(!ERR_isError(first));
-    assert_eq!(ZSTD_copyCCtx(&mut copied, &original, 0), 0);
-    assert_eq!(copied.winRetainAddr, src[256..].as_ptr() as usize);
-
-    let mut out = [0; 1024];
-    let a = ZSTD_compressBlock(&mut original, &mut scratch, &src[256..]);
-    let b = ZSTD_compressBlock(&mut copied, &mut out, &src[256..]);
-    assert!((1..out.len()).contains(&a));
-    assert_eq!(a, b);
-    assert_eq!(&scratch[..a], &out[..b]);
-    assert_eq!(copied.winOwned[0].len(), src.len());
 }
 
 #[test]

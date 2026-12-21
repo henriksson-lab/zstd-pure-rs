@@ -312,8 +312,8 @@ pub mod prelude {
     pub use crate::compress::zstd_compress::{
         ZSTD_compressBlock, ZSTD_compressContinue, ZSTD_compressEnd, ZSTD_getBlockSize,
     };
-    // Advanced + ctx-copy helpers.
-    pub use crate::compress::zstd_compress::{ZSTD_compress_advanced, ZSTD_copyCCtx};
+    // Advanced helpers.
+    pub use crate::compress::zstd_compress::ZSTD_compress_advanced;
     // Dictionary trainer (ZDICT: cover / fastCover / legacy).
     pub use crate::dict_builder::{
         ZDICT_addEntropyTablesFromBuffer, ZDICT_cover_params_t, ZDICT_fastCover_params_t,
@@ -329,7 +329,7 @@ pub mod prelude {
         ZSTD_DCtx_refDDict, ZSTD_DCtx_refPrefix, ZSTD_DCtx_refPrefix_advanced, ZSTD_DCtx_reset,
         ZSTD_DCtx_setFormat, ZSTD_DCtx_setMaxWindowSize, ZSTD_DCtx_setParameter,
         ZSTD_DResetDirective, ZSTD_DStream, ZSTD_DStreamInSize, ZSTD_DStreamOutSize,
-        ZSTD_FrameHeader, ZSTD_FrameType_e, ZSTD_copyDCtx, ZSTD_createDCtx, ZSTD_createDStream,
+        ZSTD_FrameHeader, ZSTD_FrameType_e, ZSTD_createDCtx, ZSTD_createDStream,
         ZSTD_dParam_getBounds, ZSTD_dParameter, ZSTD_decodingBufferSize_min, ZSTD_decompress,
         ZSTD_decompressBound, ZSTD_decompressDCtx, ZSTD_decompressStream,
         ZSTD_decompressStream_simpleArgs, ZSTD_decompress_usingDDict, ZSTD_decompress_usingDict,

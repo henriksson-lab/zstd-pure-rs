@@ -1771,3 +1771,66 @@ fn S46_multi_ddict_empty_dictionaries() {
         mdict_check_output(ZSTD_decompressDCtx(&mut dctx, &mut out, plain), &out, "no dictionary");
     }
 }
+
+// ---------------------------------------------------------------- W6
+
+/// S47 (upstream test "oversized round buffer must fail cleanly on
+/// 32-bit"): on 32-bit the round buffer size can exceed 4 GiB and wrapped in
+/// `size_t`; the first `ZSTD_compressStream2()` call must fail with
+/// `memory_allocation` instead. Unreachable on 64-bit (where these
+/// configurations get a real, multi-GiB buffer, so the test does nothing
+/// there, as upstream's). Run it with
+/// `cargo +nightly miri test --target i686-unknown-linux-gnu --features mt
+/// --test upstream_sync S47`.
+/// - case 0: windowLog 30 with btultra2 (level 22) and LDM disabled makes
+///   the overlap prefix 1 GiB, which bumps the job size to 1 GiB; 1 worker
+///   needs 4 GiB, which wraps to 0.
+/// - case 1: 16 workers with 256 MB jobs need 4.75 GiB, which wraps to
+///   768 MB.
+#[test]
+#[cfg(feature = "mt")]
+fn S47_oversized_round_buffer_fails_cleanly_on_32bit() {
+    if core::mem::size_of::<usize>() != 4 {
+        return;
+    }
+    let src = vec![b'a'; 1000];
+    let mut out = vec![0u8; ZSTD_compressBound(src.len())];
+    for (nbWorkers, windowLog, jobSize) in [(1, 30, 0), (16, 27, 256 << 20)] {
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        for (p, v) in [
+            (ZSTD_cParameter::ZSTD_c_nbWorkers, nbWorkers),
+            (ZSTD_cParameter::ZSTD_c_compressionLevel, ZSTD_maxCLevel()),
+            (ZSTD_cParameter::ZSTD_c_windowLog, windowLog),
+            (ZSTD_cParameter::ZSTD_c_jobSize, jobSize),
+            (ZSTD_cParameter::ZSTD_c_enableLongDistanceMatching, ZSTD_ParamSwitch_e::ZSTD_ps_disable as i32),
+        ] {
+            let r = ZSTD_CCtx_setParameter(&mut cctx, p, v);
+            assert!(!ZSTD_isError(r), "{p:?}: {}", ZSTD_getErrorName(r));
+        }
+        let (mut inPos, mut outPos) = (0usize, 0usize);
+        let r = ZSTD_compressStream2(
+            &mut cctx, &mut out, &mut outPos, &src, &mut inPos,
+            ZSTD_EndDirective::ZSTD_e_continue,
+        );
+        assert_eq!(ZSTD_getErrorCode(r), ErrorCode::MemoryAllocation, "case {nbWorkers}/{windowLog}");
+        assert_eq!(inPos, 0);
+    }
+}
+
+/// S48: the maximum MT job size is 256 MB on 32-bit (it was 512 MB, whose
+/// level 22 round buffer of 4 x 512 MB a 32-bit address space cannot hold),
+/// 1 GiB on 64-bit.
+#[test]
+#[cfg(feature = "mt")]
+fn S48_mt_job_size_max() {
+    let max = if core::mem::size_of::<usize>() == 4 { 256 << 20 } else { 1024 << 20 };
+    let b = ZSTD_cParam_getBounds(ZSTD_cParameter::ZSTD_c_jobSize);
+    assert_eq!((b.error, b.lowerBound, b.upperBound), (0, 0, max));
+    // larger requests are clamped to the maximum
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let r = ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_jobSize, max + 1);
+    assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+    let mut v = 0;
+    assert_eq!(ZSTD_CCtx_getParameter(&cctx, ZSTD_cParameter::ZSTD_c_jobSize, &mut v), 0);
+    assert_eq!(v, max);
+}

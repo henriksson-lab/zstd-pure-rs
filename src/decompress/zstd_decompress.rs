@@ -4070,26 +4070,6 @@ mod tests {
     }
 
     #[test]
-    fn copyDCtx_copies_decoding_state_but_not_streaming_section() {
-        // Upstream copies the struct up to `inBuff`: `maxWindowSize`
-        // (after it) stays the destination's.
-        let mut src = ZSTD_DCtx::default();
-        src.stream_dict = b"marker-dict".to_vec();
-        assert_eq!(ZSTD_DCtx_loadDictionary(&mut src, b"loaded-dict"), 0);
-        src.d_windowLogMax = 25;
-        src.d_maxWindowSize = 1u64 << 25;
-        src.d_maxWindowSizeSet = true;
-
-        let mut dst = ZSTD_DCtx::default();
-        ZSTD_copyDCtx(&mut dst, &src);
-        assert_eq!(dst.stream_dict, b"marker-dict");
-        assert_eq!(dict_of(&dst), b"loaded-dict");
-        assert_eq!(dst.d_windowLogMax, ZSTD_WINDOWLOG_LIMIT_DEFAULT);
-        assert_eq!(dst.d_maxWindowSize, ZSTD_maxWindowSize_default());
-        assert!(!dst.d_maxWindowSizeSet);
-    }
-
-    #[test]
     fn initDStream_family_returns_startingInputLength() {
         // All three `ZSTD_initDStream*` variants must return the
         // starting-input length hint (5 for zstd1), matching upstream
@@ -8868,50 +8848,6 @@ pub fn ZSTD_decompressContinue_into_prefix(
     Ok(rSize)
 }
 
-/// Port of `ZSTD_copyDCtx` (`zstd_decompress.c:255`). Upstream copies
-/// the struct up to `inBuff`: the decoding state, parameters before the
-/// streaming section and the dictionary references, but not the
-/// streaming buffers and state after it (`maxWindowSize`, `outBufferMode`,
-/// the header buffer, ...), which `dst` keeps.
-pub fn ZSTD_copyDCtx(dst: &mut ZSTD_DCtx, src: &ZSTD_DCtx) {
-    let stream_in_buffer = core::mem::take(&mut dst.stream_in_buffer);
-    let kept = (
-        dst.inPos,
-        dst.d_windowLogMax,
-        dst.d_maxWindowSize,
-        dst.d_maxWindowSizeSet,
-        dst.outBuffSize,
-        dst.outStart,
-        dst.outEnd,
-        dst.outBuffPos,
-        dst.lhSize,
-        dst.hostageByte,
-        dst.noForwardProgress,
-        dst.outBufferMode,
-        dst.expectedOutBuffer,
-        dst.headerBuffer,
-        dst.oversizedDuration,
-    );
-    dst.clone_from(src);
-    dst.stream_in_buffer = stream_in_buffer;
-    (
-        dst.inPos,
-        dst.d_windowLogMax,
-        dst.d_maxWindowSize,
-        dst.d_maxWindowSizeSet,
-        dst.outBuffSize,
-        dst.outStart,
-        dst.outEnd,
-        dst.outBuffPos,
-        dst.lhSize,
-        dst.hostageByte,
-        dst.noForwardProgress,
-        dst.outBufferMode,
-        dst.expectedOutBuffer,
-        dst.headerBuffer,
-        dst.oversizedDuration,
-    ) = kept;
-}
 
 /// Port of `ZSTD_initDStream_usingDDict`. Like `ZSTD_initDStream` but
 /// attaches a pre-built `ZSTD_DDict` and copies its exposed dictionary

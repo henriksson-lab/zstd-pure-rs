@@ -126,7 +126,7 @@ and content types), `compress2`, `compressCCtx`, `compress_usingDict`,
 streaming (`compressStream2` with continue/flush/end and growing or tiny
 buffers, `compressStream`, `flushStream`, `endStream`, `initCStream*`,
 `resetCStream`, with `getFrameProgression` / `toFlushNow` after each call),
-`copyCCtx`, `compressSequences`, `compressSequencesAndLiterals` and
+`compressSequences`, `compressSequencesAndLiterals` and
 `generateSequences`. Return values (error codes included), stream positions
 and output bytes must be identical, and every frame must decode back to its
 input with both decoders. Rust panics are reported as failures (run the dev
@@ -149,8 +149,8 @@ keeps plain `malloc` (with e.g. `MALLOC_PERTURB_=170` to expose it).
 
 ## dapiseq
 
-Random seeded call sequences on one decoding context per side (two, for
-`ZSTD_copyDCtx`): `ZSTD_DCtx_setParameter` (all decoder parameters, valid
+Random seeded call sequences on two decoding contexts per side (switched
+between at random): `ZSTD_DCtx_setParameter` (all decoder parameters, valid
 and out of range), dictionaries (`loadDictionary*`, `refPrefix`, DDicts by
 copy / reference, raw / full / auto), resets, `initDStream*`, streaming
 with random input chunks and output sizes (including 0 and stable output),

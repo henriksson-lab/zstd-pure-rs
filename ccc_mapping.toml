@@ -1291,6 +1291,11 @@ other = "ZSTD_NbCommonBytes"
 other_path = "zstd/lib/common/bits.h"
 
 [[entries]]
+rust  = "ZSTD_abs64"
+other = "ZSTD_abs64"
+other_path = "zstd/lib/compress/zstd_preSplit.c"
+
+[[entries]]
 rust  = "ZSTD_adjustCParams"
 other = "ZSTD_adjustCParams"
 other_path = "zstd/lib/compress/zstd_compress.c"
@@ -1544,11 +1549,6 @@ other_path = "zstd/lib/compress/zstd_opt.c"
 rust  = "ZSTD_copy16"
 other = "ZSTD_copy16"
 other_path = "zstd/lib/common/zstd_internal.h"
-
-[[entries]]
-rust  = "ZSTD_copyDCtx"
-other = "ZSTD_copyDCtx"
-other_path = "zstd/lib/decompress/zstd_decompress.c"
 
 [[entries]]
 rust  = "ZSTD_copyRawBlock"
@@ -2936,11 +2936,6 @@ other = "ZSTD_writeTaggedIndex"
 other_path = "zstd/lib/compress/zstd_compress_internal.h"
 
 [[entries]]
-rust  = "abs64"
-other = "abs64"
-other_path = "zstd/lib/compress/zstd_preSplit.c"
-
-[[entries]]
 rust  = "addEvents_generic"
 other = "addEvents_generic"
 other_path = "zstd/lib/compress/zstd_preSplit.c"
@@ -3190,12 +3185,6 @@ other_path = "zstd/lib/compress/zstd_compress.c"
 rust       = "ZSTD_initLocalDict"
 rust_path  = "src/compress/zstd_compress.rs"
 other      = "ZSTD_initLocalDict"
-other_path = "zstd/lib/compress/zstd_compress.c"
-
-[[entries]]
-rust       = "ZSTD_copyCCtx_internal"
-rust_path  = "src/compress/zstd_compress.rs"
-other      = "ZSTD_copyCCtx_internal"
 other_path = "zstd/lib/compress/zstd_compress.c"
 
 [[entries]]

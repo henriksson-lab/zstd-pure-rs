@@ -46,7 +46,7 @@ copy of upstream (see `tools/parity/README.md`):
 
 Random call sequences on one decoding context (parameters, dictionaries,
 resets, streaming with random chunking and output sizes, one-shot,
-bufferless and block-level calls, `ZSTD_copyDCtx`, frame queries) on
+bufferless and block-level calls, frame queries) on
 valid and mutated frames, compared call by call with upstream:
 
 - bufferless decoding (`ZSTD_decompressContinue`) into a `dst` that does
@@ -149,10 +149,8 @@ memory, the copies make Rust's output differ (it stays decodable):
   rejects compression parameters that fail `ZSTD_checkCParams`; upstream
   only asserts, and a CDict with e.g. `hashLog = 0` made the matchers index
   past their tables once copied into a context.
-- `ZSTD_copyCCtx` returns the error of its context reset (upstream ignores
-  it and copies tables into a static context too small for them), and a
-  failed reset leaves the context in the `created` stage so it cannot
-  compress with tables that no longer match its parameters.
+- A failed context reset leaves the context in the `created` stage so it
+  cannot compress with tables that no longer match its parameters.
 - Allocations sized by parameters (match-finder and LDM tables of a context
   or CDict, the streaming buffers, the multi-threaded round buffer and LDM
   state) fail with `memory_allocation` as upstream's `malloc` failure does,
@@ -211,8 +209,7 @@ memory, the copies make Rust's output differ (it stays decodable):
   a one-shot or bufferless call made while a stream is in progress
   abandons the stream (upstream resumes it with positions into the
   reallocated buffers).
-- `ZSTD_copyCCtx` refuses a source whose last frame was multi-threaded
-  (`stage_wrong`), and `ZSTD_compressSequences` /
+- `ZSTD_compressSequences` /
   `ZSTD_compressSequencesAndLiterals` refuse inputs that would take the
   multi-threaded path (`parameter_unsupported`); upstream emits a frame
   from single-threaded state that was never reset.

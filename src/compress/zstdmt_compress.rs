@@ -40,7 +40,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 #[cfg(target_pointer_width = "32")]
-pub const ZSTDMT_JOBLOG_MAX: u32 = 29;
+pub const ZSTDMT_JOBLOG_MAX: u32 = 28;
 #[cfg(not(target_pointer_width = "32"))]
 pub const ZSTDMT_JOBLOG_MAX: u32 = 30;
 #[cfg(target_pointer_width = "32")]
@@ -1875,10 +1875,18 @@ pub fn ZSTDMT_initCStream_internal(
         0
     };
     let nbSlackBuffers = 2 + usize::from(mtctx.targetPrefixSize > 0);
-    let slackSize = mtctx.targetSectionSize.saturating_mul(nbSlackBuffers);
-    let nbWorkers = mtctx.params.nbWorkers.max(1) as usize;
-    let sectionsSize = mtctx.targetSectionSize.saturating_mul(nbWorkers);
-    let roundBuffCapacity = windowSize.max(sectionsSize).saturating_add(slackSize);
+    let slackSize = mtctx.targetSectionSize as u64 * nbSlackBuffers as u64;
+    // Compute the total size, and always have enough slack
+    let nbWorkers = mtctx.params.nbWorkers.max(1) as u64;
+    let sectionsSize = mtctx.targetSectionSize as u64 * nbWorkers;
+    let capacity64 = (windowSize as u64).max(sectionsSize) + slackSize;
+    // The totals are computed in 64 bits because on 32-bit builds they can
+    // exceed the range of size_t. They would wrap, and the round buffer
+    // would be too small (or not allocated at all). Reject such sizes instead.
+    let roundBuffCapacity = capacity64 as usize;
+    if roundBuffCapacity as u64 != capacity64 {
+        return ERROR(ErrorCode::MemoryAllocation); // round buffer size overflow
+    }
     if mtctx.roundBuff.capacity < roundBuffCapacity {
         // All previous jobs have joined. Release their round buffer
         // before reserving its replacement, as upstream does.
@@ -2498,6 +2506,17 @@ mod tests {
 
         params.cParams.strategy = 5;
         assert_eq!(ZSTDMT_computeTargetJobLog(&params), 23);
+    }
+
+    #[test]
+    fn S48_target_job_log_is_capped_at_256MB_on_32bit() {
+        // upstream S48: ZSTDMT_JOBLOG_MAX is 28 (256 MB) on 32-bit, 30 on 64-bit
+        let (jobLogMax, jobSizeMax) = if crate::common::mem::MEM_32bits() != 0 { (28, 256 << 20) } else { (30, 1024 << 20) };
+        assert_eq!((ZSTDMT_JOBLOG_MAX, ZSTDMT_JOBSIZE_MAX), (jobLogMax, jobSizeMax));
+        let mut params = ZSTD_CCtx_params::default();
+        params.ldmParams.enableLdm = ZSTD_ParamSwitch_e::ZSTD_ps_disable;
+        params.cParams.windowLog = 30;
+        assert_eq!(ZSTDMT_computeTargetJobLog(&params), jobLogMax);
     }
 
     #[test]

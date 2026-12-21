@@ -141,15 +141,10 @@ fn one_shot_calls_abandon_a_stream_in_progress() {
     let src = text(5000);
     let mut out = vec![0u8; ZSTD_compressBound(src.len())];
     type Interrupt = fn(&mut ZSTD_CCtx, &mut [u8], &[u8]) -> usize;
-    let interrupts: [Interrupt; 4] = [
+    let interrupts: [Interrupt; 3] = [
         |c, o, s| ZSTD_compressCCtx(c, o, s, 3),
         |c, o, s| ZSTD_compress_usingDict(c, o, s, b"some dictionary bytes", 3),
         |c, _, _| ZSTD_compressBegin(c, 3),
-        |c, _, _| {
-            let mut fresh = ZSTD_createCCtx().unwrap();
-            ZSTD_compressBegin(&mut fresh, 1);
-            ZSTD_copyCCtx(c, &fresh, 0)
-        },
     ];
     for (i, interrupt) in interrupts.iter().enumerate() {
         for flush in [false, true] {
@@ -214,23 +209,6 @@ fn session_reset_clears_unconsumed_stable_input() {
     let mut back = vec![0u8; src.len()];
     let d = ZSTD_decompress(&mut back, &out[..n]);
     assert!(!ZSTD_isError(d) && back == src);
-}
-
-#[test]
-#[cfg(feature = "mt")]
-fn copy_cctx_rejects_source_last_used_multithreaded() {
-    use ZSTD_cParameter::*;
-    let src = text(5000);
-    let mut out = vec![0u8; ZSTD_compressBound(src.len()) + 64];
-    let mut c = ZSTD_createCCtx().unwrap();
-    ZSTD_compressBegin(&mut c, 1);
-    ZSTD_CCtx_setParameter(&mut c, ZSTD_c_nbWorkers, 1);
-    ZSTD_CCtx_setParameter(&mut c, ZSTD_c_compressionLevel, 9);
-    let rc = stream(&mut c, &mut out, &src, ZSTD_EndDirective::ZSTD_e_flush);
-    assert!(!ZSTD_isError(rc));
-    let mut d = ZSTD_createCCtx().unwrap();
-    let rc = ZSTD_copyCCtx(&mut d, &c, 0);
-    assert!(ZSTD_isError(rc));
 }
 
 // Above the MT size threshold the sequence compressors would run on state

@@ -85,7 +85,6 @@ extern "C" {
         d: *mut DCtx, dst: *mut c_void, cap: usize, src: *const c_void, n: usize,
     ) -> usize;
     pub fn ZSTD_insertBlock(d: *mut DCtx, b: *const c_void, n: usize) -> usize;
-    pub fn ZSTD_copyDCtx(dst: *mut DCtx, src: *const DCtx);
     pub fn ZSTD_getFrameHeader(h: *mut CFrameHeader, src: *const c_void, n: usize) -> usize;
     pub fn ZSTD_getFrameHeader_advanced(h: *mut CFrameHeader, src: *const c_void, n: usize, f: c_int) -> usize;
     pub fn ZSTD_findFrameCompressedSize(src: *const c_void, n: usize) -> usize;
@@ -642,7 +641,6 @@ enum Op {
     Continue { i: usize, from: usize, n: usize, at: usize, cap: usize },
     Block { i: usize, at: usize, cap: usize },
     Insert { i: usize, at: usize, n: usize },
-    Copy { from: usize, to: usize },
     Query { cap: usize },
     DictIds,
 }
@@ -853,9 +851,6 @@ impl<'a> Pair<'a> {
                     s.arena[at..at + n].copy_from_slice(&self.oin[..n]);
                     o.push(Obs::Ret(ZSTD_insertBlock(s.d[i], s.arena.as_ptr().add(at).cast(), n)));
                 }
-                Op::Copy { from, to } => {
-                    ZSTD_copyDCtx(s.d[to], s.d[from]);
-                }
                 Op::Query { cap } => {
                     let src = &self.oin;
                     let (sp, n) = (src.as_ptr().cast(), src.len());
@@ -1016,15 +1011,6 @@ impl<'a> Pair<'a> {
             Op::Insert { i, at, n } => {
                 s.arena[at..at + n].copy_from_slice(&self.oin[..n]);
                 o.push(Obs::Ret(ZSTD_insertBlock(&mut s.d[i], &s.arena[at..at + n])));
-            }
-            Op::Copy { from, to } => {
-                let (a, b) = s.d.split_at_mut(1);
-                if from == 0 {
-                    ZSTD_copyDCtx(&mut b[0], &a[0]);
-                } else {
-                    ZSTD_copyDCtx(&mut a[0], &b[0]);
-                }
-                let _ = to;
             }
             Op::Query { cap } => {
                 let src = &self.oin;
@@ -1303,7 +1289,7 @@ impl<'a> Driver<'a> {
 
     fn step(&mut self) -> bool {
         let i = self.cur;
-        let roll = self.rng.below(1000);
+        let roll = self.rng.below(975);
         match roll {
             0..=79 => {
                 // setParameter
@@ -1501,34 +1487,10 @@ impl<'a> Driver<'a> {
             }
             745..=834 => return self.bufferless(i),
             835..=884 => return self.blocks(i),
-            885..=909 => {
-                let (from, to) = (i, 1 - i);
-                let (a, b) = (&self.st[from], &self.st[to]);
-                if a.has_local || b.has_local || a.has_set || b.has_set || a.stream_touched {
-                    return true;
-                }
-                if self.run(Op::Copy { from, to }, false).is_none() {
-                    return false;
-                }
-                let a = self.st[from].clone();
-                let b = &mut self.st[to];
-                let (stable, ss, sp) = (b.stable, b.stable_size, b.stable_pos);
-                *b = a;
-                b.stable = stable;
-                b.stable_size = ss;
-                b.stable_pos = sp;
-                b.stream_active = false;
-                b.poisoned = false;
-                b.sin_done = true;
-                let b = self.pair.bin[from].clone();
-                self.set_bin(to, b);
-                // continue on the copy; the source stays as it is
-                self.cur = to;
-            }
-            910..=939 => {
+            885..=914 => {
                 self.cur = 1 - self.cur;
             }
-            940..=989 => {
+            915..=964 => {
                 let (input, corrupt, desc) = self.pick_frame(i);
                 let cap = self.rng.pick(&[0usize, 10, 100, 1000]);
                 self.note(format!("   query input: {desc} (len {})", input.len()));
@@ -1908,15 +1870,13 @@ fn minimize(corpus: &Corpus, steps: Vec<Step>) -> Vec<Step> {
     let mut cur: Vec<Step> = steps[..=k].to_vec();
     let kind = |s: &Step| if let Step::Op(op, _) = s { format!("{op:?}").split([' ', '{']).next().unwrap().to_string() } else { String::new() };
     let target = kind(&cur[k]);
-    // never drop anything before the last copyDCtx (C copies pointers)
-    let floor = cur.iter().rposition(|s| matches!(s, Step::Op(Op::Copy { .. }, _))).map_or(0, |p| p + 1);
     let still = |c: &[Step]| match replay(corpus, c, false, soft) {
         Some((k2, s2, m2)) => k2 == c.len() - 1 && s2 == sev && kind(&c[k2]) == target && shape(&m2) == shape0,
         None => false,
     };
-    let mut chunk = (cur.len() - floor) / 2;
+    let mut chunk = cur.len() / 2;
     while chunk >= 1 {
-        let mut i = floor;
+        let mut i = 0;
         let mut changed = false;
         while i + 1 < cur.len() {
             let end = (i + chunk).min(cur.len() - 1);

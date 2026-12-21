@@ -134,8 +134,8 @@ struct Cli {
     #[arg(long = "long", num_args = 0..=1, require_equals = true, default_missing_value = "27", hide = true)]
     long: Option<String>,
 
-    /// Maximum compression shorthand. The pure-Rust subset maps it to max level.
-    #[arg(long = "max", hide = true)]
+    /// Enable the maximum compression settings.
+    #[arg(long = "max")]
     max: bool,
 
     /// Limit decompression memory (`--memory=#`, `-M#`).

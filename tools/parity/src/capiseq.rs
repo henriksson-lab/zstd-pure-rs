@@ -297,7 +297,6 @@ enum Op {
     /// kind: 0 plain, 1 srcSize, 2 usingDict, 3 usingCDict, 4 advanced, 5 usingCDict_advanced
     InitCStream { kind: u8, level: i32, arg: u64, pss: u64, tweak: u64, fp: u8 },
     ResetCStream(u64),
-    Copy(u64),
     Seqs { src: usize, level: i32, delims: i32, validate: i32, mutate: u64, cap: usize },
     SeqLits { src: usize, level: i32, mutate: u64, cap: usize, litcap: i64, dsize: i64 },
     GenSeqs { src: usize, frac: u8 },
@@ -382,7 +381,7 @@ fn gen_ops(seed: u64, scn: &Scn) -> Vec<Op> {
     let mut ops = Vec::new();
     let dictarg = |r: &mut Rng| if r.pct(8) { usize::MAX } else { r.below(nd) };
     for _ in 0..n {
-        let op = match r.below(110) {
+        let op = match r.below(108) {
             0..=27 => {
                 let (p, vals) = PARAMS[r.below(PARAMS.len())];
                 let v = if r.pct(4) && p != 400 { (r.next() as i32) >> r.below(31) } else { r.pick(vals) };
@@ -526,8 +525,7 @@ fn gen_ops(seed: u64, scn: &Scn) -> Vec<Op> {
                 }
             }
             98 => Op::ResetCStream(r.pick(&[0, UNK, scn.srcs[0].len() as u64])),
-            99..=100 => Op::Copy(r.pick(&[0, UNK, scn.srcs[0].len() as u64, 1])),
-            101..=103 => Op::Seqs {
+            99..=101 => Op::Seqs {
                 src: r.below(ns),
                 level: r.pick(&[1, 3, 5, 9, 16, 19, -1]),
                 delims: r.pick(&[0, 1]),
@@ -542,7 +540,7 @@ fn gen_ops(seed: u64, scn: &Scn) -> Vec<Op> {
                     }
                 },
             },
-            104..=106 => Op::SeqLits {
+            102..=104 => Op::SeqLits {
                 src: r.below(ns),
                 level: r.pick(&[1, 3, 5, 9, 16, 19, -1]),
                 mutate: if r.pct(30) { r.next() | 1 } else { 0 },
@@ -1041,7 +1039,6 @@ fn run_ops(
             | Op::UsingCDictAdv { .. }
             | Op::CompressAdv { .. }
             | Op::Bufferless { .. }
-            | Op::Copy(_)
             | Op::Seqs { .. }
             | Op::SeqLits { .. }
                 if dirty.get() =>
@@ -1503,21 +1500,6 @@ fn run_ops(
                     let r = rc!(ZSTD_resetCStream(&mut x.r, *p));
                     let c = unsafe { c::ZSTD_resetCStream(x.c, *p) };
                     cmpv("resetCStream", r, c)?;
-                }
-                Op::Copy(p) => {
-                    let mut nr = ZSTD_createCCtx().unwrap();
-                    let nc = unsafe { c::ZSTD_createCCtx() };
-                    let r = rc!(ZSTD_copyCCtx(&mut nr, &x.r, *p));
-                    let c = unsafe { c::ZSTD_copyCCtx(nc, x.c, *p) };
-                    cmpv("copyCCtx", r, c)?;
-                    if !ERR_isError(r) {
-                        // Continue on the copy.
-                        unsafe { c::ZSTD_freeCCtx(x.c) };
-                        x.r = nr;
-                        x.c = nc;
-                    } else {
-                        unsafe { c::ZSTD_freeCCtx(nc) };
-                    }
                 }
                 Op::Seqs { src, level, delims, validate, mutate, cap } => {
                     let s = &scn.srcs[*src];

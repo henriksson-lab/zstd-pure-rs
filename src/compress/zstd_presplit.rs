@@ -124,11 +124,11 @@ fn ZSTD_recordFingerprint_43(fp: &mut Fingerprint, src: *const u8, srcSize: usiz
     unsafe { recordFingerprint_generic(fp, src, srcSize, 43, 8) }
 }
 
-/// Port of `abs64`. Absolute value of a signed 64-bit difference,
+/// Port of `ZSTD_abs64`. Absolute value of a signed 64-bit difference,
 /// returned as `u64` so wide histogram cross-products can sum without
 /// risking signed overflow.
 #[inline]
-fn abs64(x: i64) -> u64 {
+fn ZSTD_abs64(x: i64) -> u64 {
     x.unsigned_abs()
 }
 
@@ -297,7 +297,7 @@ fn ZSTD_splitBlock_fromBorders(block: &[u8]) -> usize {
     let distFromBegin = fpDistance(&fpstats.pastEvents, &middle, 8);
     let distFromEnd = fpDistance(&fpstats.newEvents, &middle, 8);
     let minDistance = (SEGMENT_SIZE as u64) * (SEGMENT_SIZE as u64) / 3;
-    let delta = abs64(distFromBegin as i64 - distFromEnd as i64);
+    let delta = ZSTD_abs64(distFromBegin as i64 - distFromEnd as i64);
     if delta < minDistance {
         return 64 << 10;
     }

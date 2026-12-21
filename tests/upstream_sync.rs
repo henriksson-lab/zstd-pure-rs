@@ -1834,3 +1834,303 @@ fn S48_mt_job_size_max() {
     assert_eq!(ZSTD_CCtx_getParameter(&cctx, ZSTD_cParameter::ZSTD_c_jobSize, &mut v), 0);
     assert_eq!(v, max);
 }
+
+// ---------------------------------------------------------------- W7
+
+/// A frame with an 8-byte content size and one empty last raw block
+/// (upstream `FUZ_contentSizeFrame`). Size APIs trust the declared size.
+const CONTENT_SIZE_FRAME: [u8; 16] = [
+    0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00,
+];
+
+fn write_content_size_frame(dst: &mut [u8], contentSize: u64) {
+    dst[..16].copy_from_slice(&CONTENT_SIZE_FRAME);
+    dst[ZSTD_FRAMEIDSIZE + 1..ZSTD_FRAMEIDSIZE + 9].copy_from_slice(&contentSize.to_le_bytes());
+}
+
+/// S59 (upstream `64047114e`, fuzzer.c `test_decompressBoundOverflow`):
+/// `ZSTD_decompressBound` rejects a sum of frame bounds that reaches the
+/// reserved values instead of wrapping (the port saturated to
+/// `ZSTD_CONTENTSIZE_UNKNOWN`).
+#[test]
+fn S59_decompressBound_rejects_unrepresentable_sums() {
+    let tails: [u64; 8] = [0, 1, 0xFC, 0xFD, 0xFE, 0xFF, 0x100, 0x110];
+    let skippable: [u8; 8] = [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0];
+    let unknownSize: [u8; 9] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x01, 0x00, 0x00];
+    let first: u64 = 0xFFFF_FFFF_FFFF_FF00;
+    let maxBound = ZSTD_CONTENTSIZE_ERROR - 1;
+    let frameSize = CONTENT_SIZE_FRAME.len();
+    let skippableEnd = frameSize + skippable.len();
+    let mut frames = [0u8; 2 * 16 + 8];
+
+    assert_eq!(ZSTD_decompressBound(&[]), 0);
+    write_content_size_frame(&mut frames, maxBound);
+    assert_eq!(ZSTD_decompressBound(&frames[..frameSize]), maxBound);
+    write_content_size_frame(&mut frames, ZSTD_CONTENTSIZE_ERROR);
+    assert_eq!(ZSTD_decompressBound(&frames[..frameSize]), ZSTD_CONTENTSIZE_ERROR);
+    write_content_size_frame(&mut frames, ZSTD_CONTENTSIZE_UNKNOWN);
+    // A numeric bound or ERROR, never UNKNOWN.
+    assert_ne!(ZSTD_decompressBound(&frames[..frameSize]), ZSTD_CONTENTSIZE_UNKNOWN);
+    write_content_size_frame(&mut frames, first);
+    assert_eq!(ZSTD_decompressBound(&frames[..frameSize]), first);
+    for tail in tails {
+        let expected = if tail <= maxBound - first { first + tail } else { ZSTD_CONTENTSIZE_ERROR };
+        write_content_size_frame(&mut frames[frameSize..], tail);
+        assert_eq!(ZSTD_decompressBound(&frames[..2 * frameSize]), expected, "tail {tail:#x}");
+    }
+
+    // The third addition must use the accumulated total, not the first size.
+    let mut threeFrames = [0u8; 3 * 16];
+    write_content_size_frame(&mut threeFrames, first);
+    write_content_size_frame(&mut threeFrames[frameSize..], 0x80);
+    write_content_size_frame(&mut threeFrames[2 * frameSize..], 0x7D);
+    assert_eq!(ZSTD_decompressBound(&threeFrames), maxBound);
+    write_content_size_frame(&mut threeFrames[2 * frameSize..], 0x7E);
+    assert_eq!(ZSTD_decompressBound(&threeFrames), ZSTD_CONTENTSIZE_ERROR);
+
+    // A skippable frame contributes zero, including at the largest result.
+    write_content_size_frame(&mut frames, first);
+    frames[frameSize..skippableEnd].copy_from_slice(&skippable);
+    write_content_size_frame(&mut frames[skippableEnd..], maxBound - first);
+    assert_eq!(ZSTD_decompressBound(&frames), maxBound);
+    write_content_size_frame(&mut frames[skippableEnd..], 0x100);
+    assert_eq!(ZSTD_decompressBound(&frames), ZSTD_CONTENTSIZE_ERROR);
+    assert_eq!(ZSTD_decompressBound(&skippable), 0);
+
+    // Unknown-size frames have a numeric bound, not an UNKNOWN sentinel.
+    assert_eq!(ZSTD_getFrameContentSize(&unknownSize), ZSTD_CONTENTSIZE_UNKNOWN);
+    assert_eq!(ZSTD_decompressBound(&unknownSize), 1024);
+    write_content_size_frame(&mut frames, maxBound - 1024);
+    frames[frameSize..frameSize + unknownSize.len()].copy_from_slice(&unknownSize);
+    assert_eq!(ZSTD_decompressBound(&frames[..frameSize + unknownSize.len()]), maxBound);
+    write_content_size_frame(&mut frames, maxBound - 1023);
+    assert_eq!(
+        ZSTD_decompressBound(&frames[..frameSize + unknownSize.len()]),
+        ZSTD_CONTENTSIZE_ERROR
+    );
+
+    // Zero-sized frames remain valid; malformed trailing data does not.
+    write_content_size_frame(&mut frames, 0);
+    frames[frameSize..skippableEnd].copy_from_slice(&skippable);
+    assert_eq!(ZSTD_decompressBound(&frames[..skippableEnd]), 0);
+    assert_eq!(ZSTD_decompressBound(&frames[..skippableEnd - 1]), ZSTD_CONTENTSIZE_ERROR);
+    frames[skippableEnd] = 0;
+    assert_eq!(ZSTD_decompressBound(&frames[..skippableEnd + 1]), ZSTD_CONTENTSIZE_ERROR);
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HistoryKind {
+    None,
+    Dictionary,
+    DDict,
+    InsertedPrefix,
+    DecodedPrefix,
+}
+
+/// Picks upstream's `emptyDsts[n]` (`NULL`, `output1`, `output2` with
+/// capacity 0): the port's slices are never NULL, an empty slice has a
+/// dangling address.
+fn empty_dst<'a>(n: usize, output1: &'a mut [u8], output2: &'a mut [u8]) -> &'a mut [u8] {
+    match n {
+        0 => &mut [],
+        1 => &mut output1[..0],
+        _ => &mut output2[..0],
+    }
+}
+
+/// S60 (upstream `06e948c68`, fuzzer.c `test_decompressZeroByteHistory`):
+/// a zero-byte output (empty frame header/block in `ZSTD_decompressContinue`,
+/// an empty `ZSTD_insertBlock` or `ZSTD_decompressBlock`) must not move the
+/// history endpoint, so a following match into the dictionary or prefix
+/// still decodes, and one without history is still rejected. Upstream also
+/// compares the context's history pointers; that half is the unit test
+/// `zstd_decompress.rs` `S60_zero_byte_output_keeps_history_pointers`.
+#[test]
+fn S60_zero_byte_output_preserves_history() {
+    // Magic, no checksum/content size/dictionary ID, and a 1 KiB window.
+    let frameHeader: [u8; 6] = [0x28, 0xB5, 0x2F, 0xFD, 0, 0];
+    let emptyBlocks: [&[u8]; 3] = [
+        &[0, 0, 0],          // empty raw block
+        &[2, 0, 0, b'A'],    // empty RLE block
+        &[0x14, 0, 0, 0, 0], // compressed block: no literals or sequences
+    ];
+    let matchHeader: [u8; 3] = [0x3D, 0, 0];
+    // No literals, one four-byte match at repeat offset 4.
+    let matchBlock: [u8; 7] = [0, 1, 0x54, 0, 0, 1, 1];
+    let emptyCompressedBlock: [u8; 2] = [0, 0];
+    let literalsBlock: [u8; 6] = [0x20, b'w', b'x', b'y', b'z', 0];
+    let dictionary = b"0123456789abcdef";
+    let insertedPrefix = b"wxyz";
+    let mut output1 = [0u8; 64];
+    let mut output2 = [0u8; 64];
+    let mut decodedPrefix = [0u8; 64];
+    let mut dctx = ZSTD_createDCtx();
+    let ddict = ZSTD_createDDict(dictionary).unwrap();
+    let begin = |dctx: &mut ZSTD_DCtx, kind: HistoryKind| {
+        let rc = match kind {
+            HistoryKind::DDict => ZSTD_decompressBegin_usingDDict(dctx, &ddict),
+            HistoryKind::Dictionary => ZSTD_decompressBegin_usingDict(dctx, dictionary),
+            _ => ZSTD_decompressBegin(dctx),
+        };
+        assert_eq!(rc, 0);
+    };
+    let check = |result: usize, out: &[u8], kind: HistoryKind, expected: &[u8], what: &str| {
+        if kind != HistoryKind::None {
+            assert_eq!(result, 4, "{what}: {}", ZSTD_getErrorName(result));
+            assert_eq!(&out[..4], expected, "{what}");
+        } else {
+            assert_eq!(ZSTD_getErrorCode(result), ErrorCode::CorruptionDetected, "{what}");
+        }
+    };
+
+    // Bufferless frame decoding: headers and empty raw/RLE/compressed blocks
+    // with any zero-capacity destination neither invent history nor discard
+    // a real dictionary.
+    for kind in [HistoryKind::None, HistoryKind::Dictionary, HistoryKind::DDict] {
+        for (blockType, emptyBlock) in emptyBlocks.iter().enumerate() {
+            let prefix = [&frameHeader[..], emptyBlock].concat();
+            for emptyDstNb in 0..3 {
+                for outputDstNb in 0..2 {
+                    let what =
+                        format!("continue {kind:?} block {blockType} empty {emptyDstNb} out {outputDstNb}");
+                    begin(&mut dctx, kind);
+                    let mut pos = 0;
+                    while pos < prefix.len() {
+                        let next = ZSTD_nextSrcSizeToDecompress(&dctx);
+                        assert!(next != 0 && next <= prefix.len() - pos, "{what}");
+                        let dst = empty_dst(emptyDstNb, &mut output1, &mut output2);
+                        let r = ZSTD_decompressContinue(&mut dctx, dst, &prefix[pos..pos + next]);
+                        assert_eq!(r, 0, "{what}");
+                        pos += next;
+                    }
+                    assert_eq!(ZSTD_nextSrcSizeToDecompress(&dctx), matchHeader.len(), "{what}");
+                    let out = if outputDstNb == 0 { &mut output1 } else { &mut output2 };
+                    assert_eq!(ZSTD_decompressContinue(&mut dctx, out, &matchHeader), 0, "{what}");
+                    let result = ZSTD_decompressContinue(&mut dctx, out, &matchBlock);
+                    check(result, out, kind, b"cdef", &what);
+                }
+            }
+        }
+    }
+
+    // The block APIs have the same invariant: empty insertion and empty
+    // compressed blocks with no history, raw and prepared dictionaries, an
+    // inserted raw prefix, and a previously decoded prefix.
+    for kind in [
+        HistoryKind::None,
+        HistoryKind::Dictionary,
+        HistoryKind::DDict,
+        HistoryKind::InsertedPrefix,
+        HistoryKind::DecodedPrefix,
+    ] {
+        for emptyInsertion in [true, false] {
+            for emptyDstNb in 0..3 {
+                for outputDstNb in 0..2 {
+                    let what = format!(
+                        "block {kind:?} insertion {emptyInsertion} empty {emptyDstNb} out {outputDstNb}"
+                    );
+                    begin(&mut dctx, kind);
+                    if kind == HistoryKind::InsertedPrefix {
+                        assert_eq!(ZSTD_insertBlock(&mut dctx, insertedPrefix), 4);
+                    }
+                    if kind == HistoryKind::DecodedPrefix {
+                        assert_eq!(ZSTD_decompressBlock(&mut dctx, &mut decodedPrefix, &literalsBlock), 4);
+                    }
+                    let dst = empty_dst(emptyDstNb, &mut output1, &mut output2);
+                    if emptyInsertion {
+                        assert_eq!(ZSTD_insertBlock(&mut dctx, dst), 0, "{what}");
+                    } else {
+                        let r = ZSTD_decompressBlock(&mut dctx, dst, &emptyCompressedBlock);
+                        assert_eq!(r, 0, "{what}");
+                    }
+                    let out = if outputDstNb == 0 { &mut output1 } else { &mut output2 };
+                    let result = ZSTD_decompressBlock(&mut dctx, out, &matchBlock);
+                    let expected: &[u8] = if matches!(kind, HistoryKind::Dictionary | HistoryKind::DDict) {
+                        b"cdef"
+                    } else {
+                        b"wxyz"
+                    };
+                    check(result, out, kind, expected, &what);
+                }
+            }
+        }
+    }
+}
+
+fn check_empty_ddict(ddict: &ZSTD_DDict) {
+    let frame: [u8; 13] = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 4, 0x21, 0, 0, b'T', b'E', b'S', b'T'];
+    let mut dst = [0u8; 4];
+    let mut dctx = ZSTD_createDCtx();
+    assert!(ZSTD_DDict_dictContent(ddict).is_empty());
+    assert_eq!(ZSTD_DDict_dictSize(ddict), 0);
+    assert_eq!(ZSTD_decompressBegin_usingDDict(&mut dctx, ddict), 0);
+    assert_eq!(ZSTD_decompress_usingDDict(&mut dctx, &mut dst, &frame, ddict), 4);
+    assert_eq!(&dst, b"TEST");
+    dst = [0; 4];
+    assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, ddict), 0);
+    let (mut inPos, mut outPos) = (0, 0);
+    assert_eq!(ZSTD_decompressStream(&mut dctx, &mut dst, &mut outPos, &frame, &mut inPos), 0);
+    assert_eq!(inPos, frame.len());
+    assert_eq!(outPos, dst.len());
+    assert_eq!(&dst, b"TEST");
+}
+
+/// S70 (upstream `fa7136c49`, fuzzer.c `test_decoderPointerBoundaries`,
+/// library-level half): empty DDicts (by copy or by reference, heap or
+/// static) have no content and decode frames; nonempty raw dictionaries
+/// keep their content; a frame of empty blocks decodes into an empty
+/// output with the bufferless API and with a stable empty output buffer.
+/// The history pointers of an empty DDict are checked by `zstd_ddict.rs`
+/// `S70_empty_ddict_has_no_history`, the bitstream and Huffman boundaries
+/// by the `S70_*` tests in `bitstream.rs` and `huf_decompress.rs`. The
+/// pointer identity of by-reference DDicts is not checked: the port copies
+/// (GH #2).
+#[test]
+fn S70_decoder_pointer_boundaries() {
+    let emptyFrame: [u8; 10] = [0x28, 0xB5, 0x2F, 0xFD, 0, 0, 3, 0, 0, b'A'];
+    let input = [0xA5u8; 16];
+    let auto = ZSTD_dictContentType_e::ZSTD_dct_auto;
+    for method in [ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef] {
+        // Upstream passes NULL or a real buffer with size 0.
+        for dict in [&[][..], &input[..0]] {
+            let ddict = ZSTD_createDDict_advanced(dict, method, auto).unwrap();
+            check_empty_ddict(&ddict);
+            let workspaceSize = ZSTD_estimateDDictSize(0, method);
+            let mut storage = Vec::new();
+            let workspace = aligned_workspace(&mut storage, workspaceSize);
+            let staticDDict = ZSTD_initStaticDDict(workspace, dict, method, auto).unwrap();
+            check_empty_ddict(staticDDict);
+        }
+        // Nonempty raw dictionaries keep their content.
+        let input = [0x5Au8; 16];
+        let raw = ZSTD_dictContentType_e::ZSTD_dct_rawContent;
+        let ddict = ZSTD_createDDict_advanced(&input, method, raw).unwrap();
+        assert_eq!(ZSTD_DDict_dictSize(&ddict), input.len());
+        assert_eq!(ZSTD_DDict_dictContent(&ddict), &input);
+    }
+
+    let mut dctx = ZSTD_createDCtx();
+    assert_eq!(ZSTD_decompressBegin(&mut dctx), 0);
+    let mut pos = 0;
+    while ZSTD_nextSrcSizeToDecompress(&dctx) != 0 {
+        let next = ZSTD_nextSrcSizeToDecompress(&dctx);
+        assert!(next <= emptyFrame.len() - pos);
+        assert_eq!(ZSTD_decompressContinue(&mut dctx, &mut [], &emptyFrame[pos..pos + next]), 0);
+        pos += next;
+    }
+    assert_eq!(pos, emptyFrame.len());
+    let reset = ZSTD_DResetDirective::ZSTD_reset_session_and_parameters;
+    assert_eq!(ZSTD_DCtx_reset(&mut dctx, reset), 0);
+    assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_stableOutBuffer, 1), 0);
+    // One empty output buffer for both calls (upstream's `{ NULL, 0, 0 }`):
+    // a stable output buffer must not move.
+    let mut out: [u8; 0] = [];
+    let mut outPos = 0;
+    let mut inPos = 0;
+    let r = ZSTD_decompressStream(&mut dctx, &mut out, &mut outPos, &emptyFrame[..6], &mut inPos);
+    assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+    let mut inPos = 0;
+    let r = ZSTD_decompressStream(&mut dctx, &mut out, &mut outPos, &emptyFrame[6..], &mut inPos);
+    assert_eq!(r, 0);
+    assert_eq!(outPos, 0);
+}

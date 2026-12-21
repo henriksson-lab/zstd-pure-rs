@@ -7277,7 +7277,10 @@ pub fn ZSTD_insertBlock(dctx: &mut ZSTD_DCtx, block: &[u8]) -> usize {
     ZSTD_blockHistory_checkContinuity(dctx, block, block.len());
     // Upstream keeps a pointer to `block`; keep a copy.
     dctx.historyBuffer.extend_from_slice(block);
-    dctx.previousDstEnd = Some(block.as_ptr() as usize + block.len());
+    // An empty insertion must not replace the current history endpoint.
+    if !block.is_empty() {
+        dctx.previousDstEnd = Some(block.as_ptr() as usize + block.len());
+    }
     block.len()
 }
 
@@ -7353,7 +7356,10 @@ pub fn ZSTD_decompressBlock(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8]) ->
             return ERROR(ErrorCode::MemoryAllocation);
         }
         dctx.historyBuffer.extend_from_slice(&dst[..decoded]);
-        dctx.previousDstEnd = Some(dst.as_ptr() as usize + decoded);
+        // No output means no new history.
+        if decoded != 0 {
+            dctx.previousDstEnd = Some(dst.as_ptr() as usize + decoded);
+        }
     }
     decoded
 }
@@ -8011,7 +8017,8 @@ pub fn ZSTD_decompressionMargin(src: &[u8]) -> usize {
 
 /// Port of `ZSTD_decompressBound`. Walks every frame in `src`,
 /// summing the per-frame `decompressedBound`. Returns
-/// `ZSTD_CONTENTSIZE_ERROR` on any parse error.
+/// `ZSTD_CONTENTSIZE_ERROR` on any parse error, or when the bound exceeds
+/// the largest returnable value, `ZSTD_CONTENTSIZE_ERROR - 1`.
 pub fn ZSTD_decompressBound(src: &[u8]) -> u64 {
     use crate::common::error::ERR_isError;
     let mut bound: u64 = 0;
@@ -8021,8 +8028,15 @@ pub fn ZSTD_decompressBound(src: &[u8]) -> u64 {
         if ERR_isError(info.compressedSize) || info.decompressedBound == ZSTD_CONTENTSIZE_ERROR {
             return ZSTD_CONTENTSIZE_ERROR;
         }
+        // Invariant: bound < ZSTD_CONTENTSIZE_ERROR, so this subtraction
+        // cannot underflow. Keep the sum below both reserved values, which
+        // also prevents unsigned overflow.
+        if info.decompressedBound >= ZSTD_CONTENTSIZE_ERROR - bound {
+            return ZSTD_CONTENTSIZE_ERROR;
+        }
+        debug_assert!(cursor.len() >= info.compressedSize);
         cursor = &cursor[info.compressedSize..];
-        bound = bound.saturating_add(info.decompressedBound);
+        bound += info.decompressedBound;
     }
     bound
 }
@@ -8291,8 +8305,13 @@ pub fn ZSTD_decompressBegin_usingDDict(
 ) -> usize {
     use crate::common::error::ERR_isError;
     let dict = crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(ddict);
-    let dictEnd = (dict.as_ptr() as usize).wrapping_add(dict.len());
-    dctx.ddictIsCold = (dctx.dictEnd != Some(dictEnd)) as i32;
+    // An empty DDict has NULL content (`None`, see `ZSTD_copyDDictParameters`).
+    let dictEnd = if dict.is_empty() {
+        None
+    } else {
+        Some(dict.as_ptr() as usize + dict.len())
+    };
+    dctx.ddictIsCold = (dctx.dictEnd != dictEnd) as i32;
     let rc = ZSTD_decompressBegin(dctx);
     if ERR_isError(rc) {
         return rc;
@@ -8483,7 +8502,10 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
                 dctx.expected = 0;
                 return ERROR(ErrorCode::MemoryAllocation);
             }
-            dctx.previousDstEnd = Some(dst.as_ptr() as usize + rSize);
+            // No output means no new history.
+            if rSize != 0 {
+                dctx.previousDstEnd = Some(dst.as_ptr() as usize + rSize);
+            }
             dctx.decodedSize = dctx.decodedSize.wrapping_add(rSize as u64);
             if dctx.validateChecksum != 0 && rSize > 0 {
                 XXH64_update(&mut dctx.xxhState, &dst[..rSize]);
@@ -8694,8 +8716,10 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
     unsafe {
         dctx.historyBuffer.set_len(old_len + rSize);
     }
-    dctx.previousDstEnd =
-        Some(unsafe { dctx.historyBuffer.as_ptr().add(old_len + rSize) } as usize);
+    // No output means no new history (as `ZSTD_decompressContinue`).
+    if rSize != 0 {
+        dctx.previousDstEnd = Some(dctx.historyBuffer.as_ptr() as usize + old_len + rSize);
+    }
     dctx.decodedSize = dctx.decodedSize.wrapping_add(rSize as u64);
     if dctx.validateChecksum != 0 && rSize > 0 {
         XXH64_update(
@@ -8818,7 +8842,10 @@ pub fn ZSTD_decompressContinue_into_prefix(
         return Err(ERROR(ErrorCode::CorruptionDetected));
     }
 
-    dctx.previousDstEnd = Some(unsafe { dst.as_ptr().add(op_start + rSize) } as usize);
+    // No output means no new history (as `ZSTD_decompressContinue`).
+    if rSize != 0 {
+        dctx.previousDstEnd = Some(dst.as_ptr() as usize + op_start + rSize);
+    }
     dctx.decodedSize = dctx.decodedSize.wrapping_add(rSize as u64);
     if dctx.validateChecksum != 0 && rSize > 0 {
         XXH64_update(&mut dctx.xxhState, &dst[op_start..op_start + rSize]);
@@ -9449,4 +9476,237 @@ pub fn ZSTD_decompressStream_simpleArgs(
     src_pos: &mut usize,
 ) -> usize {
     ZSTD_decompressStream(dctx, dst, dst_pos, src, src_pos)
+}
+
+#[cfg(test)]
+mod upstream_sync_w7_tests {
+    use super::*;
+    use crate::common::error::ErrorCode;
+    use crate::common::zstd_common::ZSTD_getErrorCode;
+    use crate::decompress::zstd_ddict::{ZSTD_createDDict, ZSTD_DDict};
+
+    type History = (Option<usize>, Option<usize>, Option<usize>, Option<usize>);
+
+    fn history(dctx: &ZSTD_DCtx) -> History {
+        (dctx.prefixStart, dctx.virtualStart, dctx.dictEnd, dctx.previousDstEnd)
+    }
+
+    fn empty_dst<'a>(n: usize, output: &'a mut [u8]) -> &'a mut [u8] {
+        if n == 0 {
+            &mut []
+        } else {
+            &mut output[..0]
+        }
+    }
+
+    /// S60 (upstream `06e948c68`, fuzzer.c `test_decompressZeroByteHistory`,
+    /// `FUZ_checkDCtxHistory`): zero-byte outputs leave the context's history
+    /// pointers unchanged. Before, `previousDstEnd` moved to the empty `dst`
+    /// (the port's copied history still decoded the following match, see
+    /// `tests/upstream_sync.rs` `S60_zero_byte_output_preserves_history`).
+    #[test]
+    fn S60_zero_byte_output_keeps_history_pointers() {
+        let frameHeader: [u8; 6] = [0x28, 0xB5, 0x2F, 0xFD, 0, 0];
+        let emptyBlocks: [&[u8]; 3] = [&[0, 0, 0], &[2, 0, 0, b'A'], &[0x14, 0, 0, 0, 0]];
+        let literalsBlock: [u8; 6] = [0x20, b'w', b'x', b'y', b'z', 0];
+        let dictionary = b"0123456789abcdef";
+        let ddict = ZSTD_createDDict(dictionary).unwrap();
+        let mut output = [0u8; 64];
+        let mut decodedPrefix = [0u8; 64];
+        let mut dctx = ZSTD_createDCtx();
+        // 0: none, 1: dictionary, 2: DDict, 3: inserted prefix, 4: decoded prefix.
+        let begin = |dctx: &mut ZSTD_DCtx, kind: usize, ddict: &ZSTD_DDict| {
+            let rc = match kind {
+                1 => ZSTD_decompressBegin_usingDict(dctx, dictionary),
+                2 => ZSTD_decompressBegin_usingDDict(dctx, ddict),
+                _ => ZSTD_decompressBegin(dctx),
+            };
+            assert_eq!(rc, 0);
+        };
+        for kind in 0..3 {
+            for emptyBlock in emptyBlocks {
+                let prefix = [&frameHeader[..], emptyBlock].concat();
+                for emptyDstNb in 0..2 {
+                    begin(&mut dctx, kind, &ddict);
+                    let before = history(&dctx);
+                    let mut pos = 0;
+                    while pos < prefix.len() {
+                        let next = ZSTD_nextSrcSizeToDecompress(&dctx);
+                        let dst = empty_dst(emptyDstNb, &mut output);
+                        assert_eq!(ZSTD_decompressContinue(&mut dctx, dst, &prefix[pos..pos + next]), 0);
+                        pos += next;
+                    }
+                    assert_eq!(history(&dctx), before, "kind {kind} block {emptyBlock:?}");
+                }
+            }
+        }
+        for kind in 0..5 {
+            for emptyInsertion in [true, false] {
+                for emptyDstNb in 0..2 {
+                    begin(&mut dctx, kind, &ddict);
+                    if kind == 3 {
+                        assert_eq!(ZSTD_insertBlock(&mut dctx, b"wxyz"), 4);
+                    }
+                    if kind == 4 {
+                        assert_eq!(ZSTD_decompressBlock(&mut dctx, &mut decodedPrefix, &literalsBlock), 4);
+                    }
+                    let before = history(&dctx);
+                    let dst = empty_dst(emptyDstNb, &mut output);
+                    if emptyInsertion {
+                        assert_eq!(ZSTD_insertBlock(&mut dctx, dst), 0);
+                    } else {
+                        assert_eq!(ZSTD_decompressBlock(&mut dctx, dst, &[0, 0]), 0);
+                    }
+                    assert_eq!(history(&dctx), before, "kind {kind} insertion {emptyInsertion}");
+                }
+            }
+        }
+    }
+
+    /// Upstream `FUZ_writeHuffmanLiteralBlock`: a compressed block with
+    /// Huffman literals and no sequences. An empty table header selects
+    /// repeat mode, otherwise the block installs a new table.
+    fn write_huffman_literal_block(
+        block: &mut [u8],
+        literals: &[u8],
+        ctable: &[crate::compress::huf_compress::HUF_CElt],
+        tableHeader: &[u8],
+        fourStreams: bool,
+    ) -> usize {
+        use crate::compress::huf_compress::{HUF_compress1X_usingCTable, HUF_compress4X_usingCTable};
+        let th = tableHeader.len();
+        block[3..3 + th].copy_from_slice(tableHeader);
+        let end = block.len() - 1;
+        let hufSize = if fourStreams {
+            HUF_compress4X_usingCTable(&mut block[3 + th..end], literals, ctable, 0)
+        } else {
+            HUF_compress1X_usingCTable(&mut block[3 + th..end], literals, ctable, 0)
+        };
+        assert!(!crate::common::error::ERR_isError(hufSize) && hufSize != 0);
+        let cLiteralSize = th + hufSize;
+        assert!(literals.len() < 1024 && cLiteralSize < 1024);
+        // set_compressed = 2, set_repeat = 3.
+        let encType: u32 = if th != 0 { 2 } else { 3 };
+        let header = encType
+            | ((fourStreams as u32) << 2)
+            | ((literals.len() as u32) << 4)
+            | ((cLiteralSize as u32) << 14);
+        block[..3].copy_from_slice(&header.to_le_bytes()[..3]);
+        block[3 + cLiteralSize] = 0; // no sequences
+        4 + cLiteralSize
+    }
+
+    /// S66 (upstream `b20b5bc60`, fuzzer.c `test_decompressHuffmanTable`):
+    /// compressed literals must come with a Huffman table. Upstream's
+    /// forced-X2 build called the generic single-stream helper, which takes
+    /// a 1-byte or `litSize`-byte stream as RLE or raw data without building
+    /// a table. The port has no forced-X2 build and always calls
+    /// `HUF_decompress1X1_DCtx_wksp`, so these cases are upstream's default
+    /// build controls: rejected, with and without a DDict, and a frame with
+    /// a repeat block after the malformed one stops there. Valid one- and
+    /// four-stream tables still install reusable state.
+    #[test]
+    fn S66_compressed_literals_require_a_huffman_table() {
+        use crate::compress::huf_compress::{
+            HUF_buildCTable_wksp, HUF_writeCTable_wksp, HUF_CElt, HUF_CTABLEBOUND, HUF_CTABLE_SIZE_ST,
+            HUF_CTABLE_WORKSPACE_SIZE_U32, HUF_WORKSPACE_SIZE,
+        };
+        use crate::decompress::huf_decompress::{
+            HUF_decompress1X_DCtx_wksp, HUF_DECOMPRESS_WORKSPACE_SIZE_U32, HUF_DTABLE_SIZE_U32,
+            HUF_TABLELOG_MAX,
+        };
+
+        let literals: Vec<u8> = (0..32u8).map(|i| i & 1).collect();
+        let counts = [16u32, 16];
+        let mut ctable = vec![0 as HUF_CElt; HUF_CTABLE_SIZE_ST(255)];
+        let mut buildWksp = vec![0u32; HUF_CTABLE_WORKSPACE_SIZE_U32];
+        let tableLog = HUF_buildCTable_wksp(&mut ctable, &counts, 1, 11, &mut buildWksp);
+        assert!(!crate::common::error::ERR_isError(tableLog));
+        let mut tableHeader = [0u8; HUF_CTABLEBOUND];
+        let mut writeWksp = vec![0u8; HUF_WORKSPACE_SIZE];
+        let tableHeaderSize =
+            HUF_writeCTable_wksp(&mut tableHeader, &ctable, 1, tableLog as u32, &mut writeWksp);
+        assert!(!crate::common::error::ERR_isError(tableHeaderSize) && tableHeaderSize != 0);
+        let tableHeader = &tableHeader[..tableHeaderSize];
+
+        // A formatted dictionary with this Huffman table, minimal FSE tables
+        // (tableLog 5, normalized count 32 for symbol 0), repcodes of 4, and
+        // 16 bytes of content.
+        let mut dictionary = Vec::new();
+        dictionary.extend_from_slice(&ZSTD_MAGIC_DICTIONARY.to_le_bytes());
+        dictionary.extend_from_slice(&1u32.to_le_bytes());
+        dictionary.extend_from_slice(tableHeader);
+        for _ in 0..3 {
+            dictionary.extend_from_slice(&0x03F0u16.to_le_bytes());
+        }
+        for _ in 0..3 {
+            dictionary.extend_from_slice(&4u32.to_le_bytes());
+        }
+        dictionary.extend_from_slice(&[0; 16]);
+        let ddict = ZSTD_createDDict(&dictionary).unwrap();
+        let mut dctx = ZSTD_createDCtx();
+        let mut output = [0u8; 128];
+        let corruption = ErrorCode::CorruptionDetected;
+
+        let mut repeatBlock = [0u8; 128];
+        let repeatSize = write_huffman_literal_block(&mut repeatBlock, &literals, &ctable, &[], false);
+        for cLiteralSize in [1usize, 16] {
+            // The generic HUF decoder's RLE and raw shortcuts, neither a valid
+            // compressed-literals Huffman table.
+            let blockSize = 4 + cLiteralSize;
+            let mut block = [0u8; 128];
+            let header = 2u32 | (16 << 4) | ((cLiteralSize as u32) << 14);
+            block[..3].copy_from_slice(&header.to_le_bytes()[..3]);
+            block[3..3 + cLiteralSize].fill(b'A');
+            block[3 + cLiteralSize] = 0;
+            for withDict in [false, true] {
+                let rc = if withDict {
+                    ZSTD_decompressBegin_usingDDict(&mut dctx, &ddict)
+                } else {
+                    ZSTD_decompressBegin(&mut dctx)
+                };
+                assert_eq!(rc, 0);
+                let r = ZSTD_decompressBlock(&mut dctx, &mut output, &block[..blockSize]);
+                assert_eq!(ZSTD_getErrorCode(r), corruption, "cLiteralSize {cLiteralSize} dict {withDict}");
+            }
+
+            // The two-block frame stops at the malformed block.
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&ZSTD_MAGICNUMBER.to_le_bytes());
+            frame.extend_from_slice(&[0, 0]);
+            frame.extend_from_slice(&(((blockSize as u32) << 3) | (2 << 1)).to_le_bytes()[..3]);
+            frame.extend_from_slice(&block[..blockSize]);
+            frame.extend_from_slice(&(((repeatSize as u32) << 3) | (2 << 1) | 1).to_le_bytes()[..3]);
+            frame.extend_from_slice(&repeatBlock[..repeatSize]);
+            let r = ZSTD_decompressDCtx(&mut dctx, &mut output, &frame);
+            assert_eq!(ZSTD_getErrorCode(r), corruption, "frame, cLiteralSize {cLiteralSize}");
+        }
+
+        // Valid one- and four-stream tables install reusable state, also
+        // after the errors above, and a DDict's table serves repeat blocks.
+        for fourStreams in [false, true] {
+            let mut block = [0u8; 128];
+            let blockSize = write_huffman_literal_block(&mut block, &literals, &ctable, tableHeader, fourStreams);
+            let repeatSize = write_huffman_literal_block(&mut repeatBlock, &literals, &ctable, &[], fourStreams);
+            assert_eq!(ZSTD_decompressBegin(&mut dctx), 0);
+            assert_eq!(ZSTD_decompressBlock(&mut dctx, &mut output, &block[..blockSize]), literals.len());
+            assert_eq!(&output[..32], &literals[..]);
+            assert_eq!(ZSTD_decompressBlock(&mut dctx, &mut output, &repeatBlock[..repeatSize]), literals.len());
+            assert_eq!(&output[..32], &literals[..]);
+            assert_eq!(ZSTD_decompressBegin_usingDDict(&mut dctx, &ddict), 0);
+            assert_eq!(ZSTD_decompressBlock(&mut dctx, &mut output, &repeatBlock[..repeatSize]), literals.len());
+            assert_eq!(&output[..32], &literals[..]);
+        }
+
+        // The generic HUF API still promises its raw/RLE shortcuts.
+        let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
+        dtable[0] = HUF_TABLELOG_MAX * 0x01_00_00_01;
+        let mut workspace = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
+        let r = HUF_decompress1X_DCtx_wksp(&mut dtable, &mut output[..32], b"A", &mut workspace, 0);
+        assert_eq!(r, 32);
+        assert!(output[..32].iter().all(|&b| b == b'A'));
+        let r = HUF_decompress1X_DCtx_wksp(&mut dtable, &mut output[..32], &literals, &mut workspace, 0);
+        assert_eq!(r, 32);
+        assert_eq!(&output[..32], &literals[..]);
+    }
 }

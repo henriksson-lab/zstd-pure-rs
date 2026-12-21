@@ -114,7 +114,8 @@ pub fn ZSTD_DCtx_get_bmi2(dctx: &ZSTD_DCtx) -> i32 {
 /// it with index-based inputs so callers stay in safe Rust.
 #[inline]
 pub fn ZSTD_totalHistorySize(curIdx: usize, virtualStartIdx: usize) -> usize {
-    curIdx - virtualStartIdx
+    // `ZSTD_wrappedPtrDiff`: the virtual history can start before the prefix.
+    curIdx.wrapping_sub(virtualStartIdx)
 }
 
 /// Port of `ZSTD_maxShortOffset` (`zstd_decompress_block.c:2147`).

@@ -395,12 +395,17 @@ pub fn ZSTD_copyDDictParameters(
     dctx.dictID = ddict.dictID;
     dctx.stream_dict.clear();
     dctx.stream_dict.extend_from_slice(content);
-    let dict_start = ddict.dictBuffer.as_ptr() as usize;
-    let dict_end = dict_start.wrapping_add(ddict.dictBuffer.len());
-    dctx.prefixStart = Some(dict_start);
-    dctx.virtualStart = Some(dict_start);
-    dctx.dictEnd = Some(dict_end);
-    dctx.previousDstEnd = Some(dict_end);
+    // An empty DDict has NULL content (upstream `ZSTD_initDDict_internal`),
+    // which the port's addresses model as `None`.
+    let dict_start = if ddict.dictBuffer.is_empty() {
+        None
+    } else {
+        Some(ddict.dictBuffer.as_ptr() as usize)
+    };
+    dctx.prefixStart = dict_start;
+    dctx.virtualStart = dict_start;
+    dctx.dictEnd = dict_start.map(|start| start + ddict.dictBuffer.len());
+    dctx.previousDstEnd = dctx.dictEnd;
     match (ddict.entropyPresent != 0, ddict.entropy.as_deref()) {
         (true, Some(entropy)) => {
             dctx.litEntropy = 1;
@@ -792,6 +797,39 @@ mod tests {
             0,
         );
         assert!(weak.upgrade().is_none());
+    }
+
+    /// S70 (upstream `fa7136c49`, fuzzer.c `FUZ_checkEmptyDDict`): an empty
+    /// DDict, by copy or by reference, has NULL content (`None` here), so
+    /// starting a frame with it leaves no history, and it is not "cold" for a
+    /// fresh context (which picks the decoder, as upstream's traces show).
+    #[test]
+    fn S70_empty_ddict_has_no_history() {
+        use crate::decompress::zstd_decompress::{
+            ZSTD_createDCtx, ZSTD_decompressBegin_usingDDict, ZSTD_initStaticDDict,
+        };
+        let input = [0xA5u8; 16];
+        for method in [ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef] {
+            for dict in [&[][..], &input[..0]] {
+                let auto = ZSTD_dictContentType_e::ZSTD_dct_auto;
+                let heap = ZSTD_createDDict_advanced(dict, method, auto).unwrap();
+                let size = ZSTD_estimateDDictSize(0, method);
+                let mut storage = vec![0u8; size + 64];
+                let off = storage.as_ptr().align_offset(64);
+                let workspace = &mut storage[off..off + size];
+                let staticDDict = ZSTD_initStaticDDict(workspace, dict, method, auto).unwrap();
+                for ddict in [&*heap, &*staticDDict] {
+                    assert!(ZSTD_DDict_dictContent(ddict).is_empty());
+                    let mut dctx = ZSTD_createDCtx();
+                    assert_eq!(ZSTD_decompressBegin_usingDDict(&mut dctx, ddict), 0);
+                    assert_eq!(dctx.ddictIsCold, 0);
+                    assert!(dctx.prefixStart.is_none() && dctx.virtualStart.is_none());
+                    assert!(dctx.dictEnd.is_none() && dctx.previousDstEnd.is_none());
+                    assert_eq!(ZSTD_copyDDictParameters(&mut dctx, ddict), 0);
+                    assert!(dctx.dictEnd.is_none() && dctx.previousDstEnd.is_none());
+                }
+            }
+        }
     }
 
     /// S15 (upstream `81c441487`): `ZSTD_DCtx_refDDict(dctx, NULL)` and a

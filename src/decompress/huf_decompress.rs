@@ -173,7 +173,13 @@ fn HUF_initRemainingDStream_fromFast<'a>(
     if args.op[stream] > segmentEnd {
         return ERROR(ErrorCode::CorruptionDetected);
     }
-    if args.ip[stream] < args.iend[stream].saturating_sub(8) {
+    // The MSB is the next bit to read, so ip[] may be up to 8 bytes before
+    // iend[] when the stream is fully consumed. Compare distances rather than
+    // forming iend[0] - 8, which can be before the compressed input.
+    // No loaded word may precede ilowest.
+    if args.ip[stream] < args.ilowest
+        || (args.ip[stream] < args.iend[stream] && args.iend[stream] - args.ip[stream] > 8)
+    {
         return ERROR(ErrorCode::CorruptionDetected);
     }
 
@@ -664,9 +670,11 @@ pub fn HUF_decodeStreamX2(
         if dtLog <= 11 && crate::common::mem::MEM_64bits() != 0 {
             // Up to 10 bytes at a time (5 X2 decode steps, each writing
             // 1 or 2 bytes). Margin guard leaves 10 bytes of tail.
+            // For an 8-byte output, pEnd - 9 would precede the buffer.
+            let pLimit = if pEnd - p >= 10 { pEnd - 9 } else { p };
             loop {
                 let reload = BIT_reloadDStream(bitD);
-                if reload != BIT_DStream_unfinished || !(pEnd > 9 && p < pEnd - 9) {
+                if reload != BIT_DStream_unfinished || p >= pLimit {
                     break;
                 }
                 p += HUF_decodeSymbolX2(dst, p, bitD, dtable, dtLog) as usize;
@@ -744,9 +752,11 @@ unsafe fn HUF_decodeStreamX2_bmi2(
 
     if pEnd.saturating_sub(p) >= container_bytes {
         if dtLog <= 11 {
+            // For an 8-byte output, pEnd - 9 would precede the buffer.
+            let pLimit = if pEnd - p >= 10 { pEnd - 9 } else { p };
             loop {
                 let reload = BIT_reloadDStream(bitD);
-                if reload != BIT_DStream_unfinished || !(pEnd > 9 && p < pEnd - 9) {
+                if reload != BIT_DStream_unfinished || p >= pLimit {
                     break;
                 }
                 p += HUF_decodeSymbolX2_bmi2(dst, p, bitD, dtable, dtLog) as usize;
@@ -3174,5 +3184,63 @@ mod tests {
         assert_eq!(ranks[1], 0);
         assert_eq!(ranks[2], 0);
         assert_eq!(ranks[3], 0);
+    }
+
+    /// S70 (upstream `fa7136c49`, fuzzer.c `FUZ_checkHufBoundaries`): X1 and
+    /// X2 tables for a two-symbol code decode single streams of 1..=17
+    /// symbols (the X2 stream decoder's `pEnd - 9` limit for short outputs)
+    /// and four streams of at least eight bytes each (the fast loop's
+    /// `HUF_initRemainingDStream` check), with the fast loop and without.
+    #[test]
+    fn S70_huf_streams_at_minimum_sizes() {
+        use crate::common::zstd_internal::ZSTD_cpuSupportsBmi2;
+        use crate::compress::huf_compress::{
+            HUF_compress1X_usingCTable, HUF_compress4X_usingCTable, HUF_readCTable, HUF_CElt,
+            HUF_CTABLE_SIZE_ST,
+        };
+        let header = [128u8, 0x10];
+        let mut ctable = vec![0 as HUF_CElt; HUF_CTABLE_SIZE_ST(HUF_SYMBOLVALUE_MAX)];
+        let mut maxSymbolValue = HUF_SYMBOLVALUE_MAX;
+        let mut hasZeroWeights = 0;
+        assert_eq!(HUF_readCTable(&mut ctable, &mut maxSymbolValue, &header, &mut hasZeroWeights), 2);
+        let mut workspace = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
+        let src: Vec<u8> = (0..512u32).map(|i| (i & 1) as u8).collect();
+        let bmi2 = if ZSTD_cpuSupportsBmi2() != 0 { HUF_flags_bmi2 } else { 0 };
+        for x2 in [false, true] {
+            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
+            // HUF_CREATE_STATIC_DTABLEX1 / X2 with HUF_TABLELOG_MAX.
+            dtable[0] = if x2 { HUF_TABLELOG_MAX } else { HUF_TABLELOG_MAX - 1 } * 0x01_00_00_01;
+            let r = if x2 {
+                HUF_readDTableX2_wksp(&mut dtable, &header, &mut workspace, 0)
+            } else {
+                HUF_readDTableX1_wksp(&mut dtable, &header, &mut workspace, 0)
+            };
+            assert_eq!(r, header.len());
+            let mut compressed = [0u8; 1024];
+            let mut decoded = [0u8; 512];
+            for i in 1..=17 {
+                let cSize = HUF_compress1X_usingCTable(&mut compressed, &src[..i], &ctable, 0);
+                assert!(!crate::common::error::ERR_isError(cSize) && cSize != 0);
+                let r = if bmi2 != 0 {
+                    HUF_decompress1X_usingDTable::<true>(&mut decoded[..i], &compressed[..cSize], &dtable)
+                } else {
+                    HUF_decompress1X_usingDTable::<false>(&mut decoded[..i], &compressed[..cSize], &dtable)
+                };
+                assert_eq!(r, i, "x2 {x2}: {}", crate::common::error::ERR_getErrorName(r));
+                assert_eq!(&decoded[..i], &src[..i]);
+            }
+            let cSize = HUF_compress4X_usingCTable(&mut compressed, &src, &ctable, 0);
+            assert!(!crate::common::error::ERR_isError(cSize) && cSize != 0);
+            for flags in [0, HUF_flags_disableAsm, HUF_flags_disableFast] {
+                decoded.fill(0);
+                let r = if x2 {
+                    HUF_decompress4X2_usingDTable_internal(&mut decoded, &compressed[..cSize], &dtable, bmi2 | flags)
+                } else {
+                    HUF_decompress4X1_usingDTable_internal(&mut decoded, &compressed[..cSize], &dtable, bmi2 | flags)
+                };
+                assert_eq!(r, src.len(), "x2 {x2} flags {flags}");
+                assert_eq!(&decoded[..], &src[..]);
+            }
+        }
     }
 }

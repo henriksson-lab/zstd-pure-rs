@@ -109,8 +109,8 @@ fn mt_first_job_with_cdict_keeps_force_max_window() {
     use ZSTD_cParameter::*;
     let Some(src) = source_corpus() else { return };
     let dict = &src[..32768];
-    // Upstream at `f2347f44d` (upstream sync W6; the corpus is upstream source).
-    for (level, want) in [(1, (159876, 0x246b98677149b2b5)), (3, (149503, 0x5f2a2936cb436c78))] {
+    // Upstream at `fa7136c49` (upstream sync W7; the corpus is upstream source).
+    for (level, want) in [(1, (160096, 0x4e90602d8d29de54)), (3, (149715, 0xd836a2dda9c59dab))] {
         let mut c = ZSTD_createCCtx().unwrap();
         ZSTD_CCtx_setParameter(&mut c, ZSTD_c_compressionLevel, level);
         ZSTD_CCtx_setParameter(&mut c, ZSTD_c_nbWorkers, 2);

@@ -182,9 +182,6 @@ memory, the copies make Rust's output differ (it stays decodable):
   - `ZSTD_DECOMPRESSION_MARGIN` with a zero block size (upstream's macro
     divides by zero) or a margin that overflows (`ParameterOutOfBound` /
     `SrcSizeWrong`).
-- `ZSTD_decompressBound` saturates at `u64::MAX` when the per-frame bounds
-  overflow (upstream's sum wraps, e.g. to 0 for two frames declaring
-  2^63 bytes each).
 - `ZSTD_d_format` no longer resets `expected` (upstream only stores the
   format); a stream sets it per frame, as upstream's
   `ZSTD_decompressBegin` does.

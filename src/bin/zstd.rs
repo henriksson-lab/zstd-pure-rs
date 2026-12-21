@@ -1988,13 +1988,36 @@ fn open_src_file(
         displaylevel!(1, "zstd: {} is not a regular file -- ignored \n", src.display());
         return None;
     }
-    match File::open(src) {
-        Ok(file) => Some((Box::new(file), Some(meta))),
+    let file = match File::open(src) {
+        Ok(file) => file,
         Err(err) => {
             displaylevel!(1, "zstd: {}: {} \n", src.display(), strerror(&err));
-            None
+            return None;
         }
+    };
+    let opened_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            displaylevel!(
+                1,
+                "zstd: can't stat open file {} : {} -- ignored \n",
+                src.display(),
+                strerror(&err)
+            );
+            return None;
+        }
+    };
+    // The pathname may have been replaced since the stat above. Never read
+    // a different file or copy the old file's permissions to its output.
+    // (`UTIL_isSameFileStat` compares names on Windows, so the check always
+    // passes there.)
+    if cfg!(unix) && !metadata_is_same_file(&meta, &opened_meta) {
+        displaylevel!(1, "zstd: {} changed while opening -- ignored\n", src.display());
+        return None;
     }
+    // Use the opened file's metadata even when its identity is unchanged.
+    // In particular, its permissions may have changed before the open.
+    Some((Box::new(file), Some(opened_meta)))
 }
 
 /// `FIO_openDstFile`. `None` means the file was not opened (message

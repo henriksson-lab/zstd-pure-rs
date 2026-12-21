@@ -395,9 +395,9 @@ pub fn BIT_reloadDStream(bitD: &mut BIT_DStream_t) -> u32 {
         }
         return BIT_DStream_completed;
     }
-    // start < ptr < limitPtr: cautious update. Use a subtract-vs-cap
-    // compare rather than an unsigned `ptr - nbBytes` (which would
-    // underflow in Rust when nbBytes > ptr - start).
+    // start < ptr < limitPtr: cautious update. Compare nbBytes against
+    // the distance to start rather than forming `ptr - nbBytes` (upstream
+    // since `fa7136c49`; an unsigned `ptr - nbBytes` would underflow).
     let mut nbBytes = (bitD.bitsConsumed >> 3) as usize;
     let mut result = BIT_DStream_unfinished;
     if nbBytes > bitD.ptr - bitD.start {
@@ -731,5 +731,30 @@ mod tests {
         assert_eq!(d.ptr, 32 - CONTAINER_BYTES);
         // bitsConsumed: last byte = 0x81 → highbit = 7 → consumed = 8-7 = 1.
         assert_eq!(d.bitsConsumed, 1);
+    }
+
+    /// S70 (upstream `fa7136c49`, fuzzer.c `test_decoderPointerBoundaries`):
+    /// the cautious update near `start` consumes at most the distance to
+    /// `start` and reports `endOfBuffer` when more bytes were consumed.
+    #[test]
+    fn S70_reload_near_start_is_bounded_by_the_distance() {
+        let input = [0xA5u8; 2 * CONTAINER_BYTES];
+        for distance in 1..CONTAINER_BYTES {
+            for nbBytes in 0..=CONTAINER_BYTES as u32 {
+                let mut bit = BIT_DStream_t::default();
+                assert!(!crate::common::error::ERR_isError(BIT_initDStream(&mut bit, &input, input.len())));
+                bit.ptr = bit.start + distance;
+                bit.bitsConsumed = nbBytes * 8;
+                let consumed = distance.min(nbBytes as usize);
+                let expected = if nbBytes as usize > distance {
+                    BIT_DStream_endOfBuffer
+                } else {
+                    BIT_DStream_unfinished
+                };
+                assert_eq!(BIT_reloadDStream(&mut bit), expected);
+                assert_eq!(bit.ptr, bit.start + distance - consumed);
+                assert_eq!(bit.bitsConsumed, (nbBytes - consumed as u32) * 8);
+            }
+        }
     }
 }

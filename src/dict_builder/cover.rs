@@ -761,7 +761,7 @@ pub fn COVER_dictSelectionFree(selection: COVER_dictSelection_t) {
 pub fn COVER_selectDict(
     customDictContent: &[u8],
     dictBufferCapacity: usize,
-    mut dictContentSize: usize,
+    dictContentSize: usize,
     samplesBuffer: &[u8],
     samplesSizes: &[usize],
     nbFinalizeSamples: u32,
@@ -777,7 +777,10 @@ pub fn COVER_selectDict(
     let _ = totalCompressedSize; // overwritten below
     let largestDict;
     let largestCompressed;
-    let origContentSize = dictContentSize;
+    let mut candidateContentSize;
+    let mut candidateDict;
+    // C: customDictContentEnd = customDictContent + dictContentSize
+    let customDictContentEnd = dictContentSize;
     let (mut largestDictbuffer, mut candidateDictBuffer) = match (
         super::training_vec(dictBufferCapacity, 0u8),
         super::training_vec(dictBufferCapacity, 0u8),
@@ -789,7 +792,7 @@ pub fn COVER_selectDict(
 
     /* Initial dictionary size and compressed size */
     largestDictbuffer[..dictContentSize].copy_from_slice(&customDictContent[..dictContentSize]);
-    dictContentSize = ZDICT_finalizeDictionary(
+    largestDict = ZDICT_finalizeDictionary(
         &mut largestDictbuffer,
         dictBufferCapacity,
         customDictContent,
@@ -799,8 +802,8 @@ pub fn COVER_selectDict(
         nbFinalizeSamples,
         params.zParams,
     );
-    if ERR_isError(dictContentSize) {
-        return COVER_dictSelectionError(dictContentSize);
+    if ERR_isError(largestDict) {
+        return COVER_dictSelectionError(largestDict);
     }
 
     totalCompressedSize = COVER_checkTotalCompressedSize(
@@ -810,40 +813,35 @@ pub fn COVER_selectDict(
         offsets,
         nbCheckSamples,
         nbSamples,
-        &largestDictbuffer[..dictContentSize],
+        &largestDictbuffer[..largestDict],
     );
     if ERR_isError(totalCompressedSize) {
         return COVER_dictSelectionError(totalCompressedSize);
     }
 
     if params.shrinkDict == 0 {
-        return setDictSelection(largestDictbuffer, dictContentSize, totalCompressedSize);
+        return setDictSelection(largestDictbuffer, largestDict, totalCompressedSize);
     }
 
-    largestDict = dictContentSize;
     largestCompressed = totalCompressedSize;
-    dictContentSize = ZDICT_DICTSIZE_MIN;
+    candidateContentSize = ZDICT_DICTSIZE_MIN;
 
-    /* Largest dict is initially at least ZDICT_DICTSIZE_MIN */
-    while dictContentSize < largestDict {
+    while candidateContentSize < dictContentSize {
         candidateDictBuffer[..largestDict].copy_from_slice(&largestDictbuffer[..largestDict]);
-        // C: customDictContentEnd - dictContentSize == last `content_size` bytes
-        // of the content. Clamp to the available content to avoid the C
-        // underflow read when content_size > origContentSize (shrink edge).
-        let content_size = core::cmp::min(dictContentSize, origContentSize);
-        let content = &customDictContent[origContentSize - content_size..origContentSize];
-        dictContentSize = ZDICT_finalizeDictionary(
+        // C: customDictContentEnd - candidateContentSize, the last
+        // `candidateContentSize` bytes of the content.
+        candidateDict = ZDICT_finalizeDictionary(
             &mut candidateDictBuffer,
             dictBufferCapacity,
-            content,
-            content_size,
+            &customDictContent[customDictContentEnd - candidateContentSize..customDictContentEnd],
+            candidateContentSize,
             samplesBuffer,
             samplesSizes,
             nbFinalizeSamples,
             params.zParams,
         );
-        if ERR_isError(dictContentSize) {
-            return COVER_dictSelectionError(dictContentSize);
+        if ERR_isError(candidateDict) {
+            return COVER_dictSelectionError(candidateDict);
         }
 
         totalCompressedSize = COVER_checkTotalCompressedSize(
@@ -853,20 +851,19 @@ pub fn COVER_selectDict(
             offsets,
             nbCheckSamples,
             nbSamples,
-            &candidateDictBuffer[..dictContentSize],
+            &candidateDictBuffer[..candidateDict],
         );
         if ERR_isError(totalCompressedSize) {
             return COVER_dictSelectionError(totalCompressedSize);
         }
 
         if (totalCompressedSize as f64) <= (largestCompressed as f64) * regressionTolerance {
-            return setDictSelection(candidateDictBuffer, dictContentSize, totalCompressedSize);
+            return setDictSelection(candidateDictBuffer, candidateDict, totalCompressedSize);
         }
-        dictContentSize *= 2;
+        candidateContentSize *= 2;
     }
-    dictContentSize = largestDict;
     totalCompressedSize = largestCompressed;
-    setDictSelection(largestDictbuffer, dictContentSize, totalCompressedSize)
+    setDictSelection(largestDictbuffer, largestDict, totalCompressedSize)
 }
 
 /// Port of `ZDICT_trainFromBuffer_cover`. Single-threaded COVER training
@@ -1144,4 +1141,70 @@ pub fn ZDICT_optimizeTrainFromBuffer_cover(
     dictBuffer[..dictSize].copy_from_slice(&best.dict[..dictSize]);
     COVER_best_destroy(&mut best);
     dictSize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::error::ERR_isError;
+    use crate::dict_builder::zdict::{ZDICT_finalizeDictionary, ZDICT_DICTSIZE_MIN};
+
+    /// S34 (upstream `52dac33ba`, fuzzer.c "COVER_selectDict shrinkDict with
+    /// content < ZDICT_DICTSIZE_MIN", issue #4750): the shrink loop tries
+    /// suffixes of the content, starting at `ZDICT_DICTSIZE_MIN`. With
+    /// smaller content no suffix fits, so the full dictionary is returned.
+    /// (Upstream bounded the loop by the finalized size and read before the
+    /// content; the port clamped the candidate to the content instead.)
+    #[test]
+    fn S34_selectDict_shrink_with_content_below_dictsize_min() {
+        let sampleUnitSize = 8 << 10;
+        let nbSelectSamples = 8usize;
+        let mut x = 12345u32;
+        let samples: Vec<u8> = (0..sampleUnitSize * nbSelectSamples)
+            .map(|i| {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                if (x >> 16) % 4 == 0 { b"abcdefgh"[(x >> 20) as usize % 8] } else { (i / 64) as u8 }
+            })
+            .collect();
+        let samplesSizes = vec![sampleUnitSize; nbSelectSamples];
+        let offsets: Vec<usize> = (0..nbSelectSamples).map(|u| u * sampleUnitSize).collect();
+        let contentSize = ZDICT_DICTSIZE_MIN - 16;
+        let content = samples[..contentSize].to_vec();
+        let selectCapacity = 4 << 10;
+        let coverParams = ZDICT_cover_params_t {
+            splitPoint: 1.0,
+            shrinkDict: 1,
+            shrinkDictMaxRegression: 100000, // accept any candidate
+            ..Default::default()
+        };
+        let mut expected = vec![0u8; selectCapacity];
+        let expectedSize = ZDICT_finalizeDictionary(
+            &mut expected,
+            selectCapacity,
+            &content,
+            contentSize,
+            &samples,
+            &samplesSizes,
+            nbSelectSamples as u32,
+            coverParams.zParams,
+        );
+        assert!(!ERR_isError(expectedSize));
+        let selection = COVER_selectDict(
+            &content,
+            selectCapacity,
+            contentSize,
+            &samples,
+            &samplesSizes,
+            nbSelectSamples as u32,
+            nbSelectSamples,
+            nbSelectSamples,
+            coverParams,
+            &offsets,
+            0,
+        );
+        assert_eq!(COVER_dictSelectionIsError(&selection), 0);
+        assert_eq!(selection.dictSize, expectedSize);
+        assert_eq!(selection.dictContent[..expectedSize], expected[..expectedSize]);
+        COVER_dictSelectionFree(selection);
+    }
 }

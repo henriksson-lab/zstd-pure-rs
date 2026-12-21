@@ -167,10 +167,8 @@ memory, the copies make Rust's output differ (it stays decodable):
     block (`ExternalSequencesInvalid`);
   - invalid cParams in the size estimates and `ZSTD_compressBegin_advanced`
     (`ParameterOutOfBound`);
-  - size estimates whose sum overflows `size_t` (upstream wraps):
-    `ZSTD_estimateDDictSize` with a dictionary size near `SIZE_MAX`
-    (`SrcSizeWrong`), and on 32-bit targets the CCtx, CDict and LDM table
-    estimates (`MemoryAllocation`);
+  - on 32-bit targets, CCtx and LDM table size estimates whose sum
+    overflows `size_t` (upstream wraps; `MemoryAllocation`);
   - on 32-bit targets, external sequences whose length sums overflow
     `size_t` (`ExternalSequencesInvalid`; upstream wraps and can then read
     past the source);
@@ -275,10 +273,6 @@ memory, the copies make Rust's output differ (it stays decodable):
     `dstCapacity` below the frame header size: upstream ignores the
     frame-header error and advances its output pointer by the error code;
     Rust returns `dstSize_tooSmall`.
-  - `ZSTD_compressSequencesAndLiterals` with a block whose sequences cover
-    more than the 128 KiB block maximum: upstream emits a frame it cannot
-    decode itself (`dstSize_tooSmall`); Rust returns
-    `externalSequences_invalid`.
 - Upstream reads uninitialized memory when an accepted dictionary's
   match-length (or literal-length / offset) table does not cover every
   symbol and the optimal parser seeds its prices from the dictionary

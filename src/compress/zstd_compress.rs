@@ -51,7 +51,8 @@ pub struct ZSTD_blockSplitCtx {
     pub secondHalfSeqStore: SeqStore_t,
     pub currSeqStore: SeqStore_t,
     pub nextSeqStore: SeqStore_t,
-    pub partitions: [u32; ZSTD_MAX_NB_BLOCK_SPLITS],
+    /// Splits, followed by the end of the block.
+    pub partitions: [u32; ZSTD_MAX_NB_BLOCK_SPLITS + 1],
     pub entropyMetadata: ZSTD_entropyCTablesMetadata_t,
     pub entropyScratch: ZSTD_entropyScratch,
 }
@@ -71,7 +72,7 @@ impl ZSTD_blockSplitCtx {
             secondHalfSeqStore: mk()?,
             currSeqStore: mk()?,
             nextSeqStore: mk()?,
-            partitions: [0; ZSTD_MAX_NB_BLOCK_SPLITS],
+            partitions: [0; ZSTD_MAX_NB_BLOCK_SPLITS + 1],
             entropyMetadata: ZSTD_entropyCTablesMetadata_t::default(),
             entropyScratch: ZSTD_entropyScratch::try_new()?,
         })
@@ -1415,15 +1416,18 @@ pub(crate) fn ZSTD_initLocalDict(cctx: &mut ZSTD_CCtx) -> usize {
     }
     debug_assert!(cctx.cdict.is_none());
     debug_assert!(cctx.prefixDict.dict.is_empty());
-    let Some(cdict) = ZSTD_createCDict_advanced2(
+    let mut cdictPtr = None;
+    let rc = ZSTD_createCDict_advanced2_internal(
+        &mut cdictPtr,
         &cctx.localDict.dictBuffer,
         ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
         cctx.localDict.dictContentType,
         &cctx.requestedParams,
-    ) else {
-        return ERROR(ErrorCode::MemoryAllocation);
-    };
-    let cdict = *cdict;
+    );
+    if ERR_isError(rc) {
+        return rc;
+    }
+    let cdict = *cdictPtr.unwrap();
     cctx.localDict.cdict = Some(cdict.clone());
     cctx.cdict = Some(cdict);
     0
@@ -1847,6 +1851,21 @@ pub fn ZSTD_invalidateRepCodes(cctx: &mut ZSTD_CCtx) {
         .is_some_and(|ms| crate::compress::match_state::ZSTD_window_hasExtDict(&ms.window)));
 }
 
+/// Port of `ZSTD_checkDictionaryRepCodes` (`zstd_compress.c:2375`).
+/// Checks against the addressable content, which may be smaller than the
+/// full dictionary when only a suffix is loaded.
+fn ZSTD_checkDictionaryRepCodes(
+    rep: &[u32; crate::compress::seq_store::ZSTD_REP_NUM],
+    dictContentSize: usize,
+) -> usize {
+    for &r in rep.iter() {
+        if r == 0 || r as usize > dictContentSize {
+            return ERROR(ErrorCode::DictionaryCorrupted);
+        }
+    }
+    0
+}
+
 /// Port of `ZSTD_resetCCtx_byAttachingCDict` (`zstd_compress.c:2349`).
 pub fn ZSTD_resetCCtx_byAttachingCDict(
     cctx: &mut ZSTD_CCtx,
@@ -1894,6 +1913,12 @@ pub fn ZSTD_resetCCtx_byAttachingCDict(
         let cdictEnd = cdict.matchState.window.nextSrc;
         let cdictLen = cdictEnd.wrapping_sub(cdict.matchState.window.dictLimit);
         if cdictLen != 0 {
+            // Enforce the dictMatchState block compressors' repcode bounds
+            // before allowing them to search this dictionary.
+            let rc = ZSTD_checkDictionaryRepCodes(&cdict.rep, cdictLen as usize);
+            if ERR_isError(rc) {
+                return rc;
+            }
             let ms = cctx.ms.as_mut().unwrap();
             ms.dictMatchState = Some(cdict.matchState.clone());
             // prep working match state so dict matches never have negative
@@ -2228,6 +2253,18 @@ pub(crate) fn ZSTD_loadZstdDictionary(
             dtlm,
             tfp,
         );
+        if ERR_isError(rc) {
+            return rc;
+        }
+    }
+    if tfp == crate::compress::zstd_fast::ZSTD_tableFillPurpose_e::ZSTD_tfp_forCDict {
+        // The matchfinder may retain only a suffix of a large dictionary.
+        // In particular, short-cache CDicts retain at most (1 << 24) - 2
+        // bytes. Recheck the repcodes against the actual window so that
+        // dictMatchState searches cannot underflow their match indices.
+        debug_assert!(ms.window.nextSrc >= ms.window.lowLimit);
+        let loadedDictSize = ms.window.nextSrc.wrapping_sub(ms.window.lowLimit);
+        let rc = ZSTD_checkDictionaryRepCodes(rep, loadedDictSize as usize);
         if ERR_isError(rc) {
             return rc;
         }
@@ -5147,10 +5184,11 @@ pub fn ZSTD_loadCEntropy(
     entropy.fse.offcode_repeatMode =
         ZSTD_dictNCountRepeat(&offcodeNCount, offcodeMaxValue, offcodeMax.min(MaxOff));
 
-    // All repcodes must be nonzero and within dict content.
-    for r in rep.iter() {
-        if *r == 0 || *r as usize > dictContentSize {
-            return ERROR(ErrorCode::DictionaryCorrupted);
+    // The format permits nonzero repcodes up to the full content size.
+    {
+        let rc = ZSTD_checkDictionaryRepCodes(rep, dictContentSize);
+        if ERR_isError(rc) {
+            return rc;
         }
     }
 
@@ -7150,17 +7188,22 @@ pub fn ZSTD_freeCDict(_cdict: Option<Box<ZSTD_CDict>>) -> usize {
     0
 }
 
-/// Port of `ZSTD_createCDict_advanced2` (`zstd_compress.c:5684`). Full
-/// variant: accepts explicit load method, content type, and an
-/// originating `ZSTD_CCtx_params` whose `enableDedicatedDictSearch`
-/// flag picks between plain and DDSS cParams.
-pub fn ZSTD_createCDict_advanced2(
+/// Port of `ZSTD_createCDict_advanced2_internal` (`zstd_compress.c:5737`).
+/// Preserves initialization errors for internal callers. The public
+/// constructors retain their pointer-or-NULL API. On failure, `*cdictPtr`
+/// remains `None`. Rust: the custom allocator is `cctxParams.customMem`.
+fn ZSTD_createCDict_advanced2_internal(
+    cdictPtr: &mut Option<Box<ZSTD_CDict>>,
     dict: &[u8],
     dictLoadMethod: crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e,
     dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
     originalCctxParams: &ZSTD_CCtx_params,
-) -> Option<Box<ZSTD_CDict>> {
+) -> usize {
     let mut cctxParams = *originalCctxParams;
+    *cdictPtr = None;
+    if !ZSTD_customMem_validate(cctxParams.customMem) {
+        return ERROR(ErrorCode::ParameterCombinationUnsupported);
+    }
     let mut cParams = if cctxParams.enableDedicatedDictSearch != 0 {
         let mut cp = ZSTD_dedicatedDictSearch_getCParams(cctxParams.compressionLevel, dict.len());
         ZSTD_overrideCParams(&mut cp, &cctxParams.cParams);
@@ -7190,41 +7233,104 @@ pub fn ZSTD_createCDict_advanced2(
     use crate::compress::match_state::ZSTD_resolveRowMatchFinderMode;
     cctxParams.useRowMatchFinder =
         ZSTD_resolveRowMatchFinderMode(cctxParams.useRowMatchFinder, &cParams);
-    let mut cdict = ZSTD_createCDict_advanced_internal(
+    let Some(mut cdict) = ZSTD_createCDict_advanced_internal(
         dict.len(),
         dictLoadMethod,
         cctxParams.cParams,
         cctxParams.useRowMatchFinder,
         cctxParams.enableDedicatedDictSearch,
         cctxParams.customMem,
-    )?;
+    ) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
     // Upstream leaves `compressionLevel` at ZSTD_NO_CLEVEL here ("advanced
     // API usage"), which makes ZSTD_compressBegin_internal use the CDict's
     // tables for any source size.
-    let rc = ZSTD_initCDict_internal(
+    {
+        let err = ZSTD_initCDict_internal(
+            &mut cdict,
+            dict,
+            dictLoadMethod,
+            dictContentType,
+            cctxParams,
+        );
+        if ERR_isError(err) {
+            ZSTD_freeCDict(Some(cdict));
+            return err;
+        }
+    }
+    *cdictPtr = Some(cdict);
+    0
+}
+
+/// Port of `ZSTD_createCDict_advanced2` (`zstd_compress.c:5795`). Full
+/// variant: accepts explicit load method, content type, and an
+/// originating `ZSTD_CCtx_params` whose `enableDedicatedDictSearch`
+/// flag picks between plain and DDSS cParams.
+pub fn ZSTD_createCDict_advanced2(
+    dict: &[u8],
+    dictLoadMethod: crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e,
+    dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
+    originalCctxParams: &ZSTD_CCtx_params,
+) -> Option<Box<ZSTD_CDict>> {
+    let mut cdict = None;
+    let err = ZSTD_createCDict_advanced2_internal(
         &mut cdict,
         dict,
         dictLoadMethod,
         dictContentType,
-        cctxParams,
+        originalCctxParams,
     );
-    if ERR_isError(rc) {
+    if ERR_isError(err) {
         return None;
     }
-    Some(cdict)
+    cdict
+}
+
+/// Port of `ZSTD_estimateCDictSize_internal` (`zstd_compress.c:5598`).
+/// Returns the CDict workspace size, or an error if the dictionary copy
+/// would overflow while rounding or adding the workspace overhead. All
+/// by-copy CDict sizing paths use this calculation. Rust: the sizes are the
+/// port's own (no cwksp redzones), and a sum in the error-code range is an
+/// error too.
+fn ZSTD_estimateCDictSize_internal(
+    dictSize: usize,
+    matchStateSize: usize,
+    dictLoadMethod: crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e,
+) -> usize {
+    use crate::compress::huf_compress::HUF_WORKSPACE_SIZE;
+    use crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e;
+    if ERR_isError(matchStateSize) {
+        return matchStateSize;
+    }
+    let Some(baseSize) = matchStateSize
+        .checked_add(core::mem::size_of::<ZSTD_CDict_s>() + HUF_WORKSPACE_SIZE)
+        .filter(|&size| !ERR_isError(size))
+    else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
+    if dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef {
+        return baseSize;
+    }
+    let Some(alignedDictSize) = dictSize.checked_next_multiple_of(core::mem::size_of::<usize>()) else {
+        return ERROR(ErrorCode::MemoryAllocation); // CDict size overflow
+    };
+    match baseSize.checked_add(alignedDictSize) {
+        Some(size) if !ERR_isError(size) => size,
+        _ => ERROR(ErrorCode::MemoryAllocation), // CDict workspace size overflow
+    }
 }
 
 /// Port of `ZSTD_estimateCDictSize_advanced`. Upstream sums the
 /// workspace needed for the CDict struct, HUF scratch, a sized match
-/// state, and optionally an owned dictionary copy.
+/// state, and optionally an owned dictionary copy. Returns an error code
+/// if `dictSize` is too large.
 pub fn ZSTD_estimateCDictSize_advanced(
     dictSize: usize,
     cParams: crate::compress::match_state::ZSTD_compressionParameters,
     dictLoadMethod: crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e,
 ) -> usize {
-    use crate::compress::huf_compress::HUF_WORKSPACE_SIZE;
     use crate::compress::match_state::ZSTD_resolveRowMatchFinderMode;
-    use crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e;
     // Rust: invalid parameters are an error (upstream asserts).
     let rc = ZSTD_checkCParams(cParams);
     if ERR_isError(rc) {
@@ -7234,23 +7340,13 @@ pub fn ZSTD_estimateCDictSize_advanced(
         crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_auto,
         &cParams,
     );
-    let matchStateSize = ZSTD_sizeof_matchState(&cParams, useRowMatchFinder, true, false);
-    let owned_dict = if dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef {
-        0
-    } else {
-        let Some(alignedSize) = dictSize.checked_next_multiple_of(core::mem::size_of::<usize>()) else {
-            return ERROR(ErrorCode::MemoryAllocation);
-        };
-        alignedSize
-    };
-    if ERR_isError(matchStateSize) {
-        return matchStateSize;
-    }
-    let overhead = core::mem::size_of::<ZSTD_CDict_s>() + HUF_WORKSPACE_SIZE;
-    match matchStateSize.checked_add(overhead).and_then(|size| size.checked_add(owned_dict)) {
-        Some(size) if !ERR_isError(size) => size,
-        _ => ERROR(ErrorCode::MemoryAllocation),
-    }
+    // enableDedicatedDictSearch == 1 ensures that CDict estimation will not
+    // be too small in case we are using DDS with row-hash.
+    ZSTD_estimateCDictSize_internal(
+        dictSize,
+        ZSTD_sizeof_matchState(&cParams, useRowMatchFinder, true, false),
+        dictLoadMethod,
+    )
 }
 
 /// Port of `ZSTD_estimateCDictSize`. Wrapper: picks cParams for
@@ -7854,7 +7950,7 @@ pub fn ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
 
 #[derive(Debug)]
 struct seqStoreSplits<'a> {
-    splitLocations: &'a mut [u32; ZSTD_MAX_NB_BLOCK_SPLITS],
+    splitLocations: &'a mut [u32; ZSTD_MAX_NB_BLOCK_SPLITS + 1],
     idx: usize,
 }
 
@@ -7878,6 +7974,11 @@ fn ZSTD_takeSplitSeqStore(store: &mut SeqStore_t) -> SeqStore_t {
 }
 
 /// Port of `ZSTD_deriveBlockSplitsHelper` (`zstd_compress.c:4218`).
+///
+/// The number of splits is capped by `ZSTD_MAX_NB_BLOCK_SPLITS`. A 128 KiB
+/// block containing many 3-byte matches can have enough sequences for more
+/// splits than this limit allows; the budget is rechecked after the left
+/// recursion and `partitions` keeps one extra slot for the end of the block.
 fn ZSTD_deriveBlockSplitsHelper(
     splits: &mut seqStoreSplits<'_>,
     startIdx: usize,
@@ -7927,6 +8028,9 @@ fn ZSTD_deriveBlockSplitsHelper(
     }
     if estimatedFirstHalfSize + estimatedSecondHalfSize < estimatedOriginalSize {
         ZSTD_deriveBlockSplitsHelper(splits, startIdx, midIdx, zc, origSeqStore);
+        if splits.idx >= ZSTD_MAX_NB_BLOCK_SPLITS {
+            return;
+        }
         splits.splitLocations[splits.idx] = midIdx as u32;
         splits.idx += 1;
         ZSTD_deriveBlockSplitsHelper(splits, midIdx, endIdx, zc, origSeqStore);
@@ -7935,7 +8039,7 @@ fn ZSTD_deriveBlockSplitsHelper(
 
 /// Port of `ZSTD_deriveBlockSplits` (`zstd_compress.c:4264`).
 pub fn ZSTD_deriveBlockSplits(zc: &mut ZSTD_CCtx, nbSeq: u32) -> usize {
-    let mut partitions = [0u32; ZSTD_MAX_NB_BLOCK_SPLITS];
+    let mut partitions = [0u32; ZSTD_MAX_NB_BLOCK_SPLITS + 1];
     if nbSeq <= 4 {
         return 0;
     }
@@ -7953,6 +8057,7 @@ pub fn ZSTD_deriveBlockSplits(zc: &mut ZSTD_CCtx, nbSeq: u32) -> usize {
             idx: 0,
         };
         ZSTD_deriveBlockSplitsHelper(&mut splits, 0, nbSeq as usize, zc, &origSeqStore);
+        debug_assert!(splits.idx <= ZSTD_MAX_NB_BLOCK_SPLITS);
         splits.splitLocations[splits.idx] = nbSeq;
         splits.idx
     };
@@ -8085,7 +8190,7 @@ pub fn ZSTD_compressBlock_splitBlock_internal(
         .blockSplitCtx
         .as_ref()
         .map(|ctx| ctx.partitions)
-        .unwrap_or([0; ZSTD_MAX_NB_BLOCK_SPLITS]);
+        .unwrap_or([0; ZSTD_MAX_NB_BLOCK_SPLITS + 1]);
     let mut dRep = Repcodes_t { rep: zc.prev_rep };
     let mut cRep = Repcodes_t { rep: zc.prev_rep };
 
@@ -11553,7 +11658,18 @@ pub fn ZSTD_initStaticCDict<'a>(
 
     // Size check follows the caller's load method, as upstream; storage
     // below always copies (the dictionary outlives the `dict` borrow).
-    let neededSize = ZSTD_estimateCDictSize_advanced(dict.len(), params.cParams, dictLoadMethod);
+    // enableDedicatedDictSearch == 1 ensures the match state is not too
+    // small in case this CDict will be used for DDS + row hash.
+    let matchStateSize = ZSTD_sizeof_matchState(
+        &params.cParams,
+        ZSTD_resolveRowMatchFinderMode(
+            crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_auto,
+            &params.cParams,
+        ),
+        true,
+        false,
+    );
+    let neededSize = ZSTD_estimateCDictSize_internal(dict.len(), matchStateSize, dictLoadMethod);
     if ERR_isError(neededSize) || workspace.len() < neededSize {
         return None;
     }
@@ -11779,7 +11895,7 @@ fn ZSTD_compressSequencesAndLiterals_internal(
     literals: &[u8],
     srcSize: usize,
 ) -> usize {
-    let mut remaining = Some(srcSize);
+    let mut remaining = srcSize;
     let mut cSize = 0usize;
     let mut op = 0usize;
     let mut seqs = inSeqs;
@@ -11808,6 +11924,9 @@ fn ZSTD_compressSequencesAndLiterals_internal(
         if block.litSize > lits.len() {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
+        if block.blockSize > cctx.blockSizeMax {
+            return ERROR(ErrorCode::ExternalSequencesInvalid);
+        }
         let block_literals = &lits[..block.litSize];
         let Some(seqStore) = ZSTD_getOrCreateSeqStore(&mut cctx.seqStore) else {
             return ERROR(ErrorCode::MemoryAllocation);
@@ -11821,11 +11940,7 @@ fn ZSTD_compressSequencesAndLiterals_internal(
         }
         seqs = &seqs[block.nbSequences..];
         lits = &lits[block_literals.len()..];
-        // Preserve the precedence of errors reported while encoding a block.
-        // An impossible frame total stays invalid through the final check.
-        remaining = remaining
-            .filter(|_| block.blockSize <= ZSTD_BLOCKSIZE_MAX)
-            .and_then(|size| size.checked_sub(block.blockSize));
+        remaining = remaining.wrapping_sub(block.blockSize);
 
         if dst.len() - op < ZSTD_blockHeaderSize {
             return ERROR(ErrorCode::DstSizeTooSmall);
@@ -11885,7 +12000,10 @@ fn ZSTD_compressSequencesAndLiterals_internal(
         }
     }
 
-    if !lits.is_empty() || remaining != Some(0) {
+    if !lits.is_empty() {
+        return ERROR(ErrorCode::ExternalSequencesInvalid);
+    }
+    if remaining != 0 {
         return ERROR(ErrorCode::ExternalSequencesInvalid);
     }
     cSize
@@ -11894,9 +12012,11 @@ fn ZSTD_compressSequencesAndLiterals_internal(
 /// Port of `ZSTD_compressSequencesAndLiterals` (`zstd_compress.c:8112`).
 /// Compresses an externally-prepared `(inSeqs, literals)` pair into a
 /// complete zstd frame. Requires explicit block delimiters and disables
-/// sequence validation; rejects with an error otherwise. The literals
-/// capacity must cover `literals.len()`, matching the upstream C API
-/// check.
+/// sequence validation; rejects with an error otherwise. `litCapacity`
+/// must be at least 8 bytes larger than `literals.len()`, matching the
+/// upstream C API check. Each block must regenerate at most
+/// `ZSTD_BLOCKSIZE_MAX` bytes (less with a smaller window or
+/// `ZSTD_c_maxBlockSize`); a larger block generates an error.
 pub fn ZSTD_compressSequencesAndLiterals(
     cctx: &mut ZSTD_CCtx,
     dst: &mut [u8],
@@ -11908,7 +12028,9 @@ pub fn ZSTD_compressSequencesAndLiterals(
     let mut op = 0usize;
     let mut cSize = 0usize;
 
-    if litCapacity < literals.len() {
+    // Upstream reads up to 8 bytes past the literals (wildcopy); the Rust
+    // port reads only `literals`, but keeps upstream's capacity contract.
+    if litCapacity < literals.len() || litCapacity - literals.len() < 8 {
         return ERROR(ErrorCode::WorkSpaceTooSmall);
     }
     let rc = ZSTD_CCtx_init_compressStream2(cctx, ZSTD_EndDirective::ZSTD_e_end, decompressedSize);
@@ -12076,7 +12198,7 @@ mod local_streaming_static_tests {
     }
 
     #[test]
-    fn compress_sequences_and_literals_accepts_exact_literal_capacity_check() {
+    fn compress_sequences_and_literals_requires_literal_capacity_margin() {
         let mut cctx = ZSTD_CCtx::default();
         cctx.requestedParams.blockDelimiters =
             ZSTD_SequenceFormat_e::ZSTD_sf_explicitBlockDelimiters;
@@ -12097,7 +12219,16 @@ mod local_streaming_static_tests {
             literals.len(),
             literals.len(),
         );
+        assert_eq!(rc, ERROR(ErrorCode::WorkSpaceTooSmall));
 
+        let rc = ZSTD_compressSequencesAndLiterals(
+            &mut cctx,
+            &mut dst,
+            &seqs,
+            literals,
+            literals.len() + 8,
+            literals.len(),
+        );
         assert_ne!(rc, ERROR(ErrorCode::WorkSpaceTooSmall));
     }
 
@@ -12112,13 +12243,15 @@ mod local_streaming_static_tests {
         }];
         let literals = b"xx";
         let mut dst = vec![0u8; 128];
+        // The 2-byte block passes the block-size check (upstream S26), but
+        // its compressed form does not fit.
+        cctx.blockSizeMax = 2;
 
         let rc =
             ZSTD_compressSequencesAndLiterals_internal(&mut cctx, &mut dst, &seqs, literals, 1);
 
         // As upstream: the block total is compared with srcSize only after
-        // the blocks; here the block fails first (a default context has
-        // blockSizeMax 0).
+        // the blocks; here the block fails first.
         assert_eq!(rc, ERROR(ErrorCode::CannotProduceUncompressedBlock));
     }
 

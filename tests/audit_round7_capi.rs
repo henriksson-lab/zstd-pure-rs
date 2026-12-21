@@ -42,10 +42,12 @@ fn stable_input_can_flush_and_end_after_consuming_full_blocks() {
     assert_eq!(decoded, src);
 }
 
-/// `ZSTD_compressSequencesAndLiterals` with sequences covering more than
+/// `ZSTD_compressSequencesAndLiterals` with sequences that do not cover
 /// `decompressedSize`: upstream lets `remaining` wrap and reports the
 /// mismatch only after the blocks are written, so a block error (dst too
-/// small, uncompressible block) comes first.
+/// small, uncompressible block) comes first. Since upstream S26, a block
+/// larger than the block size the pledged size allows (here 22 bytes) is
+/// rejected before it is compressed.
 #[test]
 fn sequences_and_literals_oversized_block_reports_block_error_first() {
     let lits = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
@@ -55,10 +57,11 @@ fn sequences_and_literals_oversized_block_reports_block_error_first() {
     ];
     // (dstCapacity, decompressedSize, upstream result)
     let cases = [
-        (18, 22, err(ErrorCode::DstSizeTooSmall)),
+        (18, 22, err(ErrorCode::ExternalSequencesInvalid)),
         (18, 26, err(ErrorCode::DstSizeTooSmall)),
-        (42, 22, err(ErrorCode::DstSizeTooSmall)),
-        (50, 22, err(ErrorCode::CannotProduceUncompressedBlock)),
+        (42, 22, err(ErrorCode::ExternalSequencesInvalid)),
+        (50, 22, err(ErrorCode::ExternalSequencesInvalid)),
+        (42, 24, err(ErrorCode::DstSizeTooSmall)),
         (58, 24, err(ErrorCode::CannotProduceUncompressedBlock)),
         (58, 26, err(ErrorCode::ExternalSequencesInvalid)),
     ];

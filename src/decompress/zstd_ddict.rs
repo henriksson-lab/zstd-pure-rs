@@ -179,22 +179,21 @@ pub fn ZSTD_getDictID_fromDict(dict: &[u8]) -> u32 {
 /// footprint for a given dict size and load method. `ZSTD_dlm_byRef`
 /// saves the dict-copy bytes since the DDict would only reference
 /// the caller's buffer — v0.1 always copies, but the estimate
-/// honors the choice. Returns `SrcSizeWrong` if the estimate is too large.
+/// honors the choice. Returns `memory_allocation` if `dictSize` is too
+/// large (upstream S31).
 pub fn ZSTD_estimateDDictSize(dictSize: usize, dictLoadMethod: ZSTD_dictLoadMethod_e) -> usize {
-    use crate::decompress::zstd_decompress_block::ENTROPY_TABLE_BYTES;
-    let copied = if dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef {
-        0
-    } else {
-        dictSize
-    };
     use crate::common::error::{ERR_isError, ErrorCode, ERROR};
-
-    let overhead = core::mem::size_of::<ZSTD_DDict_s>()
+    use crate::decompress::zstd_decompress_block::ENTROPY_TABLE_BYTES;
+    let baseSize = core::mem::size_of::<ZSTD_DDict_s>()
         + core::mem::size_of::<ZSTD_DDictEntropy>()
         + ENTROPY_TABLE_BYTES;
-    match overhead.checked_add(copied) {
+    if dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef {
+        return baseSize;
+    }
+    // Rust: a sum in the error-code range is an error too.
+    match baseSize.checked_add(dictSize) {
         Some(size) if !ERR_isError(size) => size,
-        _ => ERROR(ErrorCode::SrcSizeWrong),
+        _ => ERROR(ErrorCode::MemoryAllocation), // DDict size overflow
     }
 }
 

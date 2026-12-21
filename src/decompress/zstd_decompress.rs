@@ -6561,8 +6561,7 @@ pub fn ZSTD_createDCtx_internal(
 ) -> Option<Box<ZSTD_DCtx>> {
     let mut dctx =
         crate::compress::zstd_compress::ZSTD_customAllocBox(ZSTD_DCtx::try_new()?, customMem)?;
-    dctx.customMem = customMem;
-    ZSTD_initDCtx_internal(&mut dctx);
+    ZSTD_initDCtx_internal(&mut dctx, customMem);
     Some(dctx)
 }
 
@@ -6575,7 +6574,12 @@ pub fn ZSTD_createDCtx_internal(
 /// Our Rust port's `ZSTD_DCtx::new()` already initializes every field,
 /// so this helper just calls the reset-parameters path — matching
 /// upstream semantics (fresh DCtx → default params).
-pub fn ZSTD_initDCtx_internal(dctx: &mut ZSTD_DCtx) {
+pub fn ZSTD_initDCtx_internal(
+    dctx: &mut ZSTD_DCtx,
+    customMem: crate::compress::zstd_compress::ZSTD_customMem,
+) {
+    dctx.customMem = customMem;
+    dctx.staticSize = 0;
     dctx.isFrameDecompression = 1;
     ZSTD_clearDict(dctx);
     ZSTD_DCtx_resetParameters(dctx);
@@ -6799,6 +6803,10 @@ pub fn ZSTD_DCtx_loadDictionary_advanced(
     }
     ZSTD_clearDict(dctx);
     if !dict.is_empty() {
+        // A static DCtx can't allocate an internal DDict.
+        if dctx.staticSize != 0 {
+            return ERROR(ErrorCode::MemoryAllocation);
+        }
         // Upstream reports a failed `ZSTD_createDDict_advanced` (including
         // a corrupted dictionary) as `memory_allocation`.
         let Some(ddict) = crate::decompress::zstd_ddict::ZSTD_createDDict_advanced(
@@ -7061,6 +7069,15 @@ pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usi
     // first, so the gate only fires for `reset_parameters` alone.
     if clear_params && !clear_session && !dctx_is_in_init_stage(dctx) {
         return ERROR(ErrorCode::StageWrong);
+    }
+    // A prefix is only used once: if a frame was started, it is abandoned
+    // now, so the prefix must not leak into the next frame. (Upstream does
+    // this at the start of its session reset, which comes first there.)
+    if clear_session
+        && !dctx_is_in_init_stage(dctx)
+        && dctx.dictUses == ZSTD_dictUses_e::ZSTD_use_once
+    {
+        ZSTD_clearDict(dctx);
     }
     if clear_params {
         // Upstream (zstd_decompress.c:1958) routes through
@@ -8062,7 +8079,8 @@ pub fn ZSTD_initStaticDDict<'a>(
     if (workspace.as_mut_ptr() as usize) & (align_of::<ZSTD_DDict>().max(8) - 1) != 0 {
         return None;
     }
-    if workspace.len() < ZSTD_estimateDDictSize(dict.len(), dictLoadMethod) {
+    let neededSpace = ZSTD_estimateDDictSize(dict.len(), dictLoadMethod);
+    if crate::common::error::ERR_isError(neededSpace) || workspace.len() < neededSpace {
         return None;
     }
 

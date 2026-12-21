@@ -634,6 +634,8 @@ pub fn ZSTD_compressBlock_doubleFast_dictMatchState_generic(
     if src.len() - istart < HASH_READ_SIZE {
         return src.len() - istart;
     }
+    // Dictionary repcodes are validated when the CDict is attached.
+    // dictMatchState repCode checks don't handle repCode == 0 disabling.
     debug_assert!(rep[0] <= dictAndPrefixLength);
     debug_assert!(rep[1] <= dictAndPrefixLength);
     debug_assert!(prefixLowestIndex <= endIndex);

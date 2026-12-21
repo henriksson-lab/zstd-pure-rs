@@ -2006,8 +2006,11 @@ pub fn ZSTD_compressBlock_lazy_generic(
         }
     }
     if isDxS {
-        // Upstream only asserts here. Treat the whole block as literals
-        // (its size, not the window view's) rather than walk invalid reps.
+        // Dictionary repcodes are validated when the CDict is attached.
+        // dictMatchState repCode checks don't handle repCode == 0 disabling.
+        // Upstream only asserts here; Rust treats the whole block as
+        // literals (its size, not the window view's) rather than walk
+        // invalid reps.
         debug_assert!(offset_1 <= dictAndPrefixLength && offset_2 <= dictAndPrefixLength);
         if offset_1 > dictAndPrefixLength || offset_2 > dictAndPrefixLength {
             return iend - istart;

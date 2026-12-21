@@ -443,3 +443,466 @@ fn S20_cover_orders_equal_dmers_by_position() {
         assert_eq!(XXH64(&dict[..size], 0), expectedHash, "d={d}");
     }
 }
+
+/// Number of blocks of a single frame, which must end at its last block.
+fn count_blocks(frame: &[u8]) -> usize {
+    let mut header = ZSTD_FrameHeader::default();
+    assert_eq!(ZSTD_getFrameHeader(&mut header, frame), 0);
+    let mut pos = header.headerSize as usize;
+    let mut nbBlocks = 0;
+    loop {
+        assert!(pos + ZSTD_BLOCKHEADERSIZE <= frame.len());
+        let blockHeader = u32::from_le_bytes([frame[pos], frame[pos + 1], frame[pos + 2], 0]);
+        pos += ZSTD_BLOCKHEADERSIZE;
+        pos += if (blockHeader >> 1) & 3 == 1 { 1 } else { (blockHeader >> 3) as usize };
+        assert!(pos <= frame.len());
+        nbBlocks += 1;
+        if blockHeader & 1 != 0 {
+            break;
+        }
+    }
+    assert_eq!(pos, frame.len());
+    nbBlocks
+}
+
+fn FUZ_blockSplitHash(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846ca68b);
+    x ^ (x >> 16)
+}
+
+/// The input is all zeroes, so all these offsets are valid matches. Groups
+/// of 150 sequences have distinct offset-code distributions, making enough
+/// dyadic splits beneficial to exhaust the block splitter's budget.
+fn FUZ_blockSplitSequenceProducer(
+    _state: usize,
+    out: &mut [ZSTD_Sequence],
+    src: &[u8],
+    _dict: &[u8],
+    _compressionLevel: i32,
+    _windowSize: usize,
+) -> usize {
+    assert_eq!(src.len(), 128000);
+    assert!(out.len() >= 38401);
+    for i in 0..38400u32 {
+        let code = 3 + FUZ_blockSplitHash(i / 150) % 10;
+        out[i as usize] = ZSTD_Sequence {
+            offset: (1 << code) + i % 4,
+            litLength: if i == 0 { 12800 } else { 0 },
+            matchLength: 3,
+            rep: 0,
+        };
+    }
+    out[38400] = ZSTD_Sequence { offset: 0, litLength: 0, matchLength: 0, rep: 0 };
+    38401
+}
+
+/// S25 (upstream `974238ca9`, `test_blockSplitLimit`): 38,400 valid
+/// external sequences exhaust the block splitter's budget. The split count
+/// stops at `ZSTD_MAX_NB_BLOCK_SPLITS` (196), so 197 blocks, and the
+/// terminating boundary has its own partition slot (the old code indexed
+/// past the 196-entry array; upstream emitted 200 blocks).
+#[test]
+fn S25_external_sequences_exhaust_the_block_split_budget() {
+    let src = vec![0u8; 128000];
+    let mut dst = vec![0u8; ZSTD_compressBound(src.len())];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, 19)));
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_minMatch, 3)));
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(
+        &mut cctx,
+        ZSTD_cParameter::ZSTD_c_splitAfterSequences,
+        1
+    )));
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_validateSequences, 1)));
+    ZSTD_registerSequenceProducer(&mut cctx, 0, Some(FUZ_blockSplitSequenceProducer));
+    let cSize = ZSTD_compress2(&mut cctx, &mut dst, &src);
+    assert!(!ZSTD_isError(cSize), "{}", ZSTD_getErrorName(cSize));
+    assert_eq!(count_blocks(&dst[..cSize]), 196 + 1);
+    let mut decoded = vec![1u8; src.len()];
+    assert_eq!(ZSTD_decompress(&mut decoded, &dst[..cSize]), src.len());
+    assert!(decoded == src);
+}
+
+/// S26 (upstream `7d777bbfe`, fuzzer.c "ZSTD_compressSequencesAndLiterals :
+/// reject a too large block"): one block of `ZSTD_BLOCKSIZE_MAX + 1` bytes
+/// (16 literals and a match, then the block delimiter).
+#[test]
+fn S26_compressSequencesAndLiterals_rejects_a_too_large_block() {
+    let seqs = [
+        ZSTD_Sequence { offset: 1, litLength: 16, matchLength: (ZSTD_BLOCKSIZE_MAX + 1 - 16) as u32, rep: 0 },
+        ZSTD_Sequence { offset: 0, litLength: 0, matchLength: 0, rep: 0 },
+    ];
+    let lits = RDG_genBuffer(64, 0.5, 0.5, 0);
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_blockDelimiters, 1)));
+    let mut dst = vec![0u8; 1 << 20];
+    let r = ZSTD_compressSequencesAndLiterals(&mut cctx, &mut dst, &seqs, &lits[..16], 64, ZSTD_BLOCKSIZE_MAX + 1);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::ExternalSequencesInvalid);
+}
+
+/// S28 (upstream `61da23ab4`): `litCapacity` must be at least 8 bytes larger
+/// than the literals (upstream's fuzzer.c cases: +7 fails with
+/// `workSpace_tooSmall`, +8 compresses).
+#[test]
+fn S28_compressSequencesAndLiterals_literal_capacity_margin() {
+    let src = RDG_genBuffer(64 << 10, 0.5, 0.5, 3);
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut seqs = vec![ZSTD_Sequence::default(); ZSTD_sequenceBound(src.len())];
+    let nbSeqs = ZSTD_generateSequences(&mut cctx, &mut seqs, &src);
+    assert!(!ZSTD_isError(nbSeqs), "{}", ZSTD_getErrorName(nbSeqs));
+    seqs.truncate(nbSeqs);
+    let mut lits = Vec::new();
+    let mut pos = 0usize;
+    for s in &seqs {
+        lits.extend_from_slice(&src[pos..pos + s.litLength as usize]);
+        pos += (s.litLength + s.matchLength) as usize;
+    }
+    assert_eq!(pos, src.len());
+    let litSize = lits.len();
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_blockDelimiters, 1)));
+    let mut dst = vec![0u8; ZSTD_compressBound(src.len())];
+    let r = ZSTD_compressSequencesAndLiterals(&mut cctx, &mut dst, &seqs, &lits, litSize + 7, src.len());
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::WorkSpaceTooSmall);
+    let r = ZSTD_compressSequencesAndLiterals(&mut cctx, &mut dst, &seqs, &lits, litSize + 8, src.len());
+    assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+    let mut decoded = vec![0u8; src.len()];
+    assert_eq!(ZSTD_decompress(&mut decoded, &dst[..r]), src.len());
+    assert!(decoded == src);
+}
+
+/// `largeDict` with repcode slot `r` set to `rep` and the others at their
+/// start values.
+fn set_dict_repcodes(largeDict: &mut [u8], headerSize: usize, r: usize, rep: u32) {
+    for (u, start) in [1u32, 4, 8].into_iter().enumerate() {
+        let v = if u == r { rep } else { start };
+        largeDict[headerSize - 12 + 4 * u..headerSize - 8 + 4 * u].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// S27 (upstream `719e52875`, `test_largeDictionaryRepcodes`): a formatted
+/// dictionary whose repcode points into content a CDict does not retain
+/// (short-cache fast/dfast CDicts keep the last `(1 << 24) - 2` bytes) is
+/// rejected as `dictionary_corrupted`, by every CDict constructor and by
+/// deferred and streaming local-dictionary loading, while the non-CDict
+/// path still round-trips. Repcodes inside the retained content, and
+/// strategies that retain everything, still work, also attached and
+/// streaming. A subset of upstream's 4 cases x 6 levels x 3 slots
+/// (each dictionary is 10 to 20 MiB).
+#[test]
+fn S27_dictionary_repcodes_beyond_retained_content() {
+    const MB: usize = 1 << 20;
+    let shortCacheMaxDictSize = (1u32 << 24) - 2;
+    let small = dict_with_id(1234);
+    let headerSize = ZDICT_getDictHeaderSize(&small);
+    assert!(!ZSTD_isError(headerSize) && headerSize >= 12);
+    let mut largeDict = small[..headerSize].to_vec();
+    largeDict.extend_from_slice(&RDG_genBuffer(20 * MB, 0.5, 0.0, 0));
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut dctx = ZSTD_createDCtx();
+    let mut compressed = vec![0u8; 8 << 10];
+    let mut decoded = vec![0u8; 4 << 10];
+    // (content size, rep, level, slot)
+    let cases: [(usize, u32, i32, usize); 7] = [
+        (20 * MB, shortCacheMaxDictSize + 1, 1, 0),
+        (20 * MB, (20 * MB - 16) as u32, 3, 1),
+        (20 * MB, shortCacheMaxDictSize + 1, -5, 2),
+        (20 * MB, (20 * MB - 16) as u32, 5, 0),
+        (20 * MB, shortCacheMaxDictSize, 1, 1),
+        (20 * MB, shortCacheMaxDictSize, 2, 2),
+        (10 * MB, (10 * MB - 16) as u32, 4, 0),
+    ];
+    for (contentSize, rep, level, r) in cases {
+        let largeDictSize = headerSize + contentSize;
+        set_dict_repcodes(&mut largeDict, headerSize, r, rep);
+        let dict = &largeDict[..largeDictSize];
+        // Make the large repcode a possible match in the full dictionary.
+        let src = dict[largeDictSize - rep as usize..][..4 << 10].to_vec();
+        let cParams = ZSTD_getCParams(level, ZSTD_CONTENTSIZE_UNKNOWN, largeDictSize);
+        let reject = (cParams.strategy == ZSTD_fast as u32 || cParams.strategy == ZSTD_dfast as u32)
+            && rep > shortCacheMaxDictSize;
+        let ctx = format!("contentSize {contentSize} rep {rep} level {level} slot {r}");
+        let cSize;
+        if reject {
+            assert!(ZSTD_createCDict_byReference(dict, level).is_none(), "{ctx}");
+            assert!(ZSTD_createCDict(dict, level).is_none(), "{ctx}");
+            assert!(ZSTD_createCDict_advanced(
+                dict,
+                ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
+                ZSTD_dictContentType_e::ZSTD_dct_fullDict,
+                cParams,
+            )
+            .is_none());
+            // Local CDict creation is deferred until compression starts.
+            assert_eq!(ZSTD_CCtx_reset(&mut cctx, ZSTD_ResetDirective::ZSTD_reset_session_and_parameters), 0);
+            assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, level)));
+            assert_eq!(ZSTD_CCtx_loadDictionary(&mut cctx, dict), 0);
+            let e = ZSTD_compress2(&mut cctx, &mut compressed, &src);
+            assert_eq!(ZSTD_getErrorCode(e), ErrorCode::DictionaryCorrupted, "{ctx}");
+            assert_eq!(ZSTD_CCtx_reset(&mut cctx, ZSTD_ResetDirective::ZSTD_reset_session_and_parameters), 0);
+            assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, level)));
+            assert_eq!(ZSTD_CCtx_loadDictionary_byReference(&mut cctx, dict), 0);
+            let (mut opos, mut ipos) = (0, 0);
+            let e = ZSTD_compressStream2(
+                &mut cctx, &mut compressed, &mut opos, &src, &mut ipos, ZSTD_EndDirective::ZSTD_e_continue,
+            );
+            assert_eq!(ZSTD_getErrorCode(e), ErrorCode::DictionaryCorrupted, "{ctx}");
+            // The dictionary is format-valid. The non-CDict path retains
+            // all of its content, so it must still round-trip.
+            cSize = ZSTD_compress_usingDict(&mut cctx, &mut compressed, &src, dict, level);
+            assert!(!ZSTD_isError(cSize), "{ctx}: {}", ZSTD_getErrorName(cSize));
+        } else {
+            let cdict = ZSTD_createCDict_byReference(dict, level).expect(&ctx);
+            let n = ZSTD_compress_usingCDict(&mut cctx, &mut compressed, &src, &cdict);
+            assert!(!ZSTD_isError(n), "{ctx}: {}", ZSTD_getErrorName(n));
+            let d = ZSTD_decompress_usingDict(&mut dctx, &mut decoded, &compressed[..n], dict);
+            assert_eq!(d, src.len(), "{ctx}");
+            assert!(decoded == src);
+            // Start with unknown input size to exercise attached streaming.
+            assert_eq!(ZSTD_CCtx_reset(&mut cctx, ZSTD_ResetDirective::ZSTD_reset_session_and_parameters), 0);
+            assert_eq!(ZSTD_CCtx_refCDict(&mut cctx, &cdict), 0);
+            let (mut opos, mut ipos) = (0, 0);
+            let rc = ZSTD_compressStream2(
+                &mut cctx, &mut compressed, &mut opos, &src, &mut ipos, ZSTD_EndDirective::ZSTD_e_continue,
+            );
+            assert!(!ZSTD_isError(rc), "{ctx}: {}", ZSTD_getErrorName(rc));
+            assert_eq!(ipos, src.len());
+            let rc = ZSTD_compressStream2(
+                &mut cctx, &mut compressed, &mut opos, &src, &mut ipos, ZSTD_EndDirective::ZSTD_e_end,
+            );
+            assert_eq!(rc, 0, "{ctx}");
+            cSize = opos;
+        }
+        decoded.fill(0);
+        let d = ZSTD_decompress_usingDict(&mut dctx, &mut decoded, &compressed[..cSize], dict);
+        assert_eq!(d, src.len(), "{ctx}: {}", ZSTD_getErrorName(d));
+        assert!(decoded == src, "{ctx}");
+    }
+}
+
+/// S27 (upstream `719e52875`, `test_dictionaryLoadErrors`): a failed local
+/// CDict initialization reports its own error (here `dictionary_corrupted`
+/// for a header without entropy tables, before: `memory_allocation`), and
+/// the context can retry with a valid dictionary.
+#[test]
+fn S27_local_dictionary_load_errors() {
+    let dict = dict_with_id(77);
+    let src = [0u8; 32];
+    let mut compressed = vec![0u8; ZSTD_compressBound(src.len())];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_compressionLevel, 1)));
+    let mut cdictParams = ZSTD_CCtx_params::default();
+    assert_eq!(ZSTD_CCtxParams_init(&mut cdictParams, 1), 0);
+    assert!(ZSTD_createCDict_advanced2(
+        &dict[..8],
+        ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef,
+        ZSTD_dictContentType_e::ZSTD_dct_fullDict,
+        &cdictParams,
+    )
+    .is_none());
+    assert_eq!(ZSTD_CCtx_loadDictionary_byReference(&mut cctx, &dict[..8]), 0);
+    for _ in 0..2 {
+        let e = ZSTD_compress2(&mut cctx, &mut compressed, &src);
+        assert_eq!(ZSTD_getErrorCode(e), ErrorCode::DictionaryCorrupted);
+    }
+    assert_eq!(ZSTD_CCtx_loadDictionary_byReference(&mut cctx, &dict), 0);
+    let cSize = ZSTD_compress2(&mut cctx, &mut compressed, &src);
+    assert!(!ZSTD_isError(cSize), "{}", ZSTD_getErrorName(cSize));
+    let mut dctx = ZSTD_createDCtx();
+    let mut decoded = [1u8; 32];
+    assert_eq!(ZSTD_decompress_usingDict(&mut dctx, &mut decoded, &compressed[..cSize], &dict), 32);
+    assert_eq!(decoded, src);
+}
+
+/// A byte buffer of `size` bytes starting at a 64-byte boundary.
+fn aligned_workspace(storage: &mut Vec<u8>, size: usize) -> &mut [u8] {
+    storage.clear();
+    storage.resize(size + 64, 0);
+    let off = storage.as_ptr().align_offset(64);
+    &mut storage[off..off + size]
+}
+
+/// S30 (upstream `56cb18011`, invalidDictionaries.c `testCDictSizeOverflow`):
+/// the CDict size estimates return an error for dictionary sizes whose
+/// workspace size overflows, by-reference estimates exclude the dictionary,
+/// and a static CDict fits in the estimated size. Rust's constructors take
+/// slices, so the sizes upstream claims for a short buffer cannot be passed
+/// to them.
+#[test]
+fn S30_cdict_workspace_size_overflow() {
+    let dict = b"a small raw content dictionary\0";
+    let mut cParams = ZSTD_getCParams(1, 0, 0);
+    cParams.windowLog = ZSTD_WINDOWLOG_MIN;
+    cParams.hashLog = ZSTD_HASHLOG_MIN;
+    cParams.chainLog = ZSTD_CHAINLOG_MIN;
+    let byCopy = ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy;
+    let byRef = ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef;
+    let baseSize = ZSTD_estimateCDictSize_advanced(0, cParams, byCopy);
+    assert!(!ZSTD_isError(baseSize));
+    let workspaceSize = ZSTD_estimateCDictSize_advanced(dict.len(), cParams, byCopy);
+    assert!(!ZSTD_isError(workspaceSize));
+    let maxSize = usize::MAX;
+    let ptr = core::mem::size_of::<usize>();
+    for dictSize in [maxSize, maxSize - 1, maxSize - (ptr - 1), maxSize - baseSize / 2] {
+        assert!(ZSTD_isError(ZSTD_estimateCDictSize(dictSize, 1)), "{dictSize}");
+        let e = ZSTD_estimateCDictSize_advanced(dictSize, cParams, byCopy);
+        assert_eq!(ZSTD_getErrorCode(e), ErrorCode::MemoryAllocation, "{dictSize}");
+        assert_eq!(ZSTD_estimateCDictSize_advanced(dictSize, cParams, byRef), baseSize);
+    }
+    let mut storage = Vec::new();
+    for dictSize in [0, 1, ptr - 1, ptr, dict.len()] {
+        let neededSize = ZSTD_estimateCDictSize_advanced(dictSize, cParams, byCopy);
+        assert!(!ZSTD_isError(neededSize));
+        assert!(neededSize <= workspaceSize);
+        assert!(ZSTD_createCDict(&dict[..dictSize], 1).is_some());
+        let ws = aligned_workspace(&mut storage, neededSize);
+        assert!(ZSTD_initStaticCDict(ws, &dict[..dictSize], byCopy, ZSTD_dictContentType_e::ZSTD_dct_auto, cParams).is_some());
+        let ws = aligned_workspace(&mut storage, baseSize);
+        assert!(ZSTD_initStaticCDict(ws, &dict[..dictSize], byRef, ZSTD_dictContentType_e::ZSTD_dct_auto, cParams).is_some());
+    }
+}
+
+/// S31 (upstream `7d4671262`, invalidDictionaries.c `testDDictSizeOverflow`):
+/// the same for the DDict estimate (before: `srcSize_wrong`), whose large
+/// representable values are unchanged, and static DDicts need exactly the
+/// estimated size.
+#[test]
+fn S31_ddict_workspace_size_overflow() {
+    let dict = b"a small raw content dictionary\0";
+    let byCopy = ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy;
+    let byRef = ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef;
+    let auto = ZSTD_dictContentType_e::ZSTD_dct_auto;
+    let maxSize = usize::MAX;
+    let baseSize = ZSTD_estimateDDictSize(0, byCopy);
+    let workspaceSize = ZSTD_estimateDDictSize(dict.len(), byCopy);
+    assert!(!ZSTD_isError(baseSize));
+    assert_eq!(workspaceSize, baseSize + dict.len());
+    for dictSize in [maxSize, maxSize - 1, maxSize - baseSize + 1] {
+        let e = ZSTD_estimateDDictSize(dictSize, byCopy);
+        assert_eq!(ZSTD_getErrorCode(e), ErrorCode::MemoryAllocation, "{dictSize}");
+        assert_eq!(ZSTD_estimateDDictSize(dictSize, byRef), baseSize);
+    }
+    assert_eq!(ZSTD_estimateDDictSize(maxSize - 2 * baseSize, byCopy), maxSize - baseSize);
+    let mut storage = Vec::new();
+    let ptr = core::mem::size_of::<usize>();
+    for dictSize in [0, 1, ptr - 1, ptr, dict.len()] {
+        let d = &dict[..dictSize];
+        let neededSize = ZSTD_estimateDDictSize(dictSize, byCopy);
+        assert_eq!(neededSize, baseSize + dictSize);
+        assert_eq!(ZSTD_estimateDDictSize(dictSize, byRef), baseSize);
+        assert!(ZSTD_initStaticDDict(aligned_workspace(&mut storage, neededSize - 1), d, byCopy, auto).is_none());
+        assert!(ZSTD_initStaticDDict(aligned_workspace(&mut storage, neededSize), d, byCopy, auto).is_some());
+        assert!(ZSTD_initStaticDDict(aligned_workspace(&mut storage, baseSize - 1), d, byRef, auto).is_none());
+        assert!(ZSTD_initStaticDDict(aligned_workspace(&mut storage, baseSize), d, byRef, auto).is_some());
+        let ddict = ZSTD_createDDict(d).unwrap();
+        assert_eq!(ZSTD_sizeof_DDict(Some(&ddict)), neededSize);
+    }
+}
+
+/// S32 (upstream `eb1c85884`, fuzzer.c "static DCtx dictionary
+/// allocation"): a static DCtx or DStream can't create an internal DDict, so
+/// loading a non-empty dictionary or prefix fails with `memory_allocation`
+/// (before: it allocated one). Clearing a dictionary still works, and a
+/// caller-owned static DDict decodes one-shot and streaming.
+#[test]
+fn S32_static_dctx_rejects_internal_ddict() {
+    let dict = b"static DCtx dictionary regression test\0";
+    let byRef = ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef;
+    let byCopy = ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy;
+    let raw = ZSTD_dictContentType_e::ZSTD_dct_rawContent;
+    let auto = ZSTD_dictContentType_e::ZSTD_dct_auto;
+    let dctxSize = ZSTD_estimateDCtxSize();
+    let dstreamSize = ZSTD_estimateDStreamSize(1 << 10);
+    let ddictSize = ZSTD_estimateDDictSize(dict.len(), byRef);
+    let mut ddictStorage = Vec::new();
+    let ddict = ZSTD_initStaticDDict(aligned_workspace(&mut ddictStorage, ddictSize), dict, byRef, raw).unwrap();
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut compressed = vec![0u8; ZSTD_compressBound(dict.len())];
+    let cSize = ZSTD_compress_usingDict(&mut cctx, &mut compressed, dict, dict, 1);
+    assert!(!ZSTD_isError(cSize));
+    let compressed = &compressed[..cSize];
+    let mem = ErrorCode::MemoryAllocation;
+    let mut storage = Vec::new();
+    for fill in [0u8, 0xA5] {
+        for stream in [false, true] {
+            let ws = aligned_workspace(&mut storage, dstreamSize);
+            ws.fill(fill);
+            let dctx = if stream {
+                ZSTD_initStaticDStream(ws).unwrap()
+            } else {
+                ZSTD_initStaticDCtx(&mut ws[..dctxSize]).unwrap()
+            };
+            assert_eq!(ZSTD_getErrorCode(ZSTD_DCtx_loadDictionary(dctx, dict)), mem);
+            assert_eq!(ZSTD_getErrorCode(ZSTD_DCtx_loadDictionary_byReference(dctx, dict)), mem);
+            assert_eq!(ZSTD_getErrorCode(ZSTD_DCtx_loadDictionary_advanced(dctx, dict, byCopy, raw)), mem);
+            assert_eq!(ZSTD_getErrorCode(ZSTD_DCtx_loadDictionary_advanced(dctx, dict, byRef, raw)), mem);
+            assert_eq!(ZSTD_getErrorCode(ZSTD_DCtx_refPrefix(dctx, dict)), mem);
+            assert_eq!(ZSTD_getErrorCode(ZSTD_DCtx_refPrefix_advanced(dctx, dict, auto)), mem);
+            assert_eq!(ZSTD_getErrorCode(ZSTD_initDStream_usingDict(dctx, dict)), mem);
+
+            // Clearing a dictionary does not allocate.
+            assert_eq!(ZSTD_DCtx_loadDictionary(dctx, &[]), 0);
+            assert_eq!(ZSTD_DCtx_loadDictionary_byReference(dctx, &[]), 0);
+            assert_eq!(ZSTD_DCtx_refPrefix(dctx, &[]), 0);
+            assert!(!ZSTD_isError(ZSTD_initDStream_usingDict(dctx, &[])));
+
+            // A caller-owned DDict remains usable without allocation.
+            assert_eq!(ZSTD_DCtx_refDDict(dctx, ddict), 0);
+            let mut decoded = [0u8; 39];
+            assert_eq!(ZSTD_decompressDCtx(dctx, &mut decoded, compressed), dict.len());
+            assert_eq!(&decoded, dict);
+            assert_eq!(ZSTD_DCtx_reset(dctx, ZSTD_DResetDirective::ZSTD_reset_session_and_parameters), 0);
+            if stream {
+                decoded.fill(0);
+                assert!(!ZSTD_isError(ZSTD_initDStream_usingDDict(dctx, ddict)));
+                let (mut opos, mut ipos) = (0, 0);
+                assert_eq!(ZSTD_decompressStream(dctx, &mut decoded, &mut opos, compressed, &mut ipos), 0);
+                assert_eq!(ipos, compressed.len());
+                assert_eq!(opos, dict.len());
+                assert_eq!(&decoded, dict);
+            }
+            assert_eq!(ZSTD_DCtx_reset(dctx, ZSTD_DResetDirective::ZSTD_reset_session_and_parameters), 0);
+        }
+    }
+}
+
+/// S33 (upstream `7c2b35973`, zstreamtest.c, issue #4843): a session reset
+/// after a frame was started drops a single-use prefix that was never
+/// consumed (here: the frame header is rejected), so it does not apply to
+/// the next frame; a reset before any input keeps it.
+#[test]
+fn S33_session_reset_drops_unconsumed_prefix_after_frame_start() {
+    let prefix = RDG_genBuffer(64 << 10, 0.5, 0.5, 7);
+    let src: Vec<u8> = prefix[1000..1000 + (32 << 10)].to_vec();
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    assert_eq!(ZSTD_CCtx_refPrefix(&mut cctx, &prefix), 0);
+    let mut compressed = vec![0u8; ZSTD_compressBound(src.len())];
+    let cSize = ZSTD_compress2(&mut cctx, &mut compressed, &src);
+    assert!(!ZSTD_isError(cSize));
+    let compressed = &compressed[..cSize];
+    let mut decoded = vec![0u8; src.len()];
+    let mut zd = ZSTD_createDCtx();
+    let session = ZSTD_DResetDirective::ZSTD_reset_session_only;
+
+    let badHeader = [0x28u8, 0xB5, 0x2F, 0xFD, 0x08, 0x00]; // reserved bit set
+    assert_eq!(ZSTD_DCtx_refPrefix(&mut zd, &prefix), 0);
+    let (mut opos, mut ipos) = (0, 0);
+    let r = ZSTD_decompressStream(&mut zd, &mut decoded, &mut opos, &badHeader, &mut ipos);
+    assert!(ZSTD_isError(r));
+    assert_eq!(ZSTD_DCtx_reset(&mut zd, session), 0);
+    let (mut opos, mut ipos) = (0, 0);
+    let r = ZSTD_decompressStream(&mut zd, &mut decoded, &mut opos, compressed, &mut ipos);
+    assert!(ZSTD_isError(r), "prefix must be gone");
+    assert_eq!(ZSTD_DCtx_reset(&mut zd, session), 0);
+
+    assert_eq!(ZSTD_DCtx_refPrefix(&mut zd, &prefix), 0);
+    assert_eq!(ZSTD_DCtx_reset(&mut zd, session), 0);
+    let (mut opos, mut ipos) = (0, 0);
+    let r = ZSTD_decompressStream(&mut zd, &mut decoded, &mut opos, compressed, &mut ipos);
+    assert_eq!(r, 0, "{}", ZSTD_getErrorName(r));
+    assert_eq!(opos, src.len());
+    assert!(decoded == src);
+}

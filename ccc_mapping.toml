@@ -1881,6 +1881,11 @@ other = "ZSTD_estimateCDictSize_advanced"
 other_path = "zstd/lib/compress/zstd_compress.c"
 
 [[entries]]
+rust  = "ZSTD_estimateCDictSize_internal"
+other = "ZSTD_estimateCDictSize_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
 rust  = "ZSTD_estimateCStreamSize"
 other = "ZSTD_estimateCStreamSize"
 other_path = "zstd/lib/compress/zstd_compress.c"
@@ -3140,6 +3145,12 @@ other      = "ZSTD_resetCCtx_usingCDict"
 other_path = "zstd/lib/compress/zstd_compress.c"
 
 [[entries]]
+rust       = "ZSTD_checkDictionaryRepCodes"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_checkDictionaryRepCodes"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
 rust       = "ZSTD_resetCCtx_byAttachingCDict"
 rust_path  = "src/compress/zstd_compress.rs"
 other      = "ZSTD_resetCCtx_byAttachingCDict"
@@ -3191,6 +3202,12 @@ other_path = "zstd/lib/compress/zstd_compress.c"
 rust       = "ZSTD_initCDict_internal"
 rust_path  = "src/compress/zstd_compress.rs"
 other      = "ZSTD_initCDict_internal"
+other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust       = "ZSTD_createCDict_advanced2_internal"
+rust_path  = "src/compress/zstd_compress.rs"
+other      = "ZSTD_createCDict_advanced2_internal"
 other_path = "zstd/lib/compress/zstd_compress.c"
 
 [[entries]]

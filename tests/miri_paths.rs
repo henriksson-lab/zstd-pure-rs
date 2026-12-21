@@ -123,7 +123,7 @@ fn miri_sequences_and_literals_then_compress() {
     let lits = vec![b'x'; 1500];
     let seqs = [ZSTD_Sequence { offset: 0, litLength: 1500, matchLength: 0, rep: 0 }];
     let mut dst = vec![0u8; 4096];
-    let r = ZSTD_compressSequencesAndLiterals(&mut cctx, &mut dst, &seqs, &lits, lits.len(), 1500);
+    let r = ZSTD_compressSequencesAndLiterals(&mut cctx, &mut dst, &seqs, &lits, lits.len() + 8, 1500);
     assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
     roundtrip_with(&mut cctx, &data(1500, 6));
 }

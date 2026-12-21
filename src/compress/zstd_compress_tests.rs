@@ -742,7 +742,7 @@ fn compressSequencesAndLiterals_rejects_sub_minmatch_with_validation_disabled() 
 }
 
 #[test]
-fn compressSequencesAndLiterals_exact_literal_capacity_matches_upstream() {
+fn compressSequencesAndLiterals_literal_capacity_margin_matches_upstream() {
     let mut cctx = ZSTD_createCCtx().unwrap();
     cctx.requestedParams.blockDelimiters = ZSTD_SequenceFormat_e::ZSTD_sf_explicitBlockDelimiters;
     let literals = b"literal capacity".to_vec();
@@ -761,9 +761,19 @@ fn compressSequencesAndLiterals_exact_literal_capacity_matches_upstream() {
         literals.len(),
         literals.len(),
     );
-    // Exact litCapacity passes the capacity check. Upstream (verified against
-    // the vendored C library) then rejects this 16-byte, literal-only input
-    // with `cannotProduce_uncompressedBlock`: the block size is capped at the
+    // Since upstream S28, litCapacity must exceed the literals by 8 bytes.
+    assert_eq!(crate::common::error::ERR_getErrorCode(rc), ErrorCode::WorkSpaceTooSmall);
+    let rc = ZSTD_compressSequencesAndLiterals(
+        &mut cctx,
+        &mut dst,
+        &seqs,
+        &literals,
+        literals.len() + 8,
+        literals.len(),
+    );
+    // With the margin, upstream (verified against the vendored C library)
+    // rejects this 16-byte, literal-only input with
+    // `cannotProduce_uncompressedBlock`: the block size is capped at the
     // 16-byte window, and this mode has no source to fall back to raw.
     assert_eq!(
         crate::common::error::ERR_getErrorCode(rc),
@@ -7241,12 +7251,12 @@ fn cctx_load_dictionary_advanced_honors_full_dict_content_type() {
     );
     assert_eq!(rc, 0);
     // Upstream: the local dictionary becomes a CDict at init; creating it
-    // fails, which `ZSTD_initLocalDict` reports as memory_allocation.
+    // fails, and since upstream S27 `ZSTD_initLocalDict` forwards the error.
     let rc = ZSTD_CCtx_init_compressStream2(&mut cctx, ZSTD_EndDirective::ZSTD_e_end, 0);
     assert!(ERR_isError(rc));
     assert_eq!(
         crate::common::error::ERR_getErrorCode(rc),
-        ErrorCode::MemoryAllocation,
+        ErrorCode::DictionaryWrong,
     );
 }
 

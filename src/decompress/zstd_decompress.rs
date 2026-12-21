@@ -3174,7 +3174,8 @@ mod tests {
         assert_eq!(rc, 0);
         assert_eq!(dctx.fParams.dictID, 0x1234);
         assert_eq!(dctx.validateChecksum, 1);
-        assert_eq!(dctx.processedCSize, hsize as u64);
+        // S75: the frame header is counted by the callers (upstream 24a1aff15).
+        assert_eq!(dctx.processedCSize, 0);
 
         let mut wrong = ZSTD_DCtx::default();
         wrong.dictID = 0x5678;
@@ -7444,7 +7445,6 @@ pub fn ZSTD_decodeFrameHeader(dctx: &mut ZSTD_DCtx, src: &[u8], headerSize: usiz
     if dctx.validateChecksum != 0 {
         XXH64_reset(&mut dctx.xxhState, 0);
     }
-    dctx.processedCSize = dctx.processedCSize.wrapping_add(headerSize as u64);
     0
 }
 
@@ -8443,12 +8443,26 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
                 };
                 return 0;
             }
+            // Only raw blocks can have an empty payload.
+            if bp.blockType != blockType_e::bt_raw {
+                return ERROR(ErrorCode::CorruptionDetected);
+            }
+            // empty block
             if bp.lastBlock != 0 {
+                // An empty last block ends the frame here, so the content
+                // size check that normally runs in ZSTDds_decompressLastBlock
+                // must be performed at this point as well.
+                if dctx.fParams.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN
+                    && dctx.decodedSize != dctx.fParams.frameContentSize
+                {
+                    return ERROR(ErrorCode::CorruptionDetected);
+                }
                 if dctx.fParams.checksumFlag != 0 {
                     dctx.expected = 4;
                     dctx.stage = ZSTD_dStage::ZSTDds_checkChecksum;
                 } else {
-                    dctx.expected = 0;
+                    ZSTD_DCtx_trace_end(dctx, dctx.decodedSize, dctx.processedCSize, 1);
+                    dctx.expected = 0; // end of frame
                     dctx.stage = ZSTD_dStage::ZSTDds_getFrameHeaderSize;
                 }
             } else {
@@ -9106,6 +9120,10 @@ pub fn ZSTD_decompressStream(
             }
 
             ZSTD_dStreamStage::zdss_loadHeader => {
+                // The one-shot decoder starts at istart. Equality means no
+                // header bytes came from an earlier call. (Upstream also
+                // checks istart != NULL; slices are never null.)
+                let headerFromThisCall = ip - istart == zds.lhSize;
                 let hSize = ZSTD_getFrameHeader_advanced(
                     &mut zds.fParams,
                     &zds.headerBuffer[..zds.lhSize],
@@ -9156,8 +9174,10 @@ pub fn ZSTD_decompressStream(
                     }
                 }
 
-                // check for single-pass mode opportunity
-                if zds.fParams.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN
+                // A split header needs buffered decoding even if the rest of
+                // the frame is contiguous in this input.
+                if headerFromThisCall
+                    && zds.fParams.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN
                     && zds.fParams.frameType != ZSTD_FrameType_e::ZSTD_skippableFrame
                     && (oend - op) as u64 >= zds.fParams.frameContentSize
                 {
@@ -9222,6 +9242,9 @@ pub fn ZSTD_decompressStream(
                     if ERR_isError(rc) {
                         return rc;
                     }
+                    // Unlike the bufferless API, this path reads the frame
+                    // header without passing it through ZSTD_decompressContinue().
+                    zds.processedCSize = zds.lhSize as u64;
                     zds.expected = ZSTD_blockHeaderSize;
                     zds.stage = ZSTD_dStage::ZSTDds_decodeBlockHeader;
                 }

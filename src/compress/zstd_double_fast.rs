@@ -862,7 +862,12 @@ pub fn ZSTD_compressBlock_doubleFast_dictMatchState_generic(
             let dictMatchIndexS = dictMatchIndexAndTagS >> ZSTD_SHORT_CACHE_TAG_BITS;
             let match_pos = dictMatchIndexS.wrapping_sub(dictBaseOff) as usize;
             matchIndexS = dictMatchIndexS.wrapping_add(dictIndexDelta);
-            match_pos > dictStart
+            // `match_pos < dictEnd` first, as for the long matches: an index
+            // below the dictionary's base (an empty slot whose tag matches)
+            // wraps, and `+ 4` must not overflow on 32-bit targets. Upstream
+            // rejects it with `dictMatchIndexS > dictStartIndex`.
+            match_pos < dictEnd
+                && match_pos > dictStart
                 && match_pos + 4 <= dictEnd
                 && MEM_read32(&dict[match_pos..]) == MEM_read32(&src[ip..])
         } else {

@@ -113,9 +113,8 @@ pub fn ZSTD_compressRleLiteralsBlock(dst: &mut [u8], src: &[u8]) -> usize {
         "ZSTD_compressRleLiteralsBlock requires all bytes identical"
     );
     let flSize: usize = 1 + ((srcSize > 31) as usize) + ((srcSize > 4095) as usize);
-    // Upstream asserts `dstCapacity >= 4`, but the superblock encoder can
-    // pass less (a sub-block with 3 bytes left after its header); release
-    // builds then write `flSize + 1` bytes. Rust writes the same when they
+    // Upstream asserts `dstCapacity >= 4` (the superblock encoder checks it
+    // since upstream 98e7b6ac7). Rust writes `flSize + 1` bytes when they
     // fit and reports `dstSize_tooSmall` otherwise.
     if dst.len() < flSize + 1 {
         return ERROR(ErrorCode::DstSizeTooSmall);

@@ -14,6 +14,8 @@ fn mt_rejects_mismatched_pledges_across_jobs() {
     mt::setup(&mut cctx, 3, 2, JOB_SIZE as i32);
 
     for pledge in [src.len() - 1, src.len() + 1] {
+        // A rejected pledge does not reset the session (upstream 7ecc5bea9).
+        assert_eq!(ZSTD_CCtx_reset(&mut cctx, ZSTD_ResetDirective::ZSTD_reset_session_only), 0);
         assert_eq!(ZSTD_CCtx_setPledgedSrcSize(&mut cctx, pledge as u64), 0);
         let (mut ip, mut op) = (0, 0);
         let rc = ZSTD_compressStream2(

@@ -2214,7 +2214,8 @@ pub(crate) fn ZSTD_loadDictionaryContent(
 }
 
 /// Port of `ZSTD_loadZstdDictionary` (`zstd_compress.c:5185`). `dict` is
-/// the whole dictionary in its memory.
+/// the whole dictionary in its memory. Returns 0 on success, or an error
+/// code; on success, the dictionary's ID is written into `dictIDPtr`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ZSTD_loadZstdDictionary(
     entropy: &mut ZSTD_entropyCTables_t,
@@ -2224,6 +2225,7 @@ pub(crate) fn ZSTD_loadZstdDictionary(
     dict: &ZSTD_src<'_>,
     dtlm: crate::compress::zstd_fast::ZSTD_dictTableLoadMethod_e,
     tfp: crate::compress::zstd_fast::ZSTD_tableFillPurpose_e,
+    dictIDPtr: &mut u32,
 ) -> usize {
     use crate::common::mem::MEM_readLE32;
     use crate::decompress::zstd_decompress::ZSTD_MAGICNUMBER_DICTIONARY;
@@ -2231,10 +2233,10 @@ pub(crate) fn ZSTD_loadZstdDictionary(
     debug_assert!(dict.size >= 8);
     debug_assert_eq!(MEM_readLE32(bytes), ZSTD_MAGICNUMBER_DICTIONARY);
 
-    let dictID = if params.fParams.noDictIDFlag != 0 {
+    let dictID: u32 = if params.fParams.noDictIDFlag != 0 {
         0
     } else {
-        MEM_readLE32(&bytes[4..]) as usize
+        MEM_readLE32(&bytes[4..])
     };
     let eSize = ZSTD_loadCEntropy(entropy, rep, bytes);
     if ERR_isError(eSize) {
@@ -2266,11 +2268,16 @@ pub(crate) fn ZSTD_loadZstdDictionary(
             return rc;
         }
     }
-    dictID
+    *dictIDPtr = dictID;
+    0
 }
 
 /// Port of `ZSTD_compress_insertDictionary` (`zstd_compress.c:5218`).
-/// Returns the dictID or an error code.
+/// Returns 0 on success, or an error code. `dictIDPtr` is always written:
+/// with the dictionary's ID on success, or 0 if there is no ID (or on
+/// error). The ID is not the return value because values close to
+/// `usize::MAX` read as error codes, which would reject valid 32-bit
+/// dictIDs on 32-bit targets.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ZSTD_compress_insertDictionary(
     entropy: &mut ZSTD_entropyCTables_t,
@@ -2282,10 +2289,12 @@ pub(crate) fn ZSTD_compress_insertDictionary(
     dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
     dtlm: crate::compress::zstd_fast::ZSTD_dictTableLoadMethod_e,
     tfp: crate::compress::zstd_fast::ZSTD_tableFillPurpose_e,
+    dictIDPtr: &mut u32,
 ) -> usize {
     use crate::common::mem::MEM_readLE32;
     use crate::decompress::zstd_ddict::ZSTD_dictContentType_e;
     use crate::decompress::zstd_decompress::ZSTD_MAGICNUMBER_DICTIONARY;
+    *dictIDPtr = 0;
     let Some(dict) = dict.filter(|d| d.size >= 8) else {
         if dictContentType == ZSTD_dictContentType_e::ZSTD_dct_fullDict {
             return ERROR(ErrorCode::DictionaryWrong);
@@ -2311,7 +2320,7 @@ pub(crate) fn ZSTD_compress_insertDictionary(
     }
 
     // dict as full zstd dictionary
-    ZSTD_loadZstdDictionary(entropy, rep, ms, params, dict, dtlm, tfp)
+    ZSTD_loadZstdDictionary(entropy, rep, ms, params, dict, dtlm, tfp, dictIDPtr)
 }
 
 // ===================================================================
@@ -2373,7 +2382,8 @@ pub(crate) fn ZSTD_compressBegin_internal(
         return rc;
     }
     let applied = cctx.appliedParams;
-    let dictID = if let Some(cdict) = cdict {
+    let mut dictID: u32 = 0;
+    let dictStatus = if let Some(cdict) = cdict {
         // Rust: upstream loads `cdict->dictContent` (the whole dictionary)
         // from the CDict's memory. The context keeps its own copy of it as
         // the window memory.
@@ -2391,6 +2401,7 @@ pub(crate) fn ZSTD_compressBegin_internal(
             cdict.dictContentType,
             dtlm,
             ZSTD_tableFillPurpose_e::ZSTD_tfp_forCCtx,
+            &mut dictID,
         );
         cctx.winOwned[0] = owned;
         r
@@ -2405,13 +2416,13 @@ pub(crate) fn ZSTD_compressBegin_internal(
             dictContentType,
             dtlm,
             ZSTD_tableFillPurpose_e::ZSTD_tfp_forCCtx,
+            &mut dictID,
         )
     };
-    if ERR_isError(dictID) {
-        return dictID;
+    if ERR_isError(dictStatus) {
+        return dictStatus;
     }
-    debug_assert!(dictID <= u32::MAX as usize);
-    cctx.dictID = dictID as u32;
+    cctx.dictID = dictID;
     cctx.dictContentSize = dictContentSize;
     0
 }
@@ -3688,9 +3699,27 @@ fn ZSTD_compressStream2_internal(
     #[cfg(feature = "mt")]
     if cctx.appliedParams.nbWorkers > 0 {
         use crate::compress::zstdmt_compress::{
-            ZSTDMT_compressStream_generic, ZSTDMT_updateCParams_whileCompressing,
+            ZSTDMT_compressStream_generic, ZSTDMT_isFrameEnded,
+            ZSTDMT_updateCParams_whileCompressing,
         };
         let mut flushMin;
+        // control src size before handing input to workers :
+        // once a job is posted, its output can no longer be withheld.
+        // Once the frame is ended, remaining input belongs to the next frame.
+        if cctx.pledgedSrcSizePlusOne != 0
+            && cctx.mtctx.as_ref().map_or(0, |m| ZSTDMT_isFrameEnded(m)) == 0
+        {
+            let srcSizeIfAllConsumed = cctx
+                .consumedSrcSize
+                .wrapping_add(cctx.stableIn_notConsumed as u64)
+                .wrapping_add((input.len() - *input_pos) as u64);
+            if srcSizeIfAllConsumed.wrapping_add(1) > cctx.pledgedSrcSizePlusOne
+                || (endOp == ZSTD_EndDirective::ZSTD_e_end
+                    && srcSizeIfAllConsumed.wrapping_add(1) != cctx.pledgedSrcSizePlusOne)
+            {
+                return ERROR(ErrorCode::SrcSizeWrong);
+            }
+        }
         if cctx.cParamsChanged != 0 {
             let requested = cctx.requestedParams;
             if let Some(mtctx) = cctx.mtctx.as_mut() {
@@ -3720,16 +3749,14 @@ fn ZSTD_compressStream2_internal(
             );
             cctx.consumedSrcSize += (*input_pos - ipos) as u64;
             cctx.producedCSize += (*output_pos - opos) as u64;
-            if !ERR_isError(flushMin) && cctx.pledgedSrcSizePlusOne != 0 {
-                let pledged = cctx.pledgedSrcSizePlusOne - 1;
-                let finished = endOp == ZSTD_EndDirective::ZSTD_e_end && flushMin == 0;
-                if cctx.consumedSrcSize > pledged || (finished && cctx.consumedSrcSize != pledged) {
-                    flushMin = ERROR(ErrorCode::SrcSizeWrong);
-                }
-            }
             if ERR_isError(flushMin) || (endOp == ZSTD_EndDirective::ZSTD_e_end && flushMin == 0) {
                 // compression completed
                 if flushMin == 0 {
+                    // src size was controlled before handing input to workers
+                    debug_assert!(
+                        cctx.pledgedSrcSizePlusOne == 0
+                            || cctx.pledgedSrcSizePlusOne == cctx.consumedSrcSize + 1
+                    );
                     ZSTD_CCtx_trace(cctx, 0);
                 }
                 ZSTD_CCtx_reset(cctx, ZSTD_ResetDirective::ZSTD_reset_session_only);
@@ -7004,7 +7031,8 @@ pub fn ZSTD_initCDict_internal(
         params.fParams.contentSizeFlag = 1;
         let content = core::mem::take(&mut cdict_ms.dictContent);
         let dict = ZSTD_src::inMem(ZSTD_winMem::CDict, &content, 0, content.len());
-        let dictID = ZSTD_compress_insertDictionary(
+        let mut dictID: u32 = 0;
+        let dictStatus = ZSTD_compress_insertDictionary(
             &mut cdict.entropy,
             &mut cdict.rep,
             cdict_ms,
@@ -7014,13 +7042,13 @@ pub fn ZSTD_initCDict_internal(
             dictContentType,
             ZSTD_dictTableLoadMethod_e::ZSTD_dtlm_full,
             ZSTD_tableFillPurpose_e::ZSTD_tfp_forCDict,
+            &mut dictID,
         );
         cdict_ms.dictContent = content;
-        if ERR_isError(dictID) {
-            return dictID;
+        if ERR_isError(dictStatus) {
+            return dictStatus;
         }
-        debug_assert!(dictID <= u32::MAX as usize);
-        cdict.dictID = dictID as u32;
+        cdict.dictID = dictID;
     }
     0
 }

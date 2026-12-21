@@ -2134,3 +2134,416 @@ fn S70_decoder_pointer_boundaries() {
     assert_eq!(r, 0);
     assert_eq!(outPos, 0);
 }
+
+// ---------------------------------------------------------------- W8
+
+/// Upstream `FUZ_checkFrameCompletion`: one small frame through every frame
+/// decompression entry point (one-shot, bufferless, streaming with the whole
+/// input and byte by byte, the same two with a stable output buffer).
+/// Byte-at-a-time input keeps `ZSTD_decompressStream` off its single-pass
+/// shortcut. The trace assertions are left out (no tracing in the port).
+#[track_caller]
+fn check_frame_completion(frame: &[u8], expectedError: ErrorCode, ignoreChecksum: bool) {
+    let mut dctx = ZSTD_createDCtx();
+    for api in 0..6 {
+        let mut out = [0u8; 16];
+        let (mut r, mut consumed, mut produced) = (0usize, 0usize, 0usize);
+        // Buffered streaming can exhaust its FCS-sized internal output
+        // buffer before reaching the final size check.
+        let apiError = if api == 3 && frame[4] & 0x20 != 0 && frame[5] == 4 {
+            ErrorCode::DstSizeTooSmall
+        } else {
+            expectedError
+        };
+        let reset = ZSTD_DResetDirective::ZSTD_reset_session_and_parameters;
+        assert_eq!(ZSTD_DCtx_reset(&mut dctx, reset), 0);
+        let p = ZSTD_dParameter::ZSTD_d_forceIgnoreChecksum;
+        assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, p, ignoreChecksum as i32), 0);
+        if api >= 4 {
+            let p = ZSTD_dParameter::ZSTD_d_stableOutBuffer;
+            assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, p, 1), 0);
+        }
+        if api == 0 {
+            r = ZSTD_decompressDCtx(&mut dctx, &mut out, frame);
+            if !ZSTD_isError(r) {
+                consumed = frame.len();
+                produced = r;
+            }
+        } else if api == 1 {
+            assert_eq!(ZSTD_decompressBegin(&mut dctx), 0);
+            while ZSTD_nextSrcSizeToDecompress(&dctx) != 0 {
+                let needed = ZSTD_nextSrcSizeToDecompress(&dctx);
+                assert!(needed <= frame.len() - consumed, "truncated bufferless test frame");
+                r = ZSTD_decompressContinue(
+                    &mut dctx, &mut out[produced..], &frame[consumed..consumed + needed],
+                );
+                consumed += needed;
+                if ZSTD_isError(r) {
+                    break;
+                }
+                produced += r;
+            }
+        } else {
+            let mut size = if api == 2 || api == 4 { frame.len() } else { 0 };
+            let (mut ip, mut op) = (0usize, 0usize);
+            loop {
+                let (oldInput, oldOutput) = (ip, op);
+                if size < frame.len() {
+                    size += 1;
+                }
+                r = ZSTD_decompressStream(&mut dctx, &mut out, &mut op, &frame[..size], &mut ip);
+                assert!(
+                    !(!ZSTD_isError(r) && r != 0 && size == frame.len()
+                        && ip == oldInput && op == oldOutput),
+                    "API {api}: streaming made no progress"
+                );
+                if ZSTD_isError(r) || r == 0 {
+                    break;
+                }
+            }
+            consumed = ip;
+            produced = op;
+        }
+        assert_eq!(
+            ZSTD_getErrorCode(r), apiError,
+            "API {api}: expected {apiError:?}, got {}", ZSTD_getErrorName(r)
+        );
+        if expectedError == ErrorCode::NoError {
+            assert!(
+                consumed == frame.len() && produced == 5 && &out[..5] == b"hello",
+                "API {api}: incomplete or incorrect frame"
+            );
+        }
+    }
+}
+
+/// S74 + S75 (upstream `5f919857d`, `24a1aff15`, `FUZ_testFrameCompletion`):
+/// the bufferless and streaming decoders check the content size when an
+/// empty last block ends the frame, and reject a compressed block with an
+/// empty payload, as the one-shot decoder does.
+#[test]
+fn S75_frame_completion() {
+    // Two raw blocks decode to "hello". Each fits even when FCS is 4, so
+    // the overflow case reaches the frame-content-size check at frame end.
+    const PREFIX: [u8; 17] =
+        [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05, 0x10, 0, 0, b'h', b'e', 0x18, 0, 0, b'l', b'l', b'o'];
+    let cases: [(&[u8], bool); 9] = [
+        (&[0x01, 0, 0], false),                   // empty last raw
+        (&[0x03, 0, 0, b'x'], false),             // empty last RLE
+        (&[0x15, 0, 0, 0, 0], false),             // valid empty compressed
+        (&[0x00, 0, 0, 0x01, 0, 0], false),       // empty non-last raw
+        (&[0x02, 0, 0, b'x', 0x01, 0, 0], false), // empty non-last RLE
+        (&[0x14, 0, 0, 0, 0, 0x01, 0, 0], false), // empty non-last compressed
+        (&[0x05, 0, 0], true),                    // missing compressed payload
+        (&[0x04, 0, 0, 0x01, 0, 0], true),        // same, non-last
+        (&[0x0d, 0, 0, 0], true),                 // truncated compressed payload
+    ];
+    for (i, &(tail, corrupt)) in cases.iter().enumerate() {
+        // 3 selects unknown FCS; 4 and 6 mismatch the actual size of 5.
+        for contentSize in 3..=6u8 {
+            // Miri: a subset (unknown and too small FCS; no and corrupt checksum).
+            if cfg!(miri) && contentSize > 4 {
+                continue;
+            }
+            // No checksum, valid checksum, corrupt checksum, or ignore it.
+            for checksum in 0..4u32 {
+                if cfg!(miri) && checksum % 2 == 1 {
+                    continue;
+                }
+                let mut frame = PREFIX.to_vec();
+                frame[4] = (if contentSize == 3 { 0 } else { 0x20 }) | (if checksum != 0 { 4 } else { 0 });
+                frame[5] = if contentSize == 3 { 0 } else { contentSize };
+                frame.extend_from_slice(tail);
+                if checksum != 0 {
+                    let hash = XXH64(b"hello", 0) as u32;
+                    frame.extend_from_slice(&(hash ^ (checksum >= 2) as u32).to_le_bytes());
+                }
+                let expectedError = if corrupt || contentSize == 4 || contentSize == 6 {
+                    ErrorCode::CorruptionDetected
+                } else if checksum == 2 {
+                    ErrorCode::ChecksumWrong
+                } else {
+                    ErrorCode::NoError
+                };
+                eprintln!("case {i}, FCS {contentSize}, checksum {checksum}");
+                check_frame_completion(&frame, expectedError, checksum == 3);
+            }
+        }
+    }
+}
+
+/// S74 (upstream `5f919857d`): a frame that declares 1,000,000 bytes but
+/// ends with an empty last block after 5 bytes is corrupt for streaming too.
+#[test]
+fn S74_empty_last_block_underflows_content_size() {
+    let frame: [u8; 20] = [
+        0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x40, 0x42, 0x0f, 0x00, 0x28, 0x00, 0x00, b'h', b'e',
+        b'l', b'l', b'o', 0x01, 0x00, 0x00,
+    ];
+    let mut dctx = ZSTD_createDCtx();
+    let mut out = [0u8; 16];
+    let (mut ip, mut op) = (0, 0);
+    let r = ZSTD_decompressStream(&mut dctx, &mut out, &mut op, &frame, &mut ip);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::CorruptionDetected);
+}
+
+/// Upstream `FUZ_decompressStreamSplit`: decodes `src` with two calls, the
+/// first one limited to `split` bytes of input.
+fn decompress_stream_split(
+    dctx: &mut ZSTD_DCtx,
+    src: &[u8],
+    split: usize,
+    dst: &mut [u8],
+) -> (usize, usize) {
+    let reset = ZSTD_DResetDirective::ZSTD_reset_session_and_parameters;
+    assert_eq!(ZSTD_DCtx_reset(dctx, reset), 0);
+    let (mut ip, mut op) = (0, 0);
+    let mut result = ZSTD_decompressStream(dctx, dst, &mut op, &src[..split], &mut ip);
+    if !ZSTD_isError(result) && split < src.len() {
+        result = ZSTD_decompressStream(dctx, dst, &mut op, src, &mut ip);
+    }
+    (result, op)
+}
+
+/// Upstream `FUZ_checkStreamSplits`: every split point must behave like no
+/// split. `expected == None`: the stream must be rejected.
+fn check_stream_splits(src: &[u8], expected: Option<&[u8]>) {
+    // Large enough for the content size claimed by EMBEDDED_FRAME.
+    const OUT_CAPACITY: usize = 128 << 10;
+    let mut dctx = ZSTD_createDCtx();
+    let mut refOut = vec![0u8; OUT_CAPACITY];
+    let mut out = vec![0u8; OUT_CAPACITY];
+    let (reference, refSize) = decompress_stream_split(&mut dctx, src, src.len(), &mut refOut);
+    match expected {
+        None => assert!(ZSTD_isError(reference)),
+        Some(e) => {
+            assert_eq!(reference, 0);
+            assert_eq!(&refOut[..refSize], e);
+        }
+    }
+    for split in 0..src.len() {
+        let (result, outSize) = decompress_stream_split(&mut dctx, src, split, &mut out);
+        assert_eq!(ZSTD_getErrorCode(result), ZSTD_getErrorCode(reference), "split {split}");
+        if !ZSTD_isError(result) {
+            assert_eq!(result, reference, "split {split}");
+        }
+        assert_eq!(outSize, refSize, "split {split}");
+        assert_eq!(out[..refSize], refOut[..refSize], "split {split}");
+    }
+}
+
+/// S77 (upstream `c0523aa5f`, `test_decompressStreamSplitHeader`): the
+/// streaming single-pass shortcut starts at the current input, so it is
+/// only taken when the whole frame header came from this call.
+#[test]
+fn S77_stream_split_frame_header() {
+    // Needs a dictionary that is not provided; bytes 5.. form a valid
+    // empty frame, which a shortcut from the middle would accept.
+    const EMBEDDED_FRAME: [u8; 17] = [
+        0x28, 0xB5, 0x2F, 0xFD, 0xE3, 0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+    ];
+    // Reserved FHD bit; bytes 5.. start with a v0.7 legacy magic number.
+    const EMBEDDED_LEGACY: [u8; 13] =
+        [0x28, 0xB5, 0x2F, 0xFD, 0x08, 0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x00, 0x00];
+    check_stream_splits(&EMBEDDED_FRAME, None);
+    check_stream_splits(&EMBEDDED_LEGACY, None);
+
+    let source: Vec<u8> = (0..257u32).map(|i| (i * 23) as u8).collect();
+    let mut compressed = vec![0u8; ZSTD_compressBound(source.len())];
+    let n = ZSTD_compress(&mut compressed, &source, 1);
+    assert!(!ZSTD_isError(n), "{}", ZSTD_getErrorName(n));
+    check_stream_splits(&compressed[..n], Some(&source));
+}
+
+/// Upstream `FUZ_compressWithPledgedSrcSize`: streams `src` with
+/// `ZSTD_e_continue`, then ends; returns the first error (or 0) and the
+/// compressed size.
+#[cfg(feature = "mt")]
+fn compress_with_pledged_src_size(
+    cctx: &mut ZSTD_CCtx,
+    dst: &mut [u8],
+    src: &[u8],
+    pledgedSrcSize: u64,
+) -> (usize, usize) {
+    let (mut ip, mut op) = (0, 0);
+    let mut r = ZSTD_CCtx_reset(cctx, ZSTD_ResetDirective::ZSTD_reset_session_only);
+    if !ZSTD_isError(r) {
+        r = ZSTD_CCtx_setPledgedSrcSize(cctx, pledgedSrcSize);
+    }
+    while ip < src.len() && !ZSTD_isError(r) {
+        r = ZSTD_compressStream2(cctx, dst, &mut op, src, &mut ip, ZSTD_EndDirective::ZSTD_e_continue);
+    }
+    loop {
+        if ZSTD_isError(r) {
+            break;
+        }
+        r = ZSTD_compressStream2(cctx, dst, &mut op, src, &mut ip, ZSTD_EndDirective::ZSTD_e_end);
+        if r == 0 {
+            break;
+        }
+    }
+    (r, op)
+}
+
+#[cfg(feature = "mt")]
+fn mt_stream(
+    cctx: &mut ZSTD_CCtx,
+    dst: &mut [u8],
+    op: &mut usize,
+    src: &[u8],
+    ip: &mut usize,
+    endOp: ZSTD_EndDirective,
+) -> usize {
+    let r = ZSTD_compressStream2(cctx, dst, op, src, ip, endOp);
+    assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+    r
+}
+
+/// S78 (upstream `7ecc5bea9`, zstreamtest MT block): multithreaded
+/// streaming checks the pledged size before input is handed to the
+/// workers; a rejected call consumes and emits nothing and does not reset
+/// the session. New input given while the end of a frame is being flushed
+/// belongs to the next frame.
+#[cfg(feature = "mt")]
+#[test]
+fn S78_mt_pledged_src_size() {
+    use ZSTD_EndDirective::{ZSTD_e_continue, ZSTD_e_end, ZSTD_e_flush};
+    const JOB_SIZE: usize = 1 << 20;
+    const SRC_SIZE: usize = 4 * JOB_SIZE;
+    let cn = RDG_genBuffer(SRC_SIZE, 0.5, 0.0, 78);
+    let mut compressed = vec![0u8; ZSTD_compressBound(2 * SRC_SIZE)];
+    let mut decoded = vec![0u8; 2 * SRC_SIZE];
+    let mut mtctx = ZSTD_createCCtx().unwrap();
+    for (p, v) in [
+        (ZSTD_cParameter::ZSTD_c_nbWorkers, 2),
+        (ZSTD_cParameter::ZSTD_c_jobSize, JOB_SIZE as i32),
+    ] {
+        assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut mtctx, p, v)));
+    }
+
+    // too large: must fail, and must not emit a complete frame
+    let (r, cSize) =
+        compress_with_pledged_src_size(&mut mtctx, &mut compressed, &cn, SRC_SIZE as u64 + 1);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::SrcSizeWrong);
+    assert!(ZSTD_isError(ZSTD_findFrameCompressedSize(&compressed[..cSize])));
+
+    // New input while flushing the end of a frame: empty last job, the same
+    // with a pledged size, last job with data.
+    for variant in 0..3 {
+        let lastChunkSize = if variant == 2 { JOB_SIZE } else { 0 };
+        let (mut ip, mut op) = (0usize, 0usize);
+        let firstSize = SRC_SIZE - lastChunkSize;
+        assert_eq!(ZSTD_CCtx_reset(&mut mtctx, ZSTD_ResetDirective::ZSTD_reset_session_only), 0);
+        if variant == 1 {
+            assert_eq!(ZSTD_CCtx_setPledgedSrcSize(&mut mtctx, SRC_SIZE as u64), 0);
+        }
+        while ip < firstSize {
+            mt_stream(&mut mtctx, &mut compressed, &mut op, &cn[..firstSize], &mut ip, ZSTD_e_continue);
+        }
+        // posts every job
+        while mt_stream(&mut mtctx, &mut compressed, &mut op, &cn[..firstSize], &mut ip, ZSTD_e_flush) != 0 {}
+        // last chunk, if any; no room: the frame ends, and stays unfinished
+        let outSize = op;
+        let r = mt_stream(&mut mtctx, &mut compressed[..outSize], &mut op, &cn, &mut ip, ZSTD_e_end);
+        assert!(r != 0 && ip == SRC_SIZE, "variant {variant}");
+        ip = 0; // new input, for the next frame
+        // must not block
+        while mt_stream(&mut mtctx, &mut compressed, &mut op, &cn, &mut ip, ZSTD_e_end) != 0 {}
+        assert_eq!(ip, 0, "variant {variant}: input left for the next frame");
+        // exactly the first frame
+        assert_eq!(ZSTD_decompress(&mut decoded, &compressed[..op]), SRC_SIZE);
+        assert!(decoded[..SRC_SIZE] == cn[..]);
+        // the next frame
+        while mt_stream(&mut mtctx, &mut compressed, &mut op, &cn, &mut ip, ZSTD_e_end) != 0 {}
+        assert_eq!(ZSTD_decompress(&mut decoded, &compressed[..op]), 2 * SRC_SIZE);
+        assert!(decoded[SRC_SIZE..] == cn[..]);
+    }
+
+    // too small: must fail before emitting anything, like the single-thread path
+    let (r, cSize) =
+        compress_with_pledged_src_size(&mut mtctx, &mut compressed, &cn, SRC_SIZE as u64 - 1);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::SrcSizeWrong);
+    assert_eq!(cSize, 0);
+
+    // exact
+    let (r, cSize) =
+        compress_with_pledged_src_size(&mut mtctx, &mut compressed, &cn, SRC_SIZE as u64);
+    assert_eq!(r, 0);
+    assert_eq!(ZSTD_findDecompressedSize(&compressed[..cSize]), SRC_SIZE as u64);
+    assert_eq!(ZSTD_decompress(&mut decoded, &compressed[..cSize]), SRC_SIZE);
+    assert!(decoded[..SRC_SIZE] == cn[..]);
+}
+
+/// S79 (upstream `cfd06da02`, fuzzer.c "dictionary IDs in the encoded error
+/// range"): dictionary IDs that read as error codes in a 32-bit `size_t`
+/// load through every dictionary route. Run it under Miri with
+/// `--target i686-unknown-linux-gnu` for the 32-bit case.
+#[test]
+fn S79_dictionary_ids_in_the_error_range() {
+    let dictIDs = [1u32, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FF88, 0xFFFF_FF89, 0xFFFF_FFFF];
+    let src = RDG_genBuffer(if cfg!(miri) { 2 << 10 } else { 16 << 10 }, 0.5, 0.0, 79);
+    let mut dict = dict_with_id(1);
+    let mut compressed = vec![0u8; ZSTD_compressBound(src.len())];
+    let mut decoded = vec![0u8; src.len()];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut dctx = ZSTD_createDCtx();
+    for &dictID in &dictIDs {
+        dict[4..8].copy_from_slice(&dictID.to_le_bytes()); // after the magic number
+        assert_eq!(ZSTD_getDictID_fromDict(&dict), dictID);
+        for mode in 0..3 {
+            let cSize = match mode {
+                0 => ZSTD_compress_usingDict(&mut cctx, &mut compressed, &src, &dict, 3),
+                1 => {
+                    let cdict = ZSTD_createCDict(&dict, 3).expect("CDict");
+                    assert_eq!(ZSTD_getDictID_fromCDict(&cdict), dictID);
+                    ZSTD_compress_usingCDict(&mut cctx, &mut compressed, &src, &cdict)
+                }
+                _ => {
+                    let reset = ZSTD_ResetDirective::ZSTD_reset_session_and_parameters;
+                    assert_eq!(ZSTD_CCtx_reset(&mut cctx, reset), 0);
+                    assert_eq!(ZSTD_CCtx_loadDictionary(&mut cctx, &dict), 0);
+                    ZSTD_compress2(&mut cctx, &mut compressed, &src)
+                }
+            };
+            assert!(!ZSTD_isError(cSize), "{dictID:#x} mode {mode}: {}", ZSTD_getErrorName(cSize));
+            assert_eq!(ZSTD_getDictID_fromFrame(&compressed[..cSize]), dictID);
+            let r = ZSTD_decompress_usingDict(&mut dctx, &mut decoded, &compressed[..cSize], &dict);
+            assert_eq!(r, src.len(), "{}", ZSTD_getErrorName(r));
+            assert!(decoded == src);
+        }
+    }
+}
+
+/// S80 (upstream `98e7b6ac7`, `test_targetCBlockSize_dstCapacity`): with
+/// `ZSTD_c_targetCBlockSize`, every destination capacity up to the bound
+/// either fails with `dstSize_tooSmall` (below the bound) or round-trips.
+/// Rust cannot write past the slice, so upstream's guard bytes are implied.
+#[test]
+fn S80_targetCBlockSize_dst_capacity() {
+    let src = RDG_genBuffer(8 << 10, 0.5, 0.0, 0);
+    let mut dst = vec![0u8; ZSTD_compressBound(src.len())];
+    let mut decoded = vec![0u8; src.len()];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut dctx = ZSTD_createDCtx();
+    for (p, v) in [
+        (ZSTD_cParameter::ZSTD_c_compressionLevel, 1),
+        (ZSTD_cParameter::ZSTD_c_targetCBlockSize, 1340),
+    ] {
+        assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, p, v)));
+    }
+    for srcSize in [1300usize, 8 << 10] {
+        let bound = ZSTD_compressBound(srcSize);
+        for capacity in 0..=bound {
+            let cSize = ZSTD_compress2(&mut cctx, &mut dst[..capacity], &src[..srcSize]);
+            if ZSTD_isError(cSize) {
+                assert_eq!(ZSTD_getErrorCode(cSize), ErrorCode::DstSizeTooSmall, "capacity {capacity}");
+                assert!(capacity < bound);
+            } else {
+                assert!(cSize <= capacity);
+                assert_eq!(ZSTD_decompressDCtx(&mut dctx, &mut decoded, &dst[..cSize]), srcSize);
+                assert!(decoded[..srcSize] == src[..srcSize]);
+            }
+        }
+    }
+}

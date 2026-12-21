@@ -1170,11 +1170,7 @@ fn run_ops(
                 }
                 Op::Compress2 { src, cap } => {
                     let s = &scn.srcs[*src];
-                    // Upstream bug: with targetCBlockSize, a small dst lets
-                    // ZSTD_compressSubBlock_literal write the Huffman
-                    // description past dstCapacity (heap overflow).
-                    let cap = if getp(x, 130) != 0 { BOUND } else { *cap };
-                    let cap = eff_cap(cap, s.len());
+                    let cap = eff_cap(*cap, s.len());
                     let mut rb = vec![0u8; cap];
                     let mut cb = vec![0u8; cap];
                     let r = rc!(ZSTD_compress2(&mut x.r, &mut rb, s));

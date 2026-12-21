@@ -500,7 +500,6 @@ pub fn mtfuzz(seed: u64, count: usize, max: usize) -> usize {
     let dicts = dicts(&corpus);
     let mut failures = 0;
     let mut skipped = 0;
-    let mut rejected_pledge = 0;
     for i in 0..count {
         let s = seed.wrapping_add(i as u64);
         let mut rng = Rng::new(s);
@@ -568,15 +567,6 @@ pub fn mtfuzz(seed: u64, count: usize, max: usize) -> usize {
                 println!("seed {s}: both error C {a} / Rust {b}");
                 true
             }
-            (Ok(_), Err(error))
-                if !case.oneshot
-                    && case.pledged.is_some_and(|delta| delta != 0)
-                    && error == &format!("compressStream2: {}", ZSTD_getErrorString(ErrorCode::SrcSizeWrong)) =>
-            {
-                // Upstream may accept a wrong pledge on a multi-job frame.
-                rejected_pledge += 1;
-                true
-            }
             _ => {
                 println!("seed {s}: RESULT MISMATCH C {:?} Rust {:?} | {desc}",
                     cres.as_ref().map(|v| v.len()), rres.as_ref().map(|v| v.len()));
@@ -589,7 +579,7 @@ pub fn mtfuzz(seed: u64, count: usize, max: usize) -> usize {
             println!("seed {s}: ok | {desc}");
         }
     }
-    println!("mtfuzz: {count} cases, {failures} failures, {skipped} skipped (upstream timing-dependent), {rejected_pledge} wrong pledges rejected only by Rust");
+    println!("mtfuzz: {count} cases, {failures} failures, {skipped} skipped (upstream timing-dependent)");
     failures
 }
 

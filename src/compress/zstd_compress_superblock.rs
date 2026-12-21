@@ -43,6 +43,7 @@ pub fn ZSTD_compressSubBlock_literal(
     writeEntropy: bool,
     entropyWritten: &mut i32,
 ) -> usize {
+    use crate::common::error::{ErrorCode, ERROR};
     use crate::common::mem::{MEM_writeLE24, MEM_writeLE32};
     use crate::compress::huf_compress::{HUF_compress1X_usingCTable, HUF_compress4X_usingCTable};
     use crate::compress::zstd_compress_literals::{
@@ -60,23 +61,26 @@ pub fn ZSTD_compressSubBlock_literal(
     } else {
         SymbolEncodingType_e::set_repeat
     };
-    let mut op = lhSize;
+    let mut op = 0usize;
     let mut cLitSize = 0usize;
 
     *entropyWritten = 0;
     if litSize == 0 || hufMetadata.hType == SymbolEncodingType_e::set_basic {
         return ZSTD_noCompressLiterals(dst, literals);
     } else if hufMetadata.hType == SymbolEncodingType_e::set_rle {
+        if dst.len() < 4 {
+            return ERROR(ErrorCode::DstSizeTooSmall);
+        }
         return ZSTD_compressRleLiteralsBlock(dst, literals);
     }
 
-    if dst.len() < op {
-        return 0;
+    if dst.len() < lhSize {
+        return ERROR(ErrorCode::DstSizeTooSmall);
     }
-
+    op += lhSize;
     if writeEntropy && hufMetadata.hType == SymbolEncodingType_e::set_compressed {
         if hufMetadata.hufDesSize > dst.len() - op {
-            return 0;
+            return ERROR(ErrorCode::DstSizeTooSmall);
         }
         dst[op..op + hufMetadata.hufDesSize]
             .copy_from_slice(&hufMetadata.hufDesBuffer[..hufMetadata.hufDesSize]);
@@ -186,8 +190,8 @@ pub fn ZSTD_compressSubBlock_sequences(
     let seqHead = op;
     op += 1;
     if writeEntropy {
-        if fseMetadata.fseTablesSize > dst.len().saturating_sub(op) {
-            return 0;
+        if fseMetadata.fseTablesSize > dst.len() - op {
+            return ERROR(ErrorCode::DstSizeTooSmall);
         }
         dst[seqHead] = ((fseMetadata.llType as u8) << 6)
             | ((fseMetadata.ofType as u8) << 4)
@@ -259,10 +263,11 @@ pub fn ZSTD_compressSubBlock(
     use crate::common::mem::MEM_writeLE24;
     use crate::decompress::zstd_decompress_block::{blockType_e, ZSTD_blockHeaderSize};
 
+    let mut op = 0usize;
     if dst.len() < ZSTD_blockHeaderSize {
-        return 0;
+        return crate::common::error::ERROR(crate::common::error::ErrorCode::DstSizeTooSmall);
     }
-    let mut op = ZSTD_blockHeaderSize;
+    op += ZSTD_blockHeaderSize;
     let cLitSize = ZSTD_compressSubBlock_literal(
         &entropy.huf.CTable,
         &entropyMetadata.hufMetadata,
@@ -1193,7 +1198,8 @@ mod tests {
     }
 
     #[test]
-    fn compress_subblock_literal_compressed_tiny_dst_returns_zero() {
+    fn compress_subblock_literal_compressed_tiny_dst_is_too_small() {
+        // Upstream 98e7b6ac7: dstSize_tooSmall (was 0, not compressible).
         let huf = ZSTD_hufCTables_t::default();
         let mut meta = ZSTD_hufCTablesMetadata_t::default();
         meta.hType = SymbolEncodingType_e::set_repeat;
@@ -1210,7 +1216,7 @@ mod tests {
             &mut entropy_written,
         );
 
-        assert_eq!(n, 0);
+        assert_eq!(n, crate::common::error::ERROR(crate::common::error::ErrorCode::DstSizeTooSmall));
         assert_eq!(entropy_written, 0);
     }
 
@@ -1273,6 +1279,7 @@ mod tests {
 
     #[test]
     fn compress_subblock_sequences_tiny_dst_rejects_entropy_table_copy() {
+        // Upstream 98e7b6ac7: dstSize_tooSmall (was 0, not compressible).
         let fse = crate::compress::zstd_compress::ZSTD_fseCTables_t::default();
         let mut meta = ZSTD_fseCTablesMetadata_t::default();
         meta.fseTablesSize = 4;
@@ -1299,7 +1306,7 @@ mod tests {
             &mut entropy_written,
         );
 
-        assert_eq!(n, 0);
+        assert_eq!(n, crate::common::error::ERROR(crate::common::error::ErrorCode::DstSizeTooSmall));
         assert_eq!(entropy_written, 0);
     }
 
@@ -1336,7 +1343,8 @@ mod tests {
     }
 
     #[test]
-    fn compress_subblock_tiny_dst_returns_zero() {
+    fn compress_subblock_tiny_dst_is_too_small() {
+        // Upstream 98e7b6ac7: dstSize_tooSmall (was 0, not compressible).
         let entropy = ZSTD_entropyCTables_t::default();
         let meta = ZSTD_entropyCTablesMetadata_t::default();
         let mut dst = [0u8; 2];
@@ -1361,7 +1369,7 @@ mod tests {
             1,
         );
 
-        assert_eq!(n, 0);
+        assert_eq!(n, crate::common::error::ERROR(crate::common::error::ErrorCode::DstSizeTooSmall));
     }
 
     #[test]

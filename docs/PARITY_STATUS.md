@@ -249,11 +249,6 @@ memory, the copies make Rust's output differ (it stays decodable):
     with `pledgedSrcSize = 0`): upstream's buffers are sized for the pledged
     size and the optimal parser writes through a NULL pointer; Rust returns
     `srcSize_wrong`.
-  - With `ZSTD_c_targetCBlockSize`, a `dstCapacity` too small for a
-    sub-block's Huffman table description: `ZSTD_compressSubBlock_literal`
-    copies it past the end of `dst` (heap overflow); Rust treats the
-    literals as not compressible there (the frame then fails with
-    `dstSize_tooSmall`).
   - `ZSTD_compressSequences` / `ZSTD_compressSequencesAndLiterals` with
     `dstCapacity` below the frame header size: upstream ignores the
     frame-header error and advances its output pointer by the error code;
@@ -337,10 +332,6 @@ values (error codes included) and output.
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.
 - Speed vs upstream: `tools/parity/BENCH_BASELINE.txt`.
-- Multi-threaded compression returns `srcSize_wrong` when accepted input
-  exceeds the pledge or a completed frame has received fewer bytes than
-  pledged. Upstream can report success when those frames span several jobs,
-  leaving the wrong pledged size in the frame header.
 - On 32-bit targets the superblock encoder (`ZSTD_c_targetCBlockSize`)
   chooses the long-offset bit packing from the offset codes it emits, as
   the regular block encoder does (`ZSTD_seqToCodes`). Upstream's superblock

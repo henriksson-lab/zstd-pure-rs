@@ -2198,6 +2198,13 @@ pub fn ZSTDMT_freeCCtx(mtctx: Option<Box<ZSTDMT_CCtx>>) -> usize {
     0
 }
 
+/// Port of `ZSTDMT_isFrameEnded`: 1 once the last job of the current frame
+/// is created; remaining input then belongs to the next frame.
+#[inline]
+pub fn ZSTDMT_isFrameEnded(mtctx: &ZSTDMT_CCtx) -> u32 {
+    mtctx.frameEnded
+}
+
 /// Port of `ZSTDMT_compressStream_generic`. Jobs are dispatched onto
 /// background worker threads and flushed in-order through the
 /// existing MT context/job buffering state machine.
@@ -2239,7 +2246,11 @@ pub fn ZSTDMT_compressStream_generic(
     let mut forwardInputProgress = false;
     let mut effective_end = end_op;
 
-    if mtctx.jobReady == 0 && *input_pos < input.len() {
+    // fill input buffer.
+    // Once the last job of the frame is created, remaining input belongs to
+    // the next frame: it is left untouched, like the single-thread path does.
+    // No job can follow the last one.
+    if mtctx.jobReady == 0 && mtctx.frameEnded == 0 && *input_pos < input.len() {
         if mtctx.inBuff.buffer.capacity() == 0 {
             debug_assert_eq!(mtctx.inBuff.filled, 0);
             let _ = ZSTDMT_tryGetInputRange(mtctx);
@@ -2307,7 +2318,8 @@ pub fn ZSTDMT_compressStream_generic(
         can_wait as u32,
         effective_end,
     );
-    if *input_pos < input.len() {
+    if *input_pos < input.len() && mtctx.frameEnded == 0 {
+        // input not consumed : do not end flush yet
         remaining.max(1)
     } else {
         remaining

@@ -1272,12 +1272,12 @@ impl<'a> Driver<'a> {
         self.ddicts.iter().enumerate().filter(|(_, d)| d.1).map(|(k, _)| k).collect()
     }
 
-    /// DDicts that may be referenced by `i`. Documented: with
-    /// refMultipleDDicts, upstream's lookup returns a registered DDict with
-    /// dictID 0 for any unknown dictID.
+    /// DDicts that may be referenced by `i`. (Before upstream S41, with
+    /// refMultipleDDicts, upstream's lookup returned a registered DDict with
+    /// dictID 0 for any unknown dictID; those were excluded.)
     fn ref_ddicts(&self, i: usize) -> Vec<usize> {
-        let multi = self.st[i].refmulti;
-        self.ok_ddicts().into_iter().filter(|&k| !multi || self.ddicts[k].2 != 0).collect()
+        let _ = i;
+        self.ok_ddicts()
     }
 
     fn dict_for_load(&mut self) -> usize {
@@ -1320,7 +1320,13 @@ impl<'a> Driver<'a> {
                     match p {
                         P_FORMAT => s.magicless = v == 1,
                         P_STABLE => s.stable = v == 1,
-                        P_MULTI => s.refmulti = v == 1,
+                        P_MULTI => {
+                            // upstream S43: disabling the mode clears the DDict set
+                            if v == 0 {
+                                s.has_set = false;
+                            }
+                            s.refmulti = v == 1
+                        }
                         _ => {}
                     }
                     s.bl_live = false;
@@ -1346,6 +1352,7 @@ impl<'a> Driver<'a> {
                 if co[0] == Obs::Ret(0) {
                     let s = &mut self.st[i];
                     s.has_local = !self.pair.corpus.dicts[d].1.is_empty();
+                    s.has_set = false; // upstream S44: a load discards the DDict set
                     s.dict_hint = if s.has_local { Some(d) } else { None };
                 }
                 self.dict_changed(i);
@@ -1357,6 +1364,7 @@ impl<'a> Driver<'a> {
                 if co[0] == Obs::Ret(0) {
                     let s = &mut self.st[i];
                     s.has_local = !self.pair.corpus.dicts[d].1.is_empty();
+                    s.has_set = false; // upstream S44: a load discards the DDict set
                     s.dict_hint = if s.has_local { Some(d) } else { None };
                 }
                 self.dict_changed(i);
@@ -1403,6 +1411,7 @@ impl<'a> Driver<'a> {
                 }
                 if r != 1 && ok {
                     s.has_local = false;
+                    s.has_set = false;
                     s.magicless = false;
                     s.stable = false;
                     s.refmulti = false;
@@ -1435,17 +1444,17 @@ impl<'a> Driver<'a> {
                     match kind {
                         0 => {
                             s.has_local = false;
+                            s.has_set = false;
                             s.dict_hint = None;
                         }
                         1 => {
                             s.has_local = !self.pair.corpus.dicts[arg].1.is_empty();
+                            s.has_set = false;
                             s.dict_hint = if s.has_local { Some(arg) } else { None };
                         }
                         2 => {
                             s.has_local = false;
-                            if s.refmulti {
-                                s.has_set = true;
-                            }
+                            s.has_set = s.refmulti;
                             s.dict_hint = Some(self.ddicts[arg].0);
                         }
                         _ => {}
@@ -1467,13 +1476,10 @@ impl<'a> Driver<'a> {
                     }
                     _ => 0,
                 };
-                // Upstream bug (documented): ZSTD_decompressDCtx with a local
-                // dictionary and a refMultipleDDicts set frees the local DDict
-                // in ZSTD_decodeFrameHeader while its tables are in use.
-                let st = &self.st[i];
-                if kind == 1 && st.refmulti && st.has_set && st.has_local {
-                    return true;
-                }
+                // (Before upstream S44/S46, ZSTD_decompressDCtx with a local
+                // dictionary and a refMultipleDDicts set freed the local DDict
+                // while its tables were in use; the two cannot coexist now.)
+                debug_assert!(!(self.st[i].has_set && self.st[i].has_local));
                 let bound = ZSTD_decompressBound(&input);
                 let base = if bound > (3 << 20) { 3 << 20 } else { bound as usize };
                 let cap = match self.rng.below(6) {
@@ -1712,9 +1718,9 @@ impl<'a> Driver<'a> {
                         }
                     }
                 }
-                // srcSize 0 here is an upstream assert (it reads the magic
-                // number past `src`); anything else is srcSize_wrong.
-                take = 1 + self.rng.below(avail.min(8));
+                // Since upstream S39 every size (0 too) is stage_wrong here;
+                // before, srcSize 0 asserted and read the magic past `src`.
+                take = self.rng.below(avail.min(8) + 1);
             }
             let take = take.min(avail);
             if self.rng.chance(3) {

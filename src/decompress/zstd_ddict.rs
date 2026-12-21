@@ -301,18 +301,51 @@ pub(crate) fn ZSTD_initDDict_internal(
     ZSTD_loadEntropy_intoDDict(ddict, dictContentType)
 }
 
-/// Port of `ZSTD_createDDict_advanced`.
+/// Port of `ZSTD_createDDict_advanced_internal` (`zstd_ddict.c`): same as
+/// `ZSTD_createDDict_advanced`, but returns the error code on failure, in
+/// which case `*ddictPtr` is `None`. Rust: the allocator is only validated
+/// (`ZSTD_customMem` is stored, never invoked).
+pub(crate) fn ZSTD_createDDict_advanced_internal(
+    ddictPtr: &mut Option<Box<ZSTD_DDict>>,
+    dict: &[u8],
+    dictLoadMethod: ZSTD_dictLoadMethod_e,
+    dictContentType: ZSTD_dictContentType_e,
+    customMem: crate::compress::zstd_compress::ZSTD_customMem,
+) -> usize {
+    *ddictPtr = None;
+    if !crate::compress::zstd_compress::ZSTD_customMem_validate(customMem) {
+        return ERROR(ErrorCode::ParameterCombinationUnsupported);
+    }
+    let Some(mut ddict) = crate::common::try_box(ZSTD_DDict::empty()) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
+    let initResult = ZSTD_initDDict_internal(&mut ddict, dict, dictLoadMethod, dictContentType);
+    if crate::common::error::ERR_isError(initResult) {
+        return initResult;
+    }
+    *ddictPtr = Some(ddict);
+    0
+}
+
+/// Port of `ZSTD_createDDict_advanced`. Rust: no allocator argument (the
+/// default allocator).
 pub fn ZSTD_createDDict_advanced(
     dict: &[u8],
     dictLoadMethod: ZSTD_dictLoadMethod_e,
     dictContentType: ZSTD_dictContentType_e,
 ) -> Option<Box<ZSTD_DDict>> {
-    let mut ddict = crate::common::try_box(ZSTD_DDict::empty())?;
-    let rc = ZSTD_initDDict_internal(&mut ddict, dict, dictLoadMethod, dictContentType);
-    if crate::common::error::ERR_isError(rc) {
+    let mut ddict = None;
+    let err = ZSTD_createDDict_advanced_internal(
+        &mut ddict,
+        dict,
+        dictLoadMethod,
+        dictContentType,
+        crate::compress::zstd_compress::ZSTD_customMem::default(),
+    );
+    if crate::common::error::ERR_isError(err) {
         return None;
     }
-    Some(ddict)
+    ddict
 }
 
 /// Port of `ZSTD_createDDict`. Copies dict content.
@@ -802,6 +835,67 @@ mod tests {
         assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &ddict), 0);
         assert_eq!(ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only), 0);
         assert!(dctx.ddictSet.is_some());
+    }
+
+    /// S42 (upstream `f8936f645`, `FUZ_mdict_testGrowth`): the 64-slot table
+    /// grows when inserting entry 49, after reaching 75% load (the old
+    /// expression grew it when inserting entry 17). Upstream counts the
+    /// allocations; here the table size is inspected.
+    #[test]
+    fn S42_ddict_hash_set_grows_at_the_intended_load_factor() {
+        use crate::decompress::zstd_decompress::{
+            ZSTD_DCtx_refDDict, ZSTD_DCtx_setParameter, ZSTD_createDCtx, ZSTD_dParameter,
+        };
+        let mut dctx = ZSTD_createDCtx();
+        assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_refMultipleDDicts, 1), 0);
+        for i in 0..49u32 {
+            let ddict = ZSTD_DDict::raw_with_dict_id(10000 + i, &[b'A' + (i % 26) as u8; 16]);
+            assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &ddict), 0);
+            let set = dctx.ddictSet.as_ref().unwrap();
+            assert_eq!(set.ddictPtrTableSize, if i == 48 { 128 } else { 64 }, "entry {}", i + 1);
+            assert_eq!(set.ddictPtrCount, i as usize + 1);
+        }
+    }
+
+    /// S43, S44, S46 (upstream `91f8d02e4`, `b7ea60678`, `9eabb4c8c`): every
+    /// way of clearing the set releases the context's handles of all its
+    /// DDicts, including one already used for decoding; the set never keeps
+    /// a selected DDict in the single-DDict state.
+    #[test]
+    fn S43_clearing_the_ddict_set_releases_every_handle() {
+        use crate::decompress::zstd_decompress::{
+            ZSTD_DCtx_loadDictionary, ZSTD_DCtx_refDDict, ZSTD_DCtx_refDDict_internal,
+            ZSTD_DCtx_refPrefix, ZSTD_DCtx_reset, ZSTD_DCtx_setParameter, ZSTD_DResetDirective,
+            ZSTD_createDCtx, ZSTD_dParameter, ZSTD_decompressDCtx,
+        };
+        let content = b"prepared huffman table ".repeat(2);
+        for mode in 0..6 {
+            let a = ZSTD_createDDict(&build_minimal_zstd_dict(1111, &content)).unwrap();
+            let raw = ZSTD_createDDict(b"raw dictionary content").unwrap();
+            let weak = [std::sync::Arc::downgrade(&a.0), std::sync::Arc::downgrade(&raw.0)];
+            let mut dctx = ZSTD_createDCtx();
+            assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_refMultipleDDicts, 1), 0);
+            assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &a), 0);
+            assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &raw), 0);
+            assert!(dctx.ddict.is_none());
+            // An ID-less frame: decoded with `raw` from the set.
+            let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
+            assert_eq!(ZSTD_decompressDCtx(&mut dctx, &mut [], &frame), 0);
+            assert!(dctx.ddict.is_none());
+            match mode {
+                0 => assert_eq!(ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_parameters), 0),
+                1 => assert_eq!(ZSTD_DCtx_loadDictionary(&mut dctx, &[]), 0),
+                2 => assert_eq!(ZSTD_DCtx_loadDictionary(&mut dctx, b"local dictionary"), 0),
+                3 => assert_eq!(ZSTD_DCtx_refPrefix(&mut dctx, b"prefix"), 0),
+                4 => assert_eq!(ZSTD_DCtx_refDDict_internal(&mut dctx, None), 0),
+                _ => assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_refMultipleDDicts, 0), 0),
+            }
+            assert!(dctx.ddictSet.is_none(), "mode {mode}");
+            drop((a, raw));
+            // `hufDict` (the literal decoder's reference) still holds no
+            // set DDict: `raw` has no entropy tables, `a` was never used.
+            assert!(weak.iter().all(|w| w.upgrade().is_none()), "mode {mode}");
+        }
     }
 
     #[test]

@@ -3245,3 +3245,18 @@ rust       = "inBuffer_forEndFlush"
 rust_path  = "src/compress/zstd_compress.rs"
 other      = "inBuffer_forEndFlush"
 other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust  = "ZSTD_createDDict_advanced_internal"
+other = "ZSTD_createDDict_advanced_internal"
+other_path = "zstd/lib/decompress/zstd_ddict.c"
+
+[[entries]]
+rust  = "ZSTD_clearDDictSet"
+other = "ZSTD_clearDDictSet"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
+rust  = "ZSTD_DCtx_getFrameDDict"
+other = "ZSTD_DCtx_getFrameDDict"
+other_path = "zstd/lib/decompress/zstd_decompress.c"

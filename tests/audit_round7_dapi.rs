@@ -155,10 +155,13 @@ fn treeless_four_stream_literals_use_the_fast_loop() {
 }
 
 /// `ZSTD_DCtx_reset(session)` (here through `ZSTD_initDStream_usingDDict`)
-/// keeps the last frame's parameters, as upstream: with
-/// `ZSTD_d_refMultipleDDicts`, a stream picks its DDict from them while
-/// the next header is still incomplete, so the stale dictID selects the
-/// registered DDict for it.
+/// keeps the last frame's parameters, as upstream. Before upstream S41 to
+/// S46 (`e34256124` to `9eabb4c8c`), a stream with
+/// `ZSTD_d_refMultipleDDicts` picked its DDict from them while the next
+/// header was incomplete, so the stale dictID selected the registered
+/// DDict. Now the dictionary load discards the DDict set (S44) and the
+/// selection waits for a complete header (S45), so the frame decodes with
+/// the loaded dictionary.
 #[test]
 fn session_reset_keeps_frame_params_for_ddict_selection() {
     let mut rng = Xs32(777);
@@ -196,10 +199,10 @@ fn session_reset_keeps_frame_params_for_ddict_selection() {
     let (mut ip, mut op) = (0, 0);
     assert_eq!(ZSTD_decompressStream(&mut dctx, &mut out, &mut op, &f2[..3], &mut ip), 6);
     let r = ZSTD_decompressStream(&mut dctx, &mut out, &mut op, &f2, &mut ip);
-    // Upstream decodes with the DDict registered for the stale dictID.
+    // Upstream at S46 (`w5_check.c`): decodes with the loaded dictionary.
     assert_eq!((r, ip, op), (0, 487, 3000));
-    assert!(out[..op] != src[..]);
-    assert_eq!(fnv(&out[..op]), 0x763d_0bb5_a065_3edc);
+    assert!(out[..op] == src[..]);
+    assert_eq!(fnv(&out[..op]), 0xca06_1941_e4f1_43cc);
 }
 
 /// Block-level decoding: the sequence decoder saves the repcodes in the

@@ -57,9 +57,9 @@ valid and mutated frames, compared call by call with upstream:
   Huffman decoder; upstream tries its fast loop first, which does not
   require each bitstream to end exactly, so some corrupted blocks decode
   there;
-- a session reset cleared the last frame's parameters; upstream keeps them,
-  and with `ZSTD_d_refMultipleDDicts` a stream selects its DDict from them
-  before the next header is complete;
+- a session reset cleared the last frame's parameters; upstream keeps them
+  (until upstream S45, a stream with `ZSTD_d_refMultipleDDicts` selected
+  its DDict from them before the next header was complete);
 - a block that failed after the sequence decoder had saved its repcodes
   (trailing literals not fitting `dst`) dropped them; upstream keeps them in
   the context for the next block.
@@ -122,10 +122,10 @@ memory, the copies make Rust's output differ (it stays decodable):
 
 - Stable input buffer (`ZSTD_c_stableInBuffer`): `ZSTD_flushStream` /
   `ZSTD_endStream` cannot finish input that an earlier call reported as
-  consumed but did not compress (upstream re-reads the caller's buffer);
-  they return `stabilityCondition_notRespected`, and the caller finishes
-  with `ZSTD_compressStream2` and the same buffer. Upstream would also read
-  out of bounds if that input was never given; Rust returns the error.
+  consumed but did not compress (upstream re-reads the caller's buffer,
+  since S40 also before the frame's parameters are applied); they return
+  `stabilityCondition_notRespected`, and the caller finishes with
+  `ZSTD_compressStream2` and the same buffer.
 - `ZSTD_generateSequences` switches sequence collection off after the call
   (upstream leaves the context collecting into the caller's array).
 - `ZSTD_resetCCtx_internal` resolves unresolved advanced parameters
@@ -174,9 +174,6 @@ memory, the copies make Rust's output differ (it stays decodable):
     past the source);
   - bufferless decoding calls after a failed block, and bufferless calls
     mixed into a stream in progress (`SrcSizeWrong` / `StageWrong`);
-  - `ZSTD_decompressContinue` with `srcSize` 0 where a frame header is
-    expected (upstream asserts, then reads the magic number past `src`;
-    `SrcSizeWrong`);
   - a bufferless frame-header chunk longer than the header of the
     current format, e.g. after switching to magicless (`SrcSizeWrong`);
   - window sizes whose decoding buffer size overflows
@@ -213,8 +210,7 @@ memory, the copies make Rust's output differ (it stays decodable):
 - `ZSTD_resetCCtx_internal` puts the stream stage back to `zcss_init`, so
   a one-shot or bufferless call made while a stream is in progress
   abandons the stream (upstream resumes it with positions into the
-  reallocated buffers). A session reset also drops stable input the
-  abandoned frame had left unconsumed.
+  reallocated buffers).
 - `ZSTD_copyCCtx` refuses a source whose last frame was multi-threaded
   (`stage_wrong`), and `ZSTD_compressSequences` /
   `ZSTD_compressSequencesAndLiterals` refuse inputs that would take the
@@ -248,12 +244,7 @@ memory, the copies make Rust's output differ (it stays decodable):
 - `ZSTD_decompressBegin` (so also a one-shot or bufferless call) drops the
   output a stream in progress still holds (upstream's `outBuff` is separate
   from the bufferless history); such a stream then fails with `StageWrong`
-  or `SrcSizeWrong` instead of resuming from stale state. A session reset
-  also puts the bufferless stage back to "frame header" and drops the
-  history kept for bufferless and block-level calls (upstream reads the
-  caller's earlier output by pointer, so a block-level call after the
-  reset can still reference it). The entropy tables, repeat offsets and
-  dictionary content stay, as upstream's do.
+  or `SrcSizeWrong` instead of resuming from stale state.
 - `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
   (upstream relies on the noise guard band and reads past it when the
   samples repeat that noise).
@@ -348,16 +339,6 @@ values (error codes included) and output.
   (upstream often writes decoded data before detecting the error, Rust
   often decodes into its own buffers first). The API leaves them
   unspecified.
-- Upstream bug: `ZSTD_decompressDCtx` (one-shot through the context's own
-  dictionary) with `ZSTD_d_refMultipleDDicts` and a dictionary loaded into
-  the context (`loadDictionary` / `refPrefix`) starts the frame from that
-  dictionary, then `ZSTD_decodeFrameHeader` selects the frame's DDict from
-  the set and frees the local one whose tables and content are still in
-  use. Upstream then decodes from freed memory (typically
-  `corruption_detected`); Rust decodes with the dictionary it started from.
-- `ZSTD_d_refMultipleDDicts` lookup probes the DDict set with wrap-around;
-  upstream's probe treats a registered DDict with dictID 0 like an empty
-  slot and can step past the table end.
 
 - Legacy formats (v0.1-v0.7, `lib/legacy`, ~26k lines of C) are not
   ported. Upstream's library build defaults to `ZSTD_LEGACY_SUPPORT=0`.

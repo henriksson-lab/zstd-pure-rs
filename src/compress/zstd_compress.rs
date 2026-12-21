@@ -1548,10 +1548,7 @@ pub fn ZSTD_CCtx_reset(cctx: &mut ZSTD_CCtx, reset: ZSTD_ResetDirective) -> usiz
         }
         cctx.streamStage = ZSTD_cStreamStage::zcss_init;
         cctx.pledgedSrcSizePlusOne = 0;
-        // Rust: input a stable-buffer stream reported consumed without
-        // compressing belongs to the abandoned frame. Upstream keeps it and
-        // rewinds the next frame's input by that amount.
-        cctx.stableIn_notConsumed = 0;
+        cctx.stableIn_notConsumed = 0; // input pending in the abandoned frame
     }
     if reset == ZSTD_ResetDirective::ZSTD_reset_parameters
         || reset == ZSTD_ResetDirective::ZSTD_reset_session_and_parameters
@@ -3638,20 +3635,25 @@ fn ZSTD_compressStream2_internal(
     if cctx.streamStage == ZSTD_cStreamStage::zcss_init {
         let inputSize = input.len() - *input_pos; // no obligation to start from pos==0
         let totalInputSize = inputSize + cctx.stableIn_notConsumed;
+        if cctx.stableIn_notConsumed != 0 {
+            // not the first time: check stable source guarantees, including
+            // when this call starts compression
+            if cctx.requestedParams.inBufferMode != ZSTD_bufferMode_e::ZSTD_bm_stable {
+                // disabled while input is pending
+                return ERROR(ErrorCode::StabilityConditionNotRespected);
+            }
+            if input.as_ptr() as usize != cctx.expectedInBuffer.src {
+                return ERROR(ErrorCode::StabilityConditionNotRespected);
+            }
+            if *input_pos != cctx.expectedInBuffer.size {
+                return ERROR(ErrorCode::StabilityConditionNotRespected);
+            }
+        }
         if cctx.requestedParams.inBufferMode == ZSTD_bufferMode_e::ZSTD_bm_stable // input is presumed stable, across invocations
             && endOp == ZSTD_EndDirective::ZSTD_e_continue // no flush requested, more input to come
             && totalInputSize < ZSTD_BLOCKSIZE_MAX
         // not even reached one block yet
         {
-            if cctx.stableIn_notConsumed != 0 {
-                // not the first time: check stable source guarantees
-                if input.as_ptr() as usize != cctx.expectedInBuffer.src {
-                    return ERROR(ErrorCode::StabilityConditionNotRespected);
-                }
-                if *input_pos != cctx.expectedInBuffer.size {
-                    return ERROR(ErrorCode::StabilityConditionNotRespected);
-                }
-            }
             // pretend input was consumed, to give a sense forward progress
             *input_pos = input.len();
             // save stable inBuffer, for later control, and flush/end
@@ -3819,7 +3821,8 @@ pub fn ZSTD_compress2(cctx: &mut ZSTD_CCtx, dst: &mut [u8], src: &[u8]) -> usize
 /// Port of `inBuffer_forEndFlush` (`zstd_compress.c:8166`).
 ///
 /// Rust divergence: upstream re-reads the stable input buffer recorded by
-/// the last call (`expectedInBuffer`). Rust keeps no reference to it, so
+/// the last call (`expectedInBuffer`), also while input is pending before
+/// the frame's parameters are applied. Rust keeps no reference to it, so
 /// flush/end without input are only possible when no stable input is
 /// pending; otherwise the caller must use `ZSTD_compressStream2` with the
 /// same input buffer.

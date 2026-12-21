@@ -1587,7 +1587,11 @@ mod tests {
     }
 
     #[test]
-    fn DCtx_session_reset_restores_legacy_decode_state() {
+    fn DCtx_session_reset_keeps_bufferless_decode_state() {
+        // S38/S39: as upstream, a session reset does not replace
+        // `ZSTD_decompressBegin()`: the bufferless stage, expected size and
+        // history are left alone (`w5_check.c`: a frame interrupted by a
+        // reset resumes; a finished one still needs a begin).
         use crate::decompress::zstd_decompress_block::blockType_e;
 
         let mut dctx = ZSTD_DCtx::new();
@@ -1609,27 +1613,28 @@ mod tests {
             ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only),
             0
         );
-        assert_eq!(dctx.expected, ZSTD_startingInputLength(dctx.format));
-        assert_eq!(dctx.expected, 1);
-        assert_eq!(dctx.stage, ZSTD_dStage::ZSTDds_getFrameHeaderSize);
-        assert_eq!(dctx.processedCSize, 0);
-        assert_eq!(dctx.decodedSize, 0);
-        assert_eq!(dctx.bType, blockType_e::bt_reserved);
-        assert_eq!(dctx.rleSize, 0);
-        assert!(dctx.historyBuffer.is_empty());
-        assert_eq!(dctx.validateChecksum, 0);
+        assert_eq!(dctx.expected, 99);
+        assert_eq!(dctx.stage, ZSTD_dStage::ZSTDds_decompressBlock);
+        assert_eq!(dctx.processedCSize, 123);
+        assert_eq!(dctx.decodedSize, 456);
+        assert_eq!(dctx.bType, blockType_e::bt_raw);
+        assert_eq!(dctx.rleSize, 7);
+        assert_eq!(dctx.historyBuffer, b"history");
+        assert_eq!(dctx.validateChecksum, 1);
+        assert_eq!(dctx.streamStage, ZSTD_dStreamStage::zdss_init);
 
+        // The stream hint uses the format of the new session.
         dctx.expected = 77;
         dctx.stage = ZSTD_dStage::ZSTDds_checkChecksum;
         assert_eq!(ZSTD_resetDStream(&mut dctx), 1);
-        assert_eq!(dctx.expected, 1);
-        assert_eq!(dctx.stage, ZSTD_dStage::ZSTDds_getFrameHeaderSize);
+        assert_eq!(dctx.expected, 77);
+        assert_eq!(dctx.stage, ZSTD_dStage::ZSTDds_checkChecksum);
 
         dctx.expected = 55;
         dctx.stage = ZSTD_dStage::ZSTDds_skipFrame;
         assert_eq!(ZSTD_initDStream(&mut dctx), 1);
-        assert_eq!(dctx.expected, 1);
-        assert_eq!(dctx.stage, ZSTD_dStage::ZSTDds_getFrameHeaderSize);
+        assert_eq!(dctx.expected, 55);
+        assert_eq!(dctx.stage, ZSTD_dStage::ZSTDds_skipFrame);
     }
 
     #[test]
@@ -2385,8 +2390,11 @@ mod tests {
         ZSTD_DCtx_setFormat(&mut dctx, ZSTD_format_e::ZSTD_f_zstd1_magicless);
         assert_eq!(dctx.format, ZSTD_format_e::ZSTD_f_zstd1_magicless);
 
-        ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_only);
+        // The stream hint follows the format; the bufferless stage needs a
+        // `ZSTD_decompressBegin()` (S39: a fresh context expects nothing).
+        assert_eq!(ZSTD_resetDStream(&mut dctx), 1);
         assert_eq!(dctx.format, ZSTD_format_e::ZSTD_f_zstd1_magicless);
+        assert_eq!(ZSTD_decompressBegin(&mut dctx), 0);
         assert_eq!(ZSTD_nextSrcSizeToDecompress(&dctx), 1);
 
         ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_parameters);
@@ -2400,6 +2408,7 @@ mod tests {
         assert_eq!(dctx.format, ZSTD_format_e::ZSTD_f_zstd1);
         let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
         let mut pos = 0;
+        assert_eq!(ZSTD_decompressBegin(&mut dctx), 0);
         assert_eq!(ZSTD_nextSrcSizeToDecompress(&dctx), 5);
         while pos < frame.len() {
             let size = ZSTD_nextSrcSizeToDecompress(&dctx);
@@ -3239,7 +3248,8 @@ mod tests {
             crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(&replacement)
         );
 
-        let many: Vec<Box<ZSTD_DDict>> = (100..121)
+        // S42: a 64-slot table grows at 75% load (when inserting entry 49).
+        let many: Vec<Box<ZSTD_DDict>> = (100..160)
             .map(|id| Box::new(make_ddict(id, &[id as u8; 3])))
             .collect();
         for ddict in &many {
@@ -3266,22 +3276,26 @@ mod tests {
             .expect("present")
             .clone();
         let mut dctx = ZSTD_DCtx::default();
+        dctx.refMultipleDDicts =
+            crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts;
         dctx.ddictSet = Some(set);
-        dctx.fParams.dictID = 117;
-        // No active DDict: nothing is selected.
-        ZSTD_DCtx_selectFrameDDict(&mut dctx);
-        assert_eq!(dctx.dictID, 0);
+        // The lookup is per frame: the single-DDict state does not change.
+        let mut found = None;
+        assert_eq!(ZSTD_DCtx_getFrameDDict(&dctx, 117, &mut found), 0);
         assert_eq!(dctx.dictUses, ZSTD_dictUses_e::ZSTD_dont_use);
-
-        assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &first), 0);
-        dctx.fParams.dictID = 117;
-        ZSTD_DCtx_selectFrameDDict(&mut dctx);
-        assert_eq!(dctx.dictID, 117);
-        assert_eq!(dctx.dictUses, ZSTD_dictUses_e::ZSTD_use_indefinitely);
+        assert!(dctx.ddict.is_none());
         assert_eq!(
-            dict_of(&dctx),
+            crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(&found.expect("selected")),
             crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(&selected)
         );
+        // Missing nonzero ID: dictionary_wrong; missing ID 0: no dictionary.
+        let mut found = None;
+        assert_eq!(
+            crate::common::error::ERR_getErrorCode(ZSTD_DCtx_getFrameDDict(&dctx, 0xFFFF, &mut found)),
+            ErrorCode::DictionaryWrong
+        );
+        assert_eq!(ZSTD_DCtx_getFrameDDict(&dctx, 0, &mut found), 0);
+        assert!(found.is_none());
     }
 
     #[test]
@@ -5295,12 +5309,12 @@ mod tests {
         let ctxSize = ZSTD_estimateDCtxSize();
         assert!(ZSTD_initStaticDCtx(&mut bytes[..ctxSize - 1]).is_none());
         assert!(ZSTD_initStaticDCtx(&mut bytes[4..]).is_none());
+        // S39: a new context expects no input until ZSTD_decompressBegin().
         let dctx = ZSTD_initStaticDCtx(&mut bytes[..ctxSize]).expect("static dctx");
-        assert_eq!(
-            ZSTD_nextSrcSizeToDecompress(dctx),
-            ZSTD_startingInputLength(ZSTD_format_e::ZSTD_f_zstd1)
-        );
+        assert_eq!(ZSTD_nextSrcSizeToDecompress(dctx), 0);
         let dstream = ZSTD_initStaticDStream(bytes).expect("static dstream");
+        assert_eq!(ZSTD_nextSrcSizeToDecompress(dstream), 0);
+        assert_eq!(ZSTD_decompressBegin(dstream), 0);
         assert_eq!(
             ZSTD_nextSrcSizeToDecompress(dstream),
             ZSTD_startingInputLength(ZSTD_format_e::ZSTD_f_zstd1)
@@ -6174,8 +6188,11 @@ pub fn ZSTD_decompressDCtx(
 }
 
 /// Rust-only body of `ZSTD_decompressDCtx` taking the per-call repcode and
-/// checksum state explicitly. Upstream:
-/// `ZSTD_decompress_usingDDict(dctx, .., ZSTD_getDDict(dctx))`.
+/// checksum state explicitly. With a `ZSTD_d_refMultipleDDicts` set, each
+/// frame selects its DDict from the set; otherwise the single dictionary
+/// is resolved once for the entire call, including concatenated frames
+/// and single-use prefixes (upstream:
+/// `ZSTD_decompress_usingDDict(dctx, .., ZSTD_getDDict(dctx))`).
 pub(crate) fn ZSTD_decompressDCtx_withState(
     dctx: &mut crate::decompress::zstd_decompress_block::ZSTD_DCtx,
     entropy_rep: &mut crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep,
@@ -6183,8 +6200,14 @@ pub(crate) fn ZSTD_decompressDCtx_withState(
     dst: &mut [u8],
     src: &[u8],
 ) -> usize {
+    if dctx.refMultipleDDicts
+        == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+        && dctx.ddictSet.is_some()
+    {
+        return ZSTD_decompressMultiFrame_internal(dctx, entropy_rep, xxh, dst, src, &[], None, true);
+    }
     let ddict = ZSTD_getDDict(dctx);
-    ZSTD_decompressMultiFrame_internal(dctx, entropy_rep, xxh, dst, src, &[], ddict.as_ref())
+    ZSTD_decompressMultiFrame_internal(dctx, entropy_rep, xxh, dst, src, &[], ddict.as_ref(), false)
 }
 
 /// Port of upstream's one-shot `ZSTD_decompress` (`zstd.h:176`).
@@ -6227,14 +6250,15 @@ pub fn ZSTD_decompress_usingDict(
 ) -> usize {
     let mut rep = crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default();
     let mut xxh = crate::common::xxhash::XXH64_state_t::default();
-    ZSTD_decompressMultiFrame_internal(dctx, &mut rep, &mut xxh, dst, src, dict, None)
+    ZSTD_decompressMultiFrame_internal(dctx, &mut rep, &mut xxh, dst, src, dict, None, false)
 }
 
 /// Port of `ZSTD_decompressMultiFrame` (`zstd_decompress.c:1070`). Walks
 /// `src` through successive frames and skippable frames, appending each
 /// frame's output to `dst`. Each frame starts from `ZSTD_decompressBegin`
-/// state plus the dictionary: `ddict` when given, else the raw `dict`
-/// bytes (empty = no dictionary).
+/// state plus the dictionary: `ddict` when given, the DDict the frame's
+/// dictID selects from the `ZSTD_d_refMultipleDDicts` set with
+/// `useDDictSet`, else the raw `dict` bytes (empty = no dictionary).
 fn ZSTD_decompressMultiFrame_internal(
     dctx: &mut ZSTD_DCtx,
     entropy_rep: &mut crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep,
@@ -6243,12 +6267,27 @@ fn ZSTD_decompressMultiFrame_internal(
     src: &[u8],
     dict: &[u8],
     ddict: Option<&crate::decompress::zstd_ddict::ZSTD_DDict>,
+    useDDictSet: bool,
 ) -> usize {
     let mut moreThan1Frame = false;
     let mut ip = 0usize;
     let mut op = 0usize;
 
+    debug_assert!(dict.is_empty() || ddict.is_none()); // either dict or ddict set, not both
+    debug_assert!(
+        !useDDictSet
+            || (dctx.refMultipleDDicts
+                == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+                && dctx.ddictSet.is_some()
+                && !dctx.ddictLocal
+                && dctx.ddict.is_none()
+                && dict.is_empty()
+                && ddict.is_none())
+    );
+
     while src.len() - ip >= ZSTD_startingInputLength(dctx.format) {
+        let mut frameDDict = ddict;
+        let selected: Option<crate::decompress::zstd_ddict::ZSTD_DDict>;
         let rem = &src[ip..];
         if dctx.format == ZSTD_format_e::ZSTD_f_zstd1 && rem.len() >= 4 {
             let magicNumber = MEM_readLE32(&rem[..4]);
@@ -6263,8 +6302,23 @@ fn ZSTD_decompressMultiFrame_internal(
             }
         }
 
-        let rc = match ddict {
-            // we were called from ZSTD_decompress_usingDDict
+        if useDDictSet {
+            let mut zfh = ZSTD_FrameHeader::default();
+            let hSize = ZSTD_getFrameHeader_advanced(&mut zfh, rem, dctx.format);
+            // Invalid/incomplete headers must not change dictionary selection.
+            // ZSTD_decompressFrame() will report the header error.
+            if hSize == 0 && zfh.frameType == ZSTD_FrameType_e::ZSTD_frame {
+                let mut found = None;
+                let rc = ZSTD_DCtx_getFrameDDict(dctx, zfh.dictID, &mut found);
+                if crate::common::error::ERR_isError(rc) {
+                    return rc;
+                }
+                selected = found;
+                frameDDict = selected.as_ref();
+            }
+        }
+        let rc = match frameDDict {
+            // Use either the explicit DDict or the one selected from the set.
             Some(dd) => ZSTD_decompressBegin_usingDDict(dctx, dd),
             // this will initialize correctly with no dict if dict is empty
             None => ZSTD_decompressBegin_usingDict(dctx, dict),
@@ -6381,7 +6435,19 @@ pub fn ZSTD_clearDict(dctx: &mut ZSTD_DCtx) {
     dctx.dictUses = ZSTD_dictUses_e::ZSTD_dont_use;
 }
 
+/// Port of `ZSTD_clearDDictSet` (`zstd_decompress.c`): discard the
+/// referenced DDicts (`ZSTD_d_refMultipleDDicts`) without freeing them.
+/// Rust: the set holds shared handles, which are dropped with it.
+fn ZSTD_clearDDictSet(dctx: &mut ZSTD_DCtx) {
+    if let Some(set) = dctx.ddictSet.take() {
+        debug_assert!(dctx.staticSize == 0);
+        ZSTD_freeDDictHashSet(set, dctx.customMem);
+    }
+}
+
 pub const DDICT_HASHSET_MAX_LOAD_FACTOR_COUNT_MULT: usize = 4;
+/// With `..._COUNT_MULT`, a 0.75 load factor without floats: the table
+/// is full when `count * COUNT_MULT >= size * SIZE_MULT`.
 pub const DDICT_HASHSET_MAX_LOAD_FACTOR_SIZE_MULT: usize = 3;
 pub const DDICT_HASHSET_TABLE_BASE_SIZE: usize = 64;
 pub const DDICT_HASHSET_RESIZE_FACTOR: usize = 2;
@@ -6453,7 +6519,8 @@ pub(crate) fn ZSTD_DDictHashSet_expand(
     0
 }
 
-/// Port of `ZSTD_DDictHashSet_getDDict`.
+/// Port of `ZSTD_DDictHashSet_getDDict`. The probe ends at an empty slot;
+/// ID 0 is a valid key (raw-content dictionaries), not an empty slot.
 pub(crate) fn ZSTD_DDictHashSet_getDDict(
     hashSet: &ZSTD_DDictHashSet,
     dictID: u32,
@@ -6501,9 +6568,8 @@ pub(crate) fn ZSTD_DDictHashSet_addDDict(
     ddict: &crate::decompress::zstd_ddict::ZSTD_DDict,
     customMem: crate::compress::zstd_compress::ZSTD_customMem,
 ) -> usize {
-    if hashSet.ddictPtrCount * DDICT_HASHSET_MAX_LOAD_FACTOR_COUNT_MULT / hashSet.ddictPtrTableSize
-        * DDICT_HASHSET_MAX_LOAD_FACTOR_SIZE_MULT
-        != 0
+    if hashSet.ddictPtrCount * DDICT_HASHSET_MAX_LOAD_FACTOR_COUNT_MULT
+        >= hashSet.ddictPtrTableSize * DDICT_HASHSET_MAX_LOAD_FACTOR_SIZE_MULT
     {
         let rc = ZSTD_DDictHashSet_expand(hashSet, customMem);
         if crate::common::error::ERR_isError(rc) {
@@ -6513,24 +6579,38 @@ pub(crate) fn ZSTD_DDictHashSet_addDDict(
     ZSTD_DDictHashSet_emplaceDDict(hashSet, ddict)
 }
 
-/// Port of `ZSTD_DCtx_selectFrameDDict`: when the frame names a dictID that
-/// is registered in `dctx.ddictSet`, switch the referenced DDict to it.
-/// As upstream, only `ddict` and `dictID` change: the tables of a frame
-/// already begun stay those of the previously referenced dictionary.
-pub(crate) fn ZSTD_DCtx_selectFrameDDict(dctx: &mut ZSTD_DCtx) {
-    if dctx.ddict.is_none() {
-        return;
-    }
+/// Port of `ZSTD_DCtx_getFrameDDict` (`zstd_decompress.c`): look up the
+/// DDict for a complete, valid Zstandard frame header. The result is for
+/// this frame only; it does not change the single-DDict state.
+///
+/// Returns `dictionary_wrong` if the set does not contain a requested
+/// nonzero ID. For ID 0, returns the registered DDict, or `None` to use no
+/// dictionary. Must be called before installing the dictionary's decoding
+/// state. Rust: `*ddict` receives a shared handle.
+pub(crate) fn ZSTD_DCtx_getFrameDDict(
+    dctx: &ZSTD_DCtx,
+    dictID: u32,
+    ddict: &mut Option<crate::decompress::zstd_ddict::ZSTD_DDict>,
+) -> usize {
+    debug_assert!(
+        dctx.refMultipleDDicts
+            == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+    );
+    debug_assert!(!dctx.ddictLocal && dctx.ddict.is_none());
+    debug_assert!(dctx.dictUses == ZSTD_dictUses_e::ZSTD_dont_use);
     let Some(set) = dctx.ddictSet.as_ref() else {
-        return;
+        debug_assert!(false, "ZSTD_DCtx_getFrameDDict without a DDict set");
+        return ERROR(ErrorCode::Generic);
     };
-    let Some(frameDDict) = ZSTD_DDictHashSet_getDDict(set, dctx.fParams.dictID).cloned() else {
-        return;
-    };
-    ZSTD_clearDict(dctx);
-    dctx.dictID = dctx.fParams.dictID;
-    dctx.ddict = Some(frameDDict);
-    dctx.dictUses = ZSTD_dictUses_e::ZSTD_use_indefinitely;
+    let frameDDict = ZSTD_DDictHashSet_getDDict(set, dictID);
+    if frameDDict.is_none() && dictID != 0 {
+        return ERROR(ErrorCode::DictionaryWrong);
+    }
+    debug_assert!(frameDDict.is_none_or(|d| {
+        crate::decompress::zstd_ddict::ZSTD_getDictID_fromDDict(d) == dictID
+    }));
+    *ddict = frameDDict.cloned();
+    0
 }
 
 /// Port of `ZSTD_getDDict` (`zstd_decompress.c:1180`): the dictionary to
@@ -6539,6 +6619,7 @@ pub(crate) fn ZSTD_DCtx_selectFrameDDict(dctx: &mut ZSTD_DCtx) {
 pub(crate) fn ZSTD_getDDict(
     dctx: &mut ZSTD_DCtx,
 ) -> Option<crate::decompress::zstd_ddict::ZSTD_DDict> {
+    debug_assert!(dctx.ddictSet.is_none());
     match dctx.dictUses {
         ZSTD_dictUses_e::ZSTD_dont_use => {
             ZSTD_clearDict(dctx);
@@ -6580,6 +6661,9 @@ pub fn ZSTD_initDCtx_internal(
 ) {
     dctx.customMem = customMem;
     dctx.staticSize = 0;
+    dctx.streamStage = ZSTD_dStreamStage::zdss_init;
+    dctx.stage = ZSTD_dStage::ZSTDds_getFrameHeaderSize;
+    dctx.expected = 0; // ZSTD_decompressContinue() requires ZSTD_decompressBegin() first
     dctx.isFrameDecompression = 1;
     ZSTD_clearDict(dctx);
     ZSTD_DCtx_resetParameters(dctx);
@@ -6707,16 +6791,15 @@ fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
     ZSTD_DCtx_resetFrameState(dctx);
 }
 
-/// Rust-only helper: clears the bufferless-API stage and the history of
-/// a session being reset, so `ZSTD_decompressContinue` /
-/// `ZSTD_nextSrcSizeToDecompress` start from a frame header. The next
-/// frame's dictionary and entropy state come from
-/// `ZSTD_decompressBegin_usingDDict`, as upstream.
+/// Rust-only part of a session reset. As upstream, the bufferless-API
+/// state (stage, expected size, history, `fParams`) is left alone:
+/// `ZSTD_DCtx_reset()` does not replace `ZSTD_decompressBegin()`, and an
+/// interrupted frame must be restarted from its beginning. Only the
+/// shared handle of the DDict the literal decoder references is released,
+/// keeping its Huffman table: upstream's reset leaves `HUFptr` and
+/// `litEntropy` alone, so treeless literals still decode afterwards.
 fn ZSTD_DCtx_resetFrameState(dctx: &mut ZSTD_DCtx) {
     dctx.isFrameDecompression = 1;
-    // Release the DDict the literal decoder references, keeping its
-    // Huffman table: upstream's reset leaves `HUFptr` and `litEntropy`
-    // alone, so treeless literals still decode afterwards.
     if let Some(ddict) = dctx.hufDict.take() {
         match ddict.huffman_table() {
             Some(table) if table.len() == dctx.hufTable.len() => {
@@ -6725,20 +6808,6 @@ fn ZSTD_DCtx_resetFrameState(dctx: &mut ZSTD_DCtx) {
             _ => dctx.litEntropy = 0,
         }
     }
-    dctx.expected = ZSTD_startingInputLength(dctx.format);
-    dctx.stage = ZSTD_dStage::ZSTDds_getFrameHeaderSize;
-    dctx.processedCSize = 0;
-    dctx.decodedSize = 0;
-    dctx.bType = crate::decompress::zstd_decompress_block::blockType_e::bt_reserved;
-    dctx.rleSize = 0;
-    dctx.headerSize = 0;
-    dctx.validateChecksum = 0;
-    // `fParams` is kept, as upstream's session reset keeps it: a stream
-    // with `ZSTD_d_refMultipleDDicts` selects its DDict from it before the
-    // next header is complete (`zdss_loadHeader`).
-    dctx.headerBuffer.fill(0);
-    dctx.historyBuffer.clear();
-    crate::common::xxhash::XXH64_reset(&mut dctx.xxhState, 0);
 }
 
 /// Port of `ZSTD_DCtx_loadDictionary`. Configures the DCtx with a
@@ -6791,7 +6860,8 @@ pub fn ZSTD_DCtx_refPrefix_advanced(
 
 /// Port of `ZSTD_DCtx_loadDictionary_advanced` (`zstd_decompress.c:1704`):
 /// digest `dict` into a context-owned DDict used for every following
-/// frame. Both load methods copy (GH #2).
+/// frame. Both load methods copy (GH #2). Any load (an empty one too)
+/// discards the `ZSTD_d_refMultipleDDicts` set, without disabling the mode.
 pub fn ZSTD_DCtx_loadDictionary_advanced(
     dctx: &mut ZSTD_DCtx,
     dict: &[u8],
@@ -6802,19 +6872,25 @@ pub fn ZSTD_DCtx_loadDictionary_advanced(
         return ERROR(ErrorCode::StageWrong);
     }
     ZSTD_clearDict(dctx);
+    ZSTD_clearDDictSet(dctx);
     if !dict.is_empty() {
         // A static DCtx can't allocate an internal DDict.
         if dctx.staticSize != 0 {
             return ERROR(ErrorCode::MemoryAllocation);
         }
-        // Upstream reports a failed `ZSTD_createDDict_advanced` (including
-        // a corrupted dictionary) as `memory_allocation`.
-        let Some(ddict) = crate::decompress::zstd_ddict::ZSTD_createDDict_advanced(
+        let mut ddictLocal = None;
+        let rc = crate::decompress::zstd_ddict::ZSTD_createDDict_advanced_internal(
+            &mut ddictLocal,
             dict,
             dictLoadMethod,
             dictContentType,
-        ) else {
-            return ERROR(ErrorCode::MemoryAllocation);
+            dctx.customMem,
+        );
+        if crate::common::error::ERR_isError(rc) {
+            return rc;
+        }
+        let Some(ddict) = ddictLocal else {
+            return ERROR(ErrorCode::Generic);
         };
         dctx.ddict = Some(*ddict);
         dctx.ddictLocal = true;
@@ -6836,10 +6912,13 @@ pub fn ZSTD_DCtx_loadDictionary_byReference(dctx: &mut ZSTD_DCtx, dict: &[u8]) -
 }
 
 /// Port of `ZSTD_DCtx_refDDict` (`zstd_decompress.c:1780`). References
-/// `ddict` for every following frame (a shared handle, no copy) and, with
-/// `ZSTD_d_refMultipleDDicts`, registers it for selection by dictID. The
-/// table of registered DDicts is freed by `ZSTD_DCtx_reset()` with
-/// `ZSTD_reset_parameters` or `ZSTD_reset_session_and_parameters`.
+/// `ddict` for every following frame (a shared handle, no copy) or, with
+/// `ZSTD_d_refMultipleDDicts`, registers it in the set from which each
+/// frame selects its DDict by dictID. Either way it discards a loaded
+/// dictionary or prefix. The set is freed by `refDDict(NULL)`,
+/// `ZSTD_DCtx_reset()` with `ZSTD_reset_parameters` or
+/// `ZSTD_reset_session_and_parameters`, any dictionary or prefix load, and
+/// by disabling `ZSTD_d_refMultipleDDicts`.
 pub fn ZSTD_DCtx_refDDict(
     dctx: &mut ZSTD_DCtx,
     ddict: &crate::decompress::zstd_ddict::ZSTD_DDict,
@@ -6859,8 +6938,6 @@ pub(crate) fn ZSTD_DCtx_refDDict_internal(
     }
     ZSTD_clearDict(dctx);
     if let Some(ddict) = ddict {
-        dctx.ddict = Some(ddict.clone());
-        dctx.dictUses = ZSTD_dictUses_e::ZSTD_use_indefinitely;
         if dctx.refMultipleDDicts
             == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
         {
@@ -6871,14 +6948,20 @@ pub(crate) fn ZSTD_DCtx_refDDict_internal(
                 };
                 dctx.ddictSet = Some(set);
             }
+            // Impossible on a static DCtx: the set can't have been allocated.
+            debug_assert!(dctx.staticSize == 0);
             let set = dctx.ddictSet.as_mut().unwrap();
             let rc = ZSTD_DDictHashSet_addDDict(set, ddict, customMem);
             if crate::common::error::ERR_isError(rc) {
                 return rc;
             }
+        } else {
+            debug_assert!(dctx.ddictSet.is_none());
+            dctx.ddict = Some(ddict.clone());
+            dctx.dictUses = ZSTD_dictUses_e::ZSTD_use_indefinitely;
         }
-    } else if let Some(set) = dctx.ddictSet.take() {
-        ZSTD_freeDDictHashSet(set, dctx.customMem);
+    } else {
+        ZSTD_clearDDictSet(dctx);
     }
     0
 }
@@ -7006,6 +7089,16 @@ pub fn ZSTD_DCtx_setParameter(dctx: &mut ZSTD_DCtx, param: ZSTD_dParameter, valu
             if dctx.staticSize != 0 {
                 return ERROR(ErrorCode::ParameterUnsupported);
             }
+            if value
+                == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refSingleDDict
+                    as i32
+                && dctx.ddictSet.is_some()
+            {
+                // No dictionary from the set is inherited by single-DDict mode.
+                debug_assert!(dctx.ddict.is_none() && !dctx.ddictLocal);
+                debug_assert!(dctx.dictUses == ZSTD_dictUses_e::ZSTD_dont_use);
+                ZSTD_clearDDictSet(dctx);
+            }
             dctx.refMultipleDDicts = if value == 0 {
                 crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refSingleDDict
             } else {
@@ -7087,9 +7180,7 @@ pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usi
         // `dictID`, `ddict_rep`, and `dictUses` that a direct
         // field-by-field reset would miss.
         ZSTD_clearDict(dctx);
-        if let Some(set) = dctx.ddictSet.take() {
-            ZSTD_freeDDictHashSet(set, dctx.customMem);
-        }
+        ZSTD_clearDDictSet(dctx);
         ZSTD_DCtx_resetParameters(dctx);
     }
     if clear_session {
@@ -7336,7 +7427,8 @@ pub fn ZSTD_isSkippableFrame(src: &[u8]) -> u32 {
 /// `headerSize` must be the exact size returned by
 /// `ZSTD_frameHeaderSize_internal`. Populates `dctx.fParams`, checks
 /// dictionary compatibility, initializes checksum state, and accounts
-/// for consumed compressed header bytes.
+/// for consumed compressed header bytes. The dictionary's decoding state
+/// must already be installed.
 pub fn ZSTD_decodeFrameHeader(dctx: &mut ZSTD_DCtx, src: &[u8], headerSize: usize) -> usize {
     use crate::common::xxhash::XXH64_reset;
 
@@ -7349,13 +7441,6 @@ pub fn ZSTD_decodeFrameHeader(dctx: &mut ZSTD_DCtx, src: &[u8], headerSize: usiz
     }
     if result != 0 {
         return ERROR(ErrorCode::SrcSizeWrong);
-    }
-    // Reference DDict requested by frame if dctx references multiple ddicts
-    if dctx.refMultipleDDicts
-        == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
-        && dctx.ddictSet.is_some()
-    {
-        ZSTD_DCtx_selectFrameDDict(dctx);
     }
     if dctx.fParams.dictID != 0 && dctx.dictID != dctx.fParams.dictID {
         return ERROR(ErrorCode::DictionaryWrong);
@@ -7439,7 +7524,7 @@ pub fn ZSTD_decompress_usingDDict(
 ) -> usize {
     let mut rep = crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default();
     let mut xxh = crate::common::xxhash::XXH64_state_t::default();
-    ZSTD_decompressMultiFrame_internal(dctx, &mut rep, &mut xxh, dst, src, &[], Some(ddict))
+    ZSTD_decompressMultiFrame_internal(dctx, &mut rep, &mut xxh, dst, src, &[], Some(ddict), false)
 }
 
 /// Port of `ZSTD_decompress_insertDictionary` (`zstd_decompress.c:1539`).
@@ -7636,29 +7721,25 @@ pub fn ZSTD_loadDEntropy(dctx: &mut ZSTD_DCtx, repOut: &mut [u32; 3], dict: &[u8
     pos
 }
 
-/// Port of `ZSTD_decompressMultiFrame` (`zstd_decompress.c:1070`).
-/// Walks `src` through successive frames + skippable frames,
-/// concatenating their decompressed output into `dst`. Either `dict`
-/// or `ddict` may be supplied (not both) — the DDict's raw content
-/// is extracted as the effective dict.
-///
-/// v0.1 delegates to `ZSTD_decompress_usingDict` which already
-/// handles multi-frame walk + skippable-frame skipping; the wrapper
-/// exists for API-surface parity with upstream's exported name.
+/// `ZSTD_decompressMultiFrame` (`zstd_decompress.c:1070`) with upstream's
+/// argument list: walks `src` through successive frames + skippable
+/// frames, concatenating their decompressed output into `dst`. Either
+/// `dict` or `ddict` may be supplied (not both); `useDDictSet` selects
+/// each frame's DDict from the `ZSTD_d_refMultipleDDicts` set. The body is
+/// `ZSTD_decompressMultiFrame_internal`.
 pub fn ZSTD_decompressMultiFrame(
     dctx: &mut ZSTD_DCtx,
     dst: &mut [u8],
     src: &[u8],
     dict: &[u8],
     ddict: Option<&crate::decompress::zstd_ddict::ZSTD_DDict>,
+    useDDictSet: i32,
 ) -> usize {
-    debug_assert!(
-        dict.is_empty() || ddict.is_none(),
-        "dict xor ddict, not both"
-    );
     let mut rep = crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default();
     let mut xxh = crate::common::xxhash::XXH64_state_t::default();
-    ZSTD_decompressMultiFrame_internal(dctx, &mut rep, &mut xxh, dst, src, dict, ddict)
+    ZSTD_decompressMultiFrame_internal(
+        dctx, &mut rep, &mut xxh, dst, src, dict, ddict, useDDictSet != 0,
+    )
 }
 
 /// Port of `ZSTD_getFrameContentSize`. Returns the declared
@@ -8253,7 +8334,9 @@ fn ZSTD_decompressBegin_usingOptDDict(
 
 /// Port of `ZSTD_decompressContinue`. Legacy block-level decode —
 /// callers must feed exactly the chunk kind and size reported by
-/// `ZSTD_nextInputType()` / `ZSTD_nextSrcSizeToDecompress()`.
+/// `ZSTD_nextInputType()` / `ZSTD_nextSrcSizeToDecompress()`. The frame
+/// must first be initialized with `ZSTD_decompressBegin()` or one of its
+/// dictionary-taking variants; `ZSTD_DCtx_reset()` does not replace this.
 pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8]) -> usize {
     use crate::common::error::{ErrorCode, ERROR};
     use crate::common::mem::MEM_readLE32;
@@ -8264,6 +8347,10 @@ pub fn ZSTD_decompressContinue(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8])
         ZSTD_getcBlockSize,
     };
 
+    // The previous frame is finished, or the context was never initialized.
+    if dctx.stage == ZSTD_dStage::ZSTDds_getFrameHeaderSize && dctx.expected == 0 {
+        return ERROR(ErrorCode::StageWrong);
+    }
     if ZSTD_blockStageAfterError(dctx) {
         return ERROR(ErrorCode::SrcSizeWrong);
     }
@@ -9031,6 +9118,10 @@ pub fn ZSTD_decompressStream(
     let oend = output.len();
     let mut op = ostart;
     let mut someMoreWork = true;
+    let mut frameDDict: Option<crate::decompress::zstd_ddict::ZSTD_DDict>;
+    let useDDictSet = zds.refMultipleDDicts
+        == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
+        && zds.ddictSet.is_some();
 
     let rc = ZSTD_checkOutBuffer(zds, output, *output_pos);
     if ERR_isError(rc) {
@@ -9057,14 +9148,6 @@ pub fn ZSTD_decompressStream(
                     &zds.headerBuffer[..zds.lhSize],
                     zds.format,
                 );
-                // As upstream, this runs on every header load, with whatever
-                // `fParams` holds (stale or zeroed until the header is complete).
-                if zds.refMultipleDDicts
-                    == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
-                    && zds.ddictSet.is_some()
-                {
-                    ZSTD_DCtx_selectFrameDDict(zds);
-                }
                 if ERR_isError(hSize) {
                     return hSize;
                 }
@@ -9099,6 +9182,17 @@ pub fn ZSTD_decompressStream(
                     continue;
                 }
 
+                // Select only after a complete ordinary frame header is
+                // available, before any dictionary-backed decoding state is
+                // installed.
+                frameDDict = None;
+                if useDDictSet && zds.fParams.frameType == ZSTD_FrameType_e::ZSTD_frame {
+                    let rc = ZSTD_DCtx_getFrameDDict(zds, zds.fParams.dictID, &mut frameDDict);
+                    if ERR_isError(rc) {
+                        return rc;
+                    }
+                }
+
                 // check for single-pass mode opportunity
                 if zds.fParams.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN
                     && zds.fParams.frameType != ZSTD_FrameType_e::ZSTD_skippableFrame
@@ -9108,7 +9202,7 @@ pub fn ZSTD_decompressStream(
                         ZSTD_findFrameCompressedSize_advanced(&input[istart..iend], zds.format);
                     if cSize <= iend - istart {
                         // shortcut : using single-pass mode
-                        let ddict = ZSTD_getDDict(zds);
+                        let ddict = if useDDictSet { frameDDict } else { ZSTD_getDDict(zds) };
                         let mut rep =
                             crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default();
                         let mut xxh = crate::common::xxhash::XXH64_state_t::default();
@@ -9120,6 +9214,7 @@ pub fn ZSTD_decompressStream(
                             &input[istart..istart + cSize],
                             &[],
                             ddict.as_ref(),
+                            false,
                         );
                         if ERR_isError(decompressedSize) {
                             return decompressedSize;
@@ -9144,7 +9239,7 @@ pub fn ZSTD_decompressStream(
                 }
 
                 // Consume header (see ZSTDds_decodeFrameHeader)
-                let ddict = ZSTD_getDDict(zds);
+                let ddict = if useDDictSet { frameDDict } else { ZSTD_getDDict(zds) };
                 let rc = ZSTD_decompressBegin_usingOptDDict(zds, ddict.as_ref());
                 if ERR_isError(rc) {
                     return rc;

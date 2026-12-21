@@ -253,6 +253,24 @@ memory, the copies make Rust's output differ (it stays decodable):
     `dstCapacity` below the frame header size: upstream ignores the
     frame-header error and advances its output pointer by the error code;
     Rust returns `dstSize_tooSmall`.
+  - Found by `zstd-parity dapiseq` in misuse mode (`DAPISEQ_MISUSE=1`):
+    `ZSTD_decompressStream` resumed without a reset after a call that runs
+    `ZSTD_decompressBegin` on the same context (bufferless
+    `ZSTD_decompressBegin*` / `ZSTD_decompressContinue`, block-level, or
+    one-shot), while the stream was in the middle of a skippable frame.
+    Loading a skippable frame counts the skipped bytes in `zds->inPos`
+    without copying them, so `inPos` can exceed `inBuffSize` (4 bytes when
+    no ordinary frame was streamed before). `ZSTD_decompressBegin` sets
+    `dctx->stage` to a frame-header stage, so the next
+    `ZSTD_decompressStream` (still in `zdss_load`) treats the frame as
+    ordinary: its bound check `toLoad > inBuffSize - inPos` underflows and
+    passes, and `ZSTD_limitCopy(inBuff + inPos, …)` writes the input past
+    the buffer (heap overflow; glibc then aborts with e.g. `realloc():
+    invalid old size`). Minimal pattern: stream part of a skippable frame
+    (e.g. a truncated one), `ZSTD_decompressBegin`, then stream more input.
+    Rust drops the stream's state on `ZSTD_decompressBegin` (see above) and
+    returns an error. dapiseq skips that C call (soft class `UpstreamUb`,
+    the sequence ends; see tools/parity/README.md).
 - Upstream reads uninitialized memory when an accepted dictionary's
   match-length (or literal-length / offset) table does not cover every
   symbol and the optimal parser seeds its prices from the dictionary

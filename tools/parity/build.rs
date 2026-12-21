@@ -36,6 +36,8 @@ fn main() {
     let csrc = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     println!("cargo:rerun-if-changed={}", csrc.display());
     build.file(csrc.join("parity_alloc.c"));
+    // csrc/parity_dctx.c reads ZSTD_DCtx internals (dapiseq misuse mode).
+    build.file(csrc.join("parity_dctx.c"));
     build.flag("-include").flag(csrc.join("parity_alloc.h").to_str().unwrap());
     build
         .include(&lib)

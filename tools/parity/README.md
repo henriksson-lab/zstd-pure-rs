@@ -177,10 +177,19 @@ reported as soft `Window` and ends the sequence.
 
 `DAPISEQ_MISUSE=1` also keeps using a stream after an error or after a
 one-shot / bufferless call without a reset, and counts only Rust panics.
-Upstream's state is undefined there and it corrupts its heap within a few
-hundred sequences, so combine it with `DAPISEQ_RUST_ONLY=1` (Rust side only,
-its own results drive the sequence). `DAPISEQ_TRACE_SEED=1` prints each seed
-before it runs.
+Upstream's state is undefined there. One case corrupts upstream's heap: a
+stream stopped inside a skippable frame, then `ZSTD_decompressBegin` (from
+a bufferless, block-level or one-shot call), then more streaming input;
+the stale `inPos` overflows the input buffer (`docs/PARITY_STATUS.md`,
+upstream memory errors on API misuse). Before each C `ZSTD_decompressStream`
+the harness checks for that state (`csrc/parity_dctx.c` reads the
+`ZSTD_DCtx` fields); if it is there, the C call is skipped, the Rust call
+still runs (a panic is hard), and the sequence ends, counted as soft
+`UpstreamUb`. The state is unreachable in valid usage; outside misuse mode
+reaching it is reported as a hard "harness bug". `DAPISEQ_C_UB=1` makes the
+C call anyway (to reproduce the overflow under AddressSanitizer).
+`DAPISEQ_RUST_ONLY=1` runs the Rust side only (its own results drive the
+sequence). `DAPISEQ_TRACE_SEED=1` prints each seed before it runs.
 
 ## seqdiff, blkdiff (debugging aids)
 

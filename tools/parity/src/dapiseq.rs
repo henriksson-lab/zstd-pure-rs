@@ -73,6 +73,10 @@ extern "C" {
     pub fn ZSTD_initDStream_usingDict(d: *mut DCtx, dict: *const c_void, n: usize) -> usize;
     pub fn ZSTD_initDStream_usingDDict(d: *mut DCtx, dd: *const DDict) -> usize;
     pub fn ZSTD_resetDStream(d: *mut DCtx) -> usize;
+    /// csrc/parity_dctx.c: the stream is mid-load with a stale skippable-frame
+    /// `inPos` after a foreign `ZSTD_decompressBegin` (misuse only); the next
+    /// `ZSTD_decompressStream` would write past upstream's input buffer.
+    pub fn zstd_parity_dstream_stale_skip_load(d: *const DCtx) -> c_int;
     pub fn ZSTD_decompressBegin(d: *mut DCtx) -> usize;
     pub fn ZSTD_decompressBegin_usingDict(d: *mut DCtx, dict: *const c_void, n: usize) -> usize;
     pub fn ZSTD_decompressBegin_usingDDict(d: *mut DCtx, dd: *const DDict) -> usize;
@@ -493,6 +497,9 @@ enum Sev {
     ErrState,
     /// Documented: offsets beyond a window shrunk by the corruption.
     Window,
+    /// Misuse mode only: upstream would corrupt its heap on this call (see
+    /// `Pair::c_ub`); the C call is skipped and the sequence ends.
+    UpstreamUb,
 }
 
 fn classify(c: &[Obs], r: &[Obs]) -> Option<(Sev, String)> {
@@ -711,6 +718,25 @@ impl<'a> Pair<'a> {
             Op::Continue { i, from, n, .. } => from + n <= self.bin[i].len(),
             Op::Insert { n, .. } => n <= self.oin.len(),
             _ => true,
+        }
+    }
+
+    /// Whether running `op` on the C side is upstream memory corruption
+    /// rather than a result to compare: a `ZSTD_decompressStream` whose
+    /// stream was left loading a skippable frame and whose context then went
+    /// through `ZSTD_decompressBegin` (bufferless, block-level or one-shot
+    /// call) without a reset. Its stale `inPos` exceeds the input buffer and
+    /// the bound check underflows (docs/PARITY_STATUS.md). Unreachable in
+    /// valid usage. `DAPISEQ_C_UB=1` makes the C call anyway (to reproduce
+    /// the overflow, e.g. under AddressSanitizer).
+    fn c_ub(&self, op: &Op) -> bool {
+        static RUN_ANYWAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *RUN_ANYWAY.get_or_init(|| std::env::var_os("DAPISEQ_C_UB").is_some()) {
+            return false;
+        }
+        match *op {
+            Op::Stream { i, .. } => unsafe { cx::zstd_parity_dstream_stale_skip_load(self.c.d[i]) != 0 },
+            _ => false,
         }
     }
 
@@ -1146,7 +1172,8 @@ impl<'a> Driver<'a> {
         self.nops += 1;
         self.steps.push(Step::Op(op.clone(), corrupt));
         let rust_only = std::env::var_os("DAPISEQ_RUST_ONLY").is_some();
-        let co = if rust_only { Vec::new() } else { self.pair.exec_c(&op) };
+        let c_ub = !rust_only && self.pair.c_ub(&op);
+        let co = if rust_only || c_ub { Vec::new() } else { self.pair.exec_c(&op) };
         let ro = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pair.exec_r(&op))) {
             Ok(v) => v,
             Err(e) => {
@@ -1158,6 +1185,31 @@ impl<'a> Driver<'a> {
                 vec![Obs::Panic(msg)]
             }
         };
+        if c_ub {
+            // Upstream would write past its input buffer here: skip the C
+            // call, still check the Rust side for a panic, end the sequence
+            // (the two contexts are no longer comparable).
+            let panicked = matches!(ro.first(), Some(Obs::Panic(_)));
+            let full = format!(
+                "UpstreamUb at op #{} {:?}: C skipped (stale skippable-frame stream after decompressBegin); Rust [{}]",
+                self.log.len(),
+                op,
+                ro.iter().map(fmt_obs).collect::<Vec<_>>().join(", ")
+            );
+            if self.verbose {
+                println!("#{} {:?} -> C skipped (upstream UB)\n  DIFF {full}", self.log.len(), op);
+            }
+            self.log.push(full.clone());
+            if panicked {
+                self.hard = Some(format!("Panic {full}"));
+            } else if !misuse() {
+                // the harness only reaches this state by misuse
+                self.hard = Some(format!("harness bug: {full}"));
+            } else {
+                self.soft.push((Sev::UpstreamUb, full));
+            }
+            return None;
+        }
         let co = if rust_only { ro.clone() } else { co };
         let line = format!(
             "#{} {:?}{} -> C [{}]",
@@ -1819,6 +1871,9 @@ fn replay(corpus: &Corpus, steps: &[Step], verbose: bool, soft: bool) -> Option<
             Step::Op(op, corrupt) => {
                 if !pair.valid(op) {
                     continue;
+                }
+                if pair.c_ub(op) {
+                    break;
                 }
                 let co = pair.exec_c(op);
                 let ro = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pair.exec_r(op))) {

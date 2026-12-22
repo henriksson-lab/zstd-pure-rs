@@ -88,8 +88,15 @@ full move to `dev`. Order of work:
 3. Compressor: S185, S186, S187, S168, S174.
 4. Dictionary builder: S145, S160, S195.
 5. CLI: S133, S141, S143, S144, S147, S150, S151, S159.
-6. Decide: S154 (11-bit Huffman code limit in frames). It is format
-   compliance on the decoder side, but it also changes compressed output.
+6. S154 (11-bit Huffman code limit in frames): **port** (user decision,
+   2026-12-22). Cherry-pick order on `v1.6.0-sec`: S154 → S157 → S196 →
+   S198 → S199. Keep the 12-bit bound wherever dictionaries are read
+   (`ENTROPY_TABLE_BYTES`, `HUF_readDTableX2`, `HUF_readCTable`).
+
+Decisions for phase 1: S100/S101 (directory-relative file operations in the
+CLI) use the pure-Rust `rustix` crate as an optional dependency of the `cli`
+feature (user decision, 2026-12-22); the library stays dependency-free.
+Pre-audit notes: `scratchpad/sync/pre_W8_W9.md`, `pre_W10_sec.md`.
 
 ## Step table
 

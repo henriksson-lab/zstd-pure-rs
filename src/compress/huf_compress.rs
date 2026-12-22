@@ -336,29 +336,36 @@ pub fn HUF_readCTable(
     src: &[u8],
     hasZeroWeights: &mut u32,
 ) -> usize {
-    use crate::common::entropy_common::{HUF_readStats, HUF_TABLELOG_ABSOLUTEMAX};
+    use crate::common::entropy_common::{
+        HUF_flags_allowLongCodes, HUF_readStats_wksp, HUF_READ_STATS_WORKSPACE_SIZE_U32,
+        HUF_TABLELOG_ABSOLUTEMAX,
+    };
     const HUF_SYMBOLVALUE_MAX_LOCAL: usize = 255;
-    const HUF_TABLELOG_MAX: u32 = 12;
 
     let mut huffWeight = [0u8; HUF_SYMBOLVALUE_MAX_LOCAL + 1];
     let mut rankVal = [0u32; (HUF_TABLELOG_ABSOLUTEMAX + 1) as usize];
+    let mut statsWksp = [0u32; HUF_READ_STATS_WORKSPACE_SIZE_U32];
     let mut tableLog: u32 = 0;
     let mut nbSymbols: u32 = 0;
 
-    let readSize = HUF_readStats(
+    // get symbol weights : a dictionary can have codes of up to
+    // HUF_TABLELOG_ABSOLUTEMAX bits
+    let readSize = HUF_readStats_wksp(
         &mut huffWeight,
         HUF_SYMBOLVALUE_MAX_LOCAL + 1,
         &mut rankVal,
         &mut nbSymbols,
         &mut tableLog,
         src,
+        &mut statsWksp,
+        HUF_flags_allowLongCodes,
     );
     if crate::common::error::ERR_isError(readSize) {
         return readSize;
     }
     *hasZeroWeights = (rankVal[0] > 0) as u32;
 
-    if tableLog > HUF_TABLELOG_MAX {
+    if tableLog > HUF_TABLELOG_ABSOLUTEMAX {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::TableLogTooLarge);
     }
     if nbSymbols > *maxSymbolValuePtr + 1 {
@@ -389,8 +396,9 @@ pub fn HUF_readCTable(
     }
 
     // Count symbols per rank, compute starting code-value per rank.
-    let mut nbPerRank = [0u16; (HUF_TABLELOG_MAX + 2) as usize];
-    let mut valPerRank = [0u16; (HUF_TABLELOG_MAX + 2) as usize];
+    // support w=0=>n=tableLog+1
+    let mut nbPerRank = [0u16; (HUF_TABLELOG_ABSOLUTEMAX + 2) as usize];
+    let mut valPerRank = [0u16; (HUF_TABLELOG_ABSOLUTEMAX + 2) as usize];
     for elt in ct.iter().take(nbSymbols as usize) {
         nbPerRank[HUF_getNbBits(*elt) as usize] += 1;
     }
@@ -2847,7 +2855,8 @@ mod tests {
     fn huf_workspace_constants_match_upstream() {
         assert_eq!(HUF_CTABLE_WORKSPACE_SIZE_U32, 4 * 256 + 192);
         assert_eq!(HUF_CTABLE_WORKSPACE_SIZE, HUF_CTABLE_WORKSPACE_SIZE_U32 * 4);
-        assert_eq!(HUF_WRITE_CTABLE_WORKSPACE_SIZE, 748);
+        // sizeof(HUF_WriteCTableWksp) on v1.6.0-sec (HUF_TABLELOG_MAX 11).
+        assert_eq!(HUF_WRITE_CTABLE_WORKSPACE_SIZE, 728);
     }
 
     #[test]
@@ -2894,10 +2903,12 @@ mod tests {
     #[test]
     fn huf_format_constants_match_upstream() {
         // Pin the HUF format constants. Upstream spec:
-        //   HUF_TABLELOG_MAX = 12 (max Huffman tree depth)
+        //   HUF_TABLELOG_MAX = 11 (max code length in a frame, RFC 8878 4.2.1)
+        //   HUF_TABLELOG_ABSOLUTEMAX = 12 (DTables, dictionaries)
         //   HUF_SYMBOLVALUE_MAX = 255 (byte alphabet)
         //   HUF_BLOCKSIZE_MAX = 128 KB (matches ZSTD block size)
-        assert_eq!(crate::decompress::huf_decompress::HUF_TABLELOG_MAX, 12);
+        assert_eq!(crate::decompress::huf_decompress::HUF_TABLELOG_MAX, 11);
+        assert_eq!(crate::decompress::huf_decompress::HUF_TABLELOG_ABSOLUTEMAX, 12);
         assert_eq!(HUF_SYMBOLVALUE_MAX, 255);
         assert_eq!(HUF_BLOCKSIZE_MAX, 128 * 1024);
     }

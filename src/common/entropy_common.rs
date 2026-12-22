@@ -67,14 +67,14 @@ pub const fn FSE_DECOMPRESS_WKSP_SIZE(maxTableLog: u32, maxSymbolValue: u32) -> 
 
 // Re-exports — canonical definitions live in huf_decompress.
 pub use crate::decompress::huf_decompress::{
-    HUF_flags_bmi2, HUF_TABLELOG_ABSOLUTEMAX, HUF_TABLELOG_MAX,
+    HUF_flags_allowLongCodes, HUF_flags_bmi2, HUF_TABLELOG_ABSOLUTEMAX, HUF_TABLELOG_MAX,
 };
 
-/// Upstream `HUF_READ_STATS_WORKSPACE_SIZE_U32` (`huf.h:181`). Scratch
+/// Upstream `HUF_READ_STATS_WORKSPACE_SIZE_U32` (`huf.h`). Scratch
 /// u32 count required by `HUF_readStats_wksp`. Upstream folds through
-/// `FSE_DECOMPRESS_WKSP_SIZE_U32(6, HUF_TABLELOG_MAX-1)`.
+/// `FSE_DECOMPRESS_WKSP_SIZE_U32(6, HUF_TABLELOG_ABSOLUTEMAX)`.
 pub const HUF_READ_STATS_WORKSPACE_SIZE_U32: usize =
-    FSE_DECOMPRESS_WKSP_SIZE_U32(6, HUF_TABLELOG_MAX - 1);
+    FSE_DECOMPRESS_WKSP_SIZE_U32(6, HUF_TABLELOG_ABSOLUTEMAX);
 
 /// Upstream `HUF_READ_STATS_WORKSPACE_SIZE` — byte count.
 pub const HUF_READ_STATS_WORKSPACE_SIZE: usize = HUF_READ_STATS_WORKSPACE_SIZE_U32 * 4;
@@ -136,50 +136,41 @@ fn FSE_readNCount_body(
     normalizedCounter: &mut [i16],
     maxSVPtr: &mut u32,
     tableLogPtr: &mut u32,
-    src: &[u8],
+    headerBuffer: &[u8],
     clear_counts: bool,
 ) -> usize {
-    let hbSize = src.len();
-
-    // Upstream: if hbSize < 8, pad into an 8-byte zero-filled buffer and
-    // recurse. We do the same — the returned byte-count is bounded by
-    // the real input size and the validator catches over-read.
-    if hbSize < 8 {
-        let mut buffer = [0u8; 8];
-        buffer[..hbSize].copy_from_slice(src);
-        let countSize = FSE_readNCount_body(
-            normalizedCounter,
-            maxSVPtr,
-            tableLogPtr,
-            &buffer,
-            clear_counts,
-        );
-        if crate::common::error::ERR_isError(countSize) {
-            return countSize;
-        }
-        if countSize > hbSize {
-            return ERROR(ErrorCode::CorruptionDetected);
-        }
-        return countSize;
-    }
-
-    let iend = hbSize;
-    let mut ip: usize = 0;
-    let mut charnum: u32 = 0;
-    let maxSV1 = (*maxSVPtr).wrapping_add(1);
+    let mut charnum: usize = 0;
+    let maxSV1: usize = *maxSVPtr as usize + 1;
     let mut previous0 = false;
+    // The body below only works when hbSize >= 8. For a smaller input, run
+    // it on a zero-padded copy, and reject below if the description needs
+    // any of the padded bytes.
+    let mut buffer = [0u8; 8];
+    let inputSize = headerBuffer.len();
 
-    if normalizedCounter.len() < maxSV1 as usize {
+    let istart: &[u8] = if inputSize < 8 {
+        buffer[..inputSize].copy_from_slice(headerBuffer);
+        &buffer
+    } else {
+        headerBuffer
+    };
+    let hbSize = istart.len();
+    let iend = hbSize;
+    let ilimit = iend - 4;
+    let mut ip: usize = 0;
+    debug_assert!(hbSize >= 8);
+
+    if normalizedCounter.len() < maxSV1 {
         return ERROR(ErrorCode::MaxSymbolValueTooSmall);
     }
 
-    // Zero out the counter; symbols not present stay at 0.
+    // init: all symbols not present in NCount have a frequency of 0.
     if clear_counts {
-        normalizedCounter[..maxSV1 as usize].fill(0);
+        normalizedCounter[..maxSV1].fill(0);
     }
 
-    let mut bitStream: u32 = MEM_readLE32(&src[ip..]);
-    let mut nbBits = ((bitStream & 0xF) + FSE_MIN_TABLELOG) as i32;
+    let mut bitStream: u32 = MEM_readLE32(&istart[ip..]);
+    let mut nbBits = ((bitStream & 0xF) + FSE_MIN_TABLELOG) as i32; // extract tableLog
     if nbBits > FSE_TABLELOG_ABSOLUTE_MAX as i32 {
         return ERROR(ErrorCode::TableLogTooLarge);
     }
@@ -196,40 +187,55 @@ fn FSE_readNCount_body(
             // triple-zero repeat is encoded. Setting the high bit
             // avoids UB on ~0u32.
             let mut repeats = (ZSTD_countTrailingZeros32(!bitStream | 0x8000_0000) >> 1) as i32;
+            let mut repeatOverflow = false;
             while repeats >= 12 {
                 charnum += 3 * 12;
-                if ip <= iend - 7 {
+                // Stop once the repeat run passes the symbol limit.
+                if charnum >= maxSV1 {
+                    repeatOverflow = true;
+                    break;
+                }
+                if ip + 3 <= ilimit {
                     ip += 3;
                 } else {
-                    bitCount -= 8 * (iend as i32 - 7 - ip as i32);
-                    bitCount &= 31;
-                    ip = iend - 4;
+                    bitCount -= 8 * (ilimit as i32 - 3 - ip as i32);
+                    ip = ilimit;
                 }
-                bitStream = MEM_readLE32(&src[ip..]) >> bitCount;
+                bitStream = if bitCount < 32 { MEM_readLE32(&istart[ip..]) >> bitCount } else { 0 };
                 repeats = (ZSTD_countTrailingZeros32(!bitStream | 0x8000_0000) >> 1) as i32;
             }
-            charnum += 3 * repeats as u32;
+            if repeatOverflow {
+                break;
+            }
+            charnum += 3 * repeats as usize;
             bitStream >>= 2 * repeats;
             bitCount += 2 * repeats;
 
             // Add the final repeat which is NOT 0b11.
             debug_assert!(bitStream & 3 < 3);
-            charnum += bitStream & 3;
+            charnum += (bitStream & 3) as usize;
             bitCount += 2;
 
+            // This is an error, but break and return an error at the end,
+            // because returning out of a loop makes it harder for the
+            // compiler to optimize.
             if charnum >= maxSV1 {
                 break;
             }
 
-            if ip <= iend - 7 || (ip + (bitCount >> 3) as usize <= iend - 4) {
+            // We don't need to set the normalized count to 0 because we
+            // already memset the whole buffer to 0.
+
+            debug_assert!(ip <= ilimit);
+            if ip + 3 <= ilimit || (ilimit - ip) >= (bitCount >> 3) as usize {
+                debug_assert!((bitCount >> 3) <= 3); // For first condition to work
                 ip += (bitCount >> 3) as usize;
                 bitCount &= 7;
             } else {
-                bitCount -= 8 * (iend as i32 - 4 - ip as i32);
-                bitCount &= 31;
-                ip = iend - 4;
+                bitCount -= 8 * (ilimit - ip) as i32;
+                ip = ilimit;
             }
-            bitStream = MEM_readLE32(&src[ip..]) >> bitCount;
+            bitStream = if bitCount < 32 { MEM_readLE32(&istart[ip..]) >> bitCount } else { 0 };
         }
 
         let max = (2 * threshold - 1) - remaining;
@@ -246,21 +252,25 @@ fn FSE_readNCount_body(
         }
 
         count -= 1; // extra accuracy
+        // When it matters (small blocks), this is a predictable branch,
+        // because we don't use -1.
         if count >= 0 {
             remaining -= count;
         } else {
             debug_assert_eq!(count, -1);
             remaining += count;
         }
-        if charnum as usize >= normalizedCounter.len() {
+        if charnum >= normalizedCounter.len() {
             return ERROR(ErrorCode::MaxSymbolValueTooSmall);
         }
-        normalizedCounter[charnum as usize] = count as i16;
+        normalizedCounter[charnum] = count as i16;
         charnum += 1;
         previous0 = count == 0;
 
         debug_assert!(threshold > 1);
         if remaining < threshold {
+            // This branch can be folded into the threshold update
+            // condition because we know that threshold > 1.
             if remaining <= 1 {
                 break;
             }
@@ -271,29 +281,42 @@ fn FSE_readNCount_body(
             break;
         }
 
-        if ip <= iend - 7 || (ip + (bitCount >> 3) as usize <= iend - 4) {
+        debug_assert!(ip <= ilimit);
+        if ip + 3 <= ilimit || (ilimit - ip) >= (bitCount >> 3) as usize {
             ip += (bitCount >> 3) as usize;
             bitCount &= 7;
         } else {
-            bitCount -= 8 * (iend as i32 - 4 - ip as i32);
-            bitCount &= 31;
-            ip = iend - 4;
+            bitCount -= 8 * (ilimit - ip) as i32;
+            ip = ilimit;
         }
-        bitStream = MEM_readLE32(&src[ip..]) >> bitCount;
+        bitStream = if bitCount < 32 { MEM_readLE32(&istart[ip..]) >> bitCount } else { 0 };
     }
 
     if remaining != 1 {
         return ERROR(ErrorCode::CorruptionDetected);
     }
+    // Only possible when there are too many zeros.
     if charnum > maxSV1 {
         return ERROR(ErrorCode::MaxSymbolValueTooSmall);
     }
     if bitCount > 32 {
         return ERROR(ErrorCode::CorruptionDetected);
     }
-    *maxSVPtr = charnum.wrapping_sub(1);
-    ip += ((bitCount + 7) >> 3) as usize;
-    ip
+    // The last count read brought `remaining` down to 1. It is the entire
+    // table only if no other symbol has a nonzero probability, which is
+    // invalid: "there must be two or more symbols with nonzero probability".
+    if normalizedCounter[charnum - 1] == (1i32 << *tableLogPtr) as i16 {
+        return ERROR(ErrorCode::CorruptionDetected);
+    }
+    *maxSVPtr = (charnum - 1) as u32;
+
+    let bytesRead = ip + ((bitCount + 7) >> 3) as usize;
+    debug_assert!(bytesRead <= hbSize);
+    // This can happen in the hbSize < 8 case
+    if bytesRead > inputSize {
+        return ERROR(ErrorCode::CorruptionDetected);
+    }
+    bytesRead
 }
 
 /// Port of `FSE_readNCount_bmi2`. Our scalar path does not benefit from
@@ -336,7 +359,11 @@ pub fn HUF_readStats(
 /// the raw layout (`iSize >= 128`, weights packed as half-bytes) and
 /// the FSE-compressed layout (routed through
 /// `fse_decompress::FSE_decompress_wksp_bmi2`). Returns the total
-/// header size consumed.
+/// header size consumed. `rankStats` must hold at least
+/// `HUF_TABLELOG_ABSOLUTEMAX + 1` entries. Weights and the tableLog are
+/// limited to `HUF_TABLELOG_MAX` (11, frames), or to
+/// `HUF_TABLELOG_ABSOLUTEMAX` (12, dictionaries) with
+/// `HUF_flags_allowLongCodes`.
 pub fn HUF_readStats_wksp(
     huffWeight: &mut [u8],
     hwSize: usize,
@@ -347,6 +374,11 @@ pub fn HUF_readStats_wksp(
     workSpace: &mut [u32],
     flags: i32,
 ) -> usize {
+    let maxTableLog = if (flags & HUF_flags_allowLongCodes) != 0 {
+        HUF_TABLELOG_ABSOLUTEMAX
+    } else {
+        HUF_TABLELOG_MAX
+    };
     if src.is_empty() {
         return ERROR(ErrorCode::SrcSizeWrong);
     }
@@ -383,10 +415,16 @@ pub fn HUF_readStats_wksp(
             return ERROR(ErrorCode::CorruptionDetected);
         }
         let bmi2 = (flags & HUF_flags_bmi2) != 0;
+        // max (hwSize-1) values decoded, as last one is implied.
+        // The FSE symbols are the weights themselves, so the tight
+        // bound is maxTableLog (11 in a frame, 12 in a dictionary):
+        // a table description naming a larger symbol is corrupted,
+        // even if the stream never outputs it.
         oSize = crate::common::fse_decompress::FSE_decompress_wksp_bmi2(
             &mut huffWeight[..hwSize - 1],
             &src[1..1 + iSize],
             6,
+            maxTableLog,
             // workspace conversion: re-use the u32 slice as bytes
             bytemuck_u32_as_u8(workSpace),
             bmi2 as i32,
@@ -398,17 +436,17 @@ pub fn HUF_readStats_wksp(
     }
 
     // Reset rank stats.
-    if rankStats.len() < HUF_TABLELOG_MAX as usize + 1 {
+    if rankStats.len() < maxTableLog as usize + 1 {
         return ERROR(ErrorCode::CorruptionDetected);
     }
-    for r in rankStats.iter_mut().take(HUF_TABLELOG_MAX as usize + 1) {
+    for r in rankStats.iter_mut().take(maxTableLog as usize + 1) {
         *r = 0;
     }
     let _ = read_from_fse; // consumed below via oSize
 
     let mut weightTotal: u32 = 0;
     for n in 0..oSize {
-        if huffWeight[n] as u32 > HUF_TABLELOG_MAX {
+        if huffWeight[n] as u32 > maxTableLog {
             return ERROR(ErrorCode::CorruptionDetected);
         }
         rankStats[huffWeight[n] as usize] += 1;
@@ -420,7 +458,7 @@ pub fn HUF_readStats_wksp(
 
     // Derive tableLog and last symbol weight (implied).
     let tableLog = ZSTD_highbit32(weightTotal) + 1;
-    if tableLog > HUF_TABLELOG_MAX {
+    if tableLog > maxTableLog {
         return ERROR(ErrorCode::CorruptionDetected);
     }
     *tableLogPtr = tableLog;
@@ -480,7 +518,7 @@ mod tests {
 
         assert_eq!(FSE_BUILD_DTABLE_WKSP_SIZE(0, 0), 11);
         assert_eq!(FSE_BUILD_DTABLE_WKSP_SIZE_U32(0, 0), 3);
-        assert_eq!(FSE_BUILD_DTABLE_WKSP_SIZE(6, HUF_TABLELOG_MAX - 1), 96);
+        assert_eq!(FSE_BUILD_DTABLE_WKSP_SIZE(6, HUF_TABLELOG_MAX - 1), 94);
         assert_eq!(FSE_BUILD_DTABLE_WKSP_SIZE_U32(6, HUF_TABLELOG_MAX - 1), 24);
         assert_eq!(
             FSE_BUILD_DTABLE_WKSP_SIZE(FSE_TABLELOG_ABSOLUTE_MAX, FSE_MAX_SYMBOL_VALUE),
@@ -491,8 +529,8 @@ mod tests {
             8_322
         );
 
-        assert_eq!(HUF_READ_STATS_WORKSPACE_SIZE_U32, 219);
-        assert_eq!(HUF_READ_STATS_WORKSPACE_SIZE, 876);
+        assert_eq!(HUF_READ_STATS_WORKSPACE_SIZE_U32, 220); // C v1.6.0-sec (S196: HUF_TABLELOG_ABSOLUTEMAX)
+        assert_eq!(HUF_READ_STATS_WORKSPACE_SIZE, 880);
     }
 
     #[test]
@@ -597,5 +635,106 @@ mod tests {
             crate::common::error::ERR_getErrorCode(rc),
             ErrorCode::CorruptionDetected
         );
+    }
+}
+
+/// Upstream tests of phase-2 group P2-1 (`docs/UPSTREAM_SYNC.md`) that
+/// call `FSE_readNCount` and `HUF_readStats` directly. The frame-level
+/// parts are in `tests/upstream_sync.rs`.
+#[cfg(test)]
+mod upstream_sync_p21_tests {
+    use super::*;
+    use crate::common::error::{ERR_getErrorCode, ERR_isError, ErrorCode};
+    use crate::compress::fse_compress::FSE_writeNCount;
+
+    /// S157 (upstream `d1296a2bb`, fuzzer.c `test_fseTableWithOneSymbol`,
+    /// the `FSE_readNCount` part): a description with a single symbol of
+    /// probability 1 is corrupted ("there must be two or more symbols with
+    /// nonzero probability"), with zero probabilities before it (none, a
+    /// short run, a long run); another symbol, even with the lowest
+    /// probability, makes it valid.
+    #[test]
+    fn S157_fse_readNCount_rejects_a_single_symbol() {
+        for tableLog in 5..=9u32 {
+            for symbol in [0usize, 1, 2, 3, 20, 37] {
+                let mut norm = [0i16; 64];
+                let mut readNorm = [0i16; 64];
+                let mut description = [0u8; 64];
+                let (mut maxSymbol, mut readLog) = (63u32, 0u32);
+                norm[symbol] = 1 << tableLog;
+                let size = FSE_writeNCount(&mut description, &norm, symbol as u32, tableLog);
+                assert!(!ERR_isError(size));
+                let r = FSE_readNCount(&mut readNorm, &mut maxSymbol, &mut readLog, &description[..size]);
+                assert_eq!(ERR_getErrorCode(r), ErrorCode::CorruptionDetected, "log {tableLog} symbol {symbol}");
+
+                norm[symbol] -= 1;
+                norm[symbol + 1] = -1;
+                let size = FSE_writeNCount(&mut description, &norm, symbol as u32 + 1, tableLog);
+                assert!(!ERR_isError(size));
+                maxSymbol = 63;
+                let r = FSE_readNCount(&mut readNorm, &mut maxSymbol, &mut readLog, &description[..size]);
+                assert_eq!(r, size);
+                assert_eq!(maxSymbol, symbol as u32 + 1);
+                assert_eq!(readLog, tableLog);
+                assert_eq!(&readNorm[..symbol + 2], &norm[..symbol + 2]);
+            }
+        }
+    }
+
+    /// S198 (upstream `da39a838e`, fuzzer.c `test_fseTruncatedTableDescription`):
+    /// an FSE table description must fit in the bytes available for it
+    /// (RFC 8878, section 4.1.1). Every truncation of two full descriptions
+    /// is corrupted. A repeat run that passes the symbol limit in a single
+    /// chunk, with ones following it, is an error too (`charnum` overflow).
+    #[test]
+    fn S198_fse_readNCount_must_not_read_past_the_end() {
+        let descriptions: [(&[u8], u32, u32); 2] = [
+            // Accuracy_Log 5: count 7 for symbol 0, count 1 for symbols 1 to 25
+            (&[0x80, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x24, 0x49, 0x92, 0x74], 25, 5),
+            // Accuracy_Log 9: count 0 for symbols 0 to 199, count 256 for symbols 200 and 201
+            (
+                &[
+                    0x14, 0xE0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                    0xFF, 0xFF, 0x0B, 0xF8, 0x1F,
+                ],
+                201,
+                9,
+            ),
+        ];
+        let mut readNorm = [0i16; 256];
+        for (bytes, maxSymbol, tableLog) in descriptions {
+            let (mut readMax, mut readLog) = (255u32, 0u32);
+            assert_eq!(FSE_readNCount(&mut readNorm, &mut readMax, &mut readLog, bytes), bytes.len());
+            assert_eq!(readMax, maxSymbol);
+            assert_eq!(readLog, tableLog);
+            for trunc in 0..bytes.len() {
+                readMax = 255;
+                let r = FSE_readNCount(&mut readNorm, &mut readMax, &mut readLog, &bytes[..trunc]);
+                assert_eq!(ERR_getErrorCode(r), ErrorCode::CorruptionDetected, "trunc {trunc}");
+            }
+        }
+
+        let description = [
+            0x50u8, 0x2B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let (mut readMax, mut readLog) = (crate::decompress::zstd_decompress_block::MaxML, 0u32);
+        let r = FSE_readNCount(&mut readNorm, &mut readMax, &mut readLog, &description);
+        assert_eq!(ERR_getErrorCode(r), ErrorCode::CorruptionDetected);
+    }
+
+    /// S199 (upstream `5a241e625`, fuzzer.c `test_fseTruncatedTableDescription`):
+    /// reading FSE-compressed weights into a 0-sized buffer is an error
+    /// (upstream passed `hwSize - 1` underflowed). Rust: already, the
+    /// `hwSize == 0` check in `HUF_readStats_wksp`.
+    #[test]
+    fn S199_huf_readStats_into_a_zero_sized_buffer() {
+        let mut huffWeight = [0u8; 1];
+        let mut rankStats = [0u32; (HUF_TABLELOG_ABSOLUTEMAX + 1) as usize];
+        // A valid FSE Huffman weights header.
+        let header = [0x06u8, 0x11, 0xE0, 0xEF, 0x05, 0x82, 0x10];
+        let (mut nbSymbols, mut tableLog) = (0u32, 0u32);
+        let r = HUF_readStats(&mut huffWeight, 0, &mut rankStats, &mut nbSymbols, &mut tableLog, &header);
+        assert_eq!(ERR_getErrorCode(r), ErrorCode::CorruptionDetected);
     }
 }

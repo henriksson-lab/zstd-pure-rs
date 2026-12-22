@@ -4,8 +4,13 @@ Measured with `tools/parity` (see its README) against the vendored upstream
 library, plus `fuzz/` (cargo-fuzz, AddressSanitizer, differential against
 upstream). The vendored library (`zstd/`) is upstream **v1.6.0**
 (`916e8e70b`); the port follows it after phase 1 of the upstream sync
-(`docs/UPSTREAM_SYNC.md`, S1–S111). Status as of 2026-12-22, branch
-`soundness-0.3`.
+(`docs/UPSTREAM_SYNC.md`, S1–S111). Phase 2 ports upstream's security
+fixes made after v1.6.0, so the C reference is **`v1.6.0-sec`**: a local
+branch of the vendored repo, v1.6.0 plus the same fixes cherry-picked
+(`git cherry-pick -x`, library files exactly as upstream's commits). Head
+after group P2-1 (S154, S155, S157, S190, S193, S196, S198, S199):
+`9ee9e3da7`. `tools/parity`, `fuzz/` and the C-generated test values
+follow it. Status as of 2026-12-22, branch `soundness-0.3`.
 
 ## Summary
 
@@ -56,9 +61,10 @@ valid and mutated frames, compared call by call with upstream:
   dictionary; upstream keeps only the previous segment (as the block-level
   API already did);
 - treeless (repeat-table) 4-stream literals went straight to the strict
-  Huffman decoder; upstream tries its fast loop first, which does not
-  require each bitstream to end exactly, so some corrupted blocks decode
-  there;
+  Huffman decoder; upstream tries its fast loop first, which did not
+  require each bitstream to end exactly, so some corrupted blocks decoded
+  there (since upstream S155 the fast loop requires it too, and these
+  blocks fail on both sides);
 - a session reset cleared the last frame's parameters; upstream keeps them
   (until upstream S45, a stream with `ZSTD_d_refMultipleDDicts` selected
   its DDict from them before the next header was complete);
@@ -75,8 +81,10 @@ capacities, dictionaries, block-level API):
 - 4-stream Huffman literals: an upstream build that dispatches BMI2 at run
   time (`DYNAMIC_BMI2`: x86 compiled without BMI2, the default) runs the
   fast loop only when the context's `bmi2` flag is set, so on a CPU
-  without BMI2 a corrupted stream that only the fast loop accepts fails;
-  the port always tried the fast loop;
+  without BMI2 a corrupted stream that only the fast loop accepted failed;
+  the port always tried the fast loop (since upstream S155 both loops
+  require each stream to be exactly consumed, so the dispatch is no longer
+  visible in the result);
 - the prefetching sequence decoder (cold DDict, many long offsets) was
   replaced by the regular one when the literals sat in `dst`; the two
   check the end of the bitstream at different points, so a corrupted block

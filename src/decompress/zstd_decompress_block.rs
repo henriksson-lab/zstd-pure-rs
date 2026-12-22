@@ -23,7 +23,7 @@ use crate::common::try_filled_vec;
 use crate::decompress::huf_decompress::{
     HUF_DTable, HUF_decompress1X1_DCtx_wksp, HUF_decompress1X_usingDTable,
     HUF_decompress4X_hufOnly_wksp, HUF_decompress4X_usingDTable, HUF_flags_bmi2,
-    HUF_flags_disableAsm, HUF_DTABLE_SIZE_U32, HUF_TABLELOG_MAX,
+    HUF_flags_disableAsm, HUF_DTABLE_SIZE_U32,
 };
 
 /// Mirror of upstream `blockType_e`.
@@ -1399,7 +1399,7 @@ pub const MIN_LITERALS_FOR_4_STREAMS: usize = 6;
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ZSTD_DCtx {
-    /// Huffman decoding table, sized for `HUF_TABLELOG_MAX`.
+    /// Huffman decoding table, sized for `ZSTD_HUFFDTABLE_CAPACITY_LOG`.
     pub(crate) hufTable: Vec<HUF_DTable>,
     /// Prepared dictionary supplying the active Huffman table until a
     /// block successfully replaces it.
@@ -1658,7 +1658,7 @@ pub(crate) fn default_ml_dtable() -> &'static [ZSTD_seqSymbol] {
 pub const ZSTD_HUFFDTABLE_CAPACITY_LOG: u32 = 12;
 
 pub(crate) const ENTROPY_TABLE_BYTES: usize =
-    HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX) * core::mem::size_of::<HUF_DTable>()
+    HUF_DTABLE_SIZE_U32(ZSTD_HUFFDTABLE_CAPACITY_LOG) * core::mem::size_of::<HUF_DTable>()
         + (SEQSYMBOL_TABLE_SIZE(LLFSELog)
             + SEQSYMBOL_TABLE_SIZE(OffFSELog)
             + SEQSYMBOL_TABLE_SIZE(MLFSELog))
@@ -1677,7 +1677,7 @@ impl ZSTD_DCtx {
         //   first_u32 = ZSTD_HUFFDTABLE_CAPACITY_LOG * 0x01000001
         // which lays the capacity log into byte 0 (maxTableLog) and
         // byte 3 (reserved), covering both endiannesses.
-        let mut hufTable = try_filled_vec(HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX), 0u32)?;
+        let mut hufTable = try_filled_vec(HUF_DTABLE_SIZE_U32(ZSTD_HUFFDTABLE_CAPACITY_LOG), 0u32)?;
         hufTable[0] = ZSTD_HUFFDTABLE_CAPACITY_LOG * 0x01_00_00_01;
         Some(Self {
             hufTable,
@@ -6574,18 +6574,19 @@ mod tests {
 
     /// A 300-byte frame (zstd -1 of skewed text) whose 4-stream Huffman
     /// literals (279 bytes) got one unused leading byte in the first stream.
-    /// Upstream's fast 4-stream loop accepts it (it checks only that each
-    /// output segment is filled) and its fallback body rejects it (every
-    /// bitstream must end exactly). A runtime-dispatch build (`DYNAMIC_BMI2`:
-    /// x86 compiled without BMI2) runs the fast loop only with
-    /// `HUF_flags_bmi2`, i.e. on a BMI2 CPU: a C program against `zstd/lib`
-    /// decodes the frame with `dctx->bmi2 = 1` and reports
-    /// `corruption_detected` with `dctx->bmi2 = 0`.
+    /// Until v1.6.0, upstream's fast 4-stream loop accepted it (it checked
+    /// only that each output segment is filled) and its fallback body
+    /// rejected it (every bitstream must end exactly), so the result
+    /// depended on `HUF_flags_bmi2` in a runtime-dispatch build. Since S155
+    /// (`5e8fa6177`) the fast loop also requires each stream to be exactly
+    /// consumed: a C program against v1.6.0-sec reports
+    /// `corruption_detected` for `ZSTD_decompress` and for
+    /// `HUF_decompress4X_hufOnly_wksp` with every flag combination.
     #[test]
-    fn huf4x_fast_loop_runs_only_with_bmi2_on_dynamic_bmi2_builds() {
+    fn huf4x_streams_must_be_exactly_consumed_by_every_decoder() {
         use crate::decompress::huf_decompress::{
-            HUF_decompress4X_hufOnly_wksp, HUF_DECOMPRESS_WORKSPACE_SIZE_U32,
-            HUF_DTABLE_SIZE_U32, HUF_TABLELOG_MAX,
+            HUF_decompress4X_hufOnly_wksp, HUF_flags_disableFast,
+            HUF_DECOMPRESS_WORKSPACE_SIZE_U32, HUF_DTABLE_SIZE_U32, HUF_TABLELOG_ABSOLUTEMAX,
         };
         const FRAME: [u8; 160] = [
             0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x2c, 0x00, 0xb5, 0x04, 0x00, 0x76, 0x51, 0x21,
@@ -6604,35 +6605,34 @@ mod tests {
         ];
         const LIT_SIZE: usize = 279;
         let huf_section = &FRAME[13..13 + 133];
-        let fast_available = cfg!(target_endian = "little") && cfg!(target_pointer_width = "64");
-        let dynamic_bmi2 = cfg!(all(
-            any(target_arch = "x86", target_arch = "x86_64"),
-            not(target_feature = "bmi2")
-        ));
-        for bmi2 in [1, 0] {
-            let expect_ok = fast_available && (bmi2 == 1 || !dynamic_bmi2);
-
-            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
-            dtable[0] = HUF_TABLELOG_MAX * 0x0100_0001;
+        for flags in [
+            HUF_flags_bmi2,
+            0,
+            HUF_flags_bmi2 | HUF_flags_disableAsm,
+            HUF_flags_disableAsm,
+            HUF_flags_disableFast | HUF_flags_disableAsm,
+        ] {
+            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_ABSOLUTEMAX)];
+            dtable[0] = HUF_TABLELOG_ABSOLUTEMAX * 0x0100_0001;
             let mut wksp = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
             let mut lits = vec![0u8; LIT_SIZE];
-            let flags = if bmi2 == 1 { HUF_flags_bmi2 } else { 0 };
             let r = HUF_decompress4X_hufOnly_wksp(&mut dtable, &mut lits, huf_section, &mut wksp, flags);
-            assert_eq!(!crate::common::error::ERR_isError(r), expect_ok, "HUF flags {flags}: {r:#x}");
-
+            assert_eq!(
+                crate::common::error::ERR_getErrorCode(r),
+                ErrorCode::CorruptionDetected,
+                "HUF flags {flags}"
+            );
+        }
+        for bmi2 in [1, 0] {
             let mut dctx = ZSTD_DCtx::new();
             dctx.bmi2 = bmi2;
             let mut out = vec![0u8; 1024];
             let r = crate::decompress::zstd_decompress::ZSTD_decompressDCtx(&mut dctx, &mut out, &FRAME);
-            if expect_ok {
-                assert_eq!(r, 300, "bmi2 {bmi2}");
-            } else {
-                assert_eq!(
-                    crate::common::error::ERR_getErrorCode(r),
-                    ErrorCode::CorruptionDetected,
-                    "bmi2 {bmi2}"
-                );
-            }
+            assert_eq!(
+                crate::common::error::ERR_getErrorCode(r),
+                ErrorCode::CorruptionDetected,
+                "bmi2 {bmi2}"
+            );
         }
     }
 }

@@ -214,9 +214,10 @@ pub fn BIT_initDStream<'a>(
     let src = &srcBuffer[..srcSize];
     bitD.src = src;
     bitD.start = 0;
-    bitD.limitPtr = CONTAINER_BYTES;
 
     if srcSize >= CONTAINER_BYTES {
+        // normal case
+        bitD.limitPtr = CONTAINER_BYTES;
         bitD.ptr = srcSize - CONTAINER_BYTES;
         bitD.bitContainer = BIT_readContainer(src, bitD.ptr);
         let lastByte = src[srcSize - 1];
@@ -229,6 +230,11 @@ pub fn BIT_initDStream<'a>(
             return ERROR(ErrorCode::Generic);
         }
     } else {
+        // start + sizeof(bitContainer) would point past the end of this
+        // short stream; clamp to one-past-the-end instead. ptr == start <
+        // limitPtr still holds (srcSize >= 1), so BIT_reloadDStream{,Fast}
+        // keep reporting end/overflow.
+        bitD.limitPtr = srcSize;
         bitD.ptr = 0;
         // Load src[0] and fill the rest of the container from the
         // trailing bytes, matching the fall-through switch upstream.
@@ -754,6 +760,34 @@ mod tests {
                 assert_eq!(BIT_reloadDStream(&mut bit), expected);
                 assert_eq!(bit.ptr, bit.start + distance - consumed);
                 assert_eq!(bit.bitsConsumed, (nbBytes - consumed as u32) * 8);
+            }
+        }
+    }
+}
+
+/// Upstream tests of phase-2 group P2-1 (`docs/UPSTREAM_SYNC.md`).
+#[cfg(test)]
+mod upstream_sync_p21_tests {
+    use super::*;
+
+    /// S190 (upstream `99e319817`, fuzzer.c `test_decoderPointerBoundaries`):
+    /// `limitPtr` never points past the end of the stream; for a short
+    /// stream it is one-past-the-end, and no fast or internal reload is
+    /// possible.
+    #[test]
+    fn S190_limitPtr_is_clamped_to_the_stream() {
+        let input = [0x80u8; CONTAINER_BYTES];
+        for srcSize in 1..=input.len() {
+            let mut bit = BIT_DStream_t::default();
+            assert_eq!(BIT_initDStream(&mut bit, &input, srcSize), srcSize);
+            assert!(bit.limitPtr >= bit.start);
+            assert!(bit.limitPtr <= bit.start + srcSize);
+            if srcSize < CONTAINER_BYTES {
+                assert_eq!(bit.ptr, bit.start);
+                assert_eq!(BIT_reloadDStreamFast(&mut bit), BIT_DStream_overflow);
+                assert_eq!(BIT_reloadDStream(&mut bit), BIT_DStream_endOfBuffer);
+            } else {
+                assert_eq!(bit.limitPtr, bit.start + CONTAINER_BYTES);
             }
         }
     }

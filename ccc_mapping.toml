@@ -626,6 +626,11 @@ other = "HUF_decodeLastSymbolX2"
 other_path = "zstd/lib/decompress/huf_decompress.c"
 
 [[entries]]
+rust  = "HUF_nbBitsOfFirstSymbolX2"
+other = "HUF_nbBitsOfFirstSymbolX2"
+other_path = "zstd/lib/decompress/huf_decompress.c"
+
+[[entries]]
 rust  = "HUF_decodeStreamX1"
 other = "HUF_decodeStreamX1"
 other_path = "zstd/lib/decompress/huf_decompress.c"

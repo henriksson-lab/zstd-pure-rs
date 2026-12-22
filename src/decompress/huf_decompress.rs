@@ -9,11 +9,15 @@
 //! are wired; HUF BMI2 paths use BMI-targeted symbol loops for both
 //! single-stream and four-stream decoding.
 
-pub const HUF_TABLELOG_MAX: u32 = 12;
+/// Max length of a Huffman code, and thus max tableLog of a Huffman tree
+/// description in a frame (RFC 8878, section 4.2.1).
+pub const HUF_TABLELOG_MAX: u32 = 11;
+/// Max tableLog of a decoding table (due to static allocation), and of a
+/// tree description in a dictionary (see `HUF_flags_allowLongCodes`).
 pub const HUF_TABLELOG_ABSOLUTEMAX: u32 = 12;
 pub const HUF_SYMBOLVALUE_MAX: u32 = 255;
 pub const HUF_DECODER_FAST_TABLELOG: u32 = 11;
-pub const HUF_DECOMPRESS_WORKSPACE_SIZE: usize = (2 << 10) + (1 << 9);
+pub const HUF_DECOMPRESS_WORKSPACE_SIZE: usize = 3 << 10;
 pub const HUF_DECOMPRESS_WORKSPACE_SIZE_U32: usize = HUF_DECOMPRESS_WORKSPACE_SIZE / 4;
 
 pub const HUF_flags_bmi2: i32 = 1 << 0;
@@ -22,6 +26,12 @@ pub const HUF_flags_preferRepeat: i32 = 1 << 2;
 pub const HUF_flags_suspectUncompressible: i32 = 1 << 3;
 pub const HUF_flags_disableAsm: i32 = 1 << 4;
 pub const HUF_flags_disableFast: i32 = 1 << 5;
+/// If set: when reading a tree description, accept codes of up to
+/// `HUF_TABLELOG_ABSOLUTEMAX` bits. If unset: limit codes to
+/// `HUF_TABLELOG_MAX` bits, as the format requires. Used to read
+/// dictionaries, since the zstd v0.7 dictionary trainer made some with
+/// 12 bit codes.
+pub const HUF_flags_allowLongCodes: i32 = 1 << 6;
 
 /// BMI2 variant of `BIT_lookBitsFast`: uses `BEXTR` to extract `nbBits`
 /// from the bit container. Rust-only specialization for the
@@ -139,6 +149,15 @@ fn HUF_DecompressFastArgs_init(
     args.ip[1] = args.iend[2] - core::mem::size_of::<u64>();
     args.ip[2] = args.iend[3] - core::mem::size_of::<u64>();
     args.ip[3] = cSrc.len() - core::mem::size_of::<u64>();
+    // Every reverse bitstream must have a nonzero end marker, as checked
+    // by BIT_initDStream() in the traditional decoder.
+    if cSrc[args.ip[0] + 7] == 0
+        || cSrc[args.ip[1] + 7] == 0
+        || cSrc[args.ip[2] + 7] == 0
+        || cSrc[args.ip[3] + 7] == 0
+    {
+        return Err(ERROR(ErrorCode::CorruptionDetected));
+    }
 
     let segmentSize = dstSize.div_ceil(4);
     args.op[0] = 0;
@@ -183,11 +202,23 @@ fn HUF_initRemainingDStream_fromFast<'a>(
         return ERROR(ErrorCode::CorruptionDetected);
     }
 
-    bit.bitContainer = crate::common::mem::MEM_readLEST(&cSrc[args.ip[stream]..]);
+    // Construct the BIT_DStream_t.
     bit.bitsConsumed = args.bits[stream].trailing_zeros();
-    bit.start = args.ilowest;
-    bit.limitPtr = args.ilowest + core::mem::size_of::<usize>();
+    bit.start = args.iend[stream];
+    bit.limitPtr = bit.start + core::mem::size_of::<usize>();
     bit.ptr = args.ip[stream];
+    // The fast loop may load a word before this stream's beginning. Move
+    // it back inside the stream, preserving the next bit to read, so the
+    // ordinary decoder can enforce the individual stream's exact end.
+    // Fast decoding requires at least sizeof(size_t) bytes per stream.
+    if bit.ptr < bit.start {
+        bit.bitsConsumed += ((bit.start - bit.ptr) as u32) * 8;
+        if bit.bitsConsumed > (core::mem::size_of::<usize>() as u32) * 8 {
+            return ERROR(ErrorCode::CorruptionDetected);
+        }
+        bit.ptr = bit.start;
+    }
+    bit.bitContainer = crate::common::mem::MEM_readLEST(&cSrc[bit.ptr..]);
     bit.src = cSrc;
     0
 }
@@ -488,15 +519,15 @@ pub fn HUF_fillDTableX2Level2(
 /// each, either fills single-symbol entries or recurses to fill a
 /// second-symbol region via `HUF_fillDTableX2Level2`.
 ///
-/// `rankValOrigin` is upstream's `rankValCol_t[HUF_TABLELOG_MAX]`; we
-/// flatten it to `&[[u32; HUF_TABLELOG_MAX+1]]` so each consumed-bits
-/// level has its own rankVal column.
+/// `rankValOrigin` is upstream's `rankValCol_t[HUF_TABLELOG_ABSOLUTEMAX]`;
+/// we flatten it to `&[[u32; HUF_TABLELOG_ABSOLUTEMAX+1]]` so each
+/// consumed-bits level has its own rankVal column.
 pub fn HUF_fillDTableX2(
     dtable: &mut [HUF_DTable],
     targetLog: u32,
     sortedList: &[u8],
     rankStart: &[u32],
-    rankValOrigin: &[[u32; (HUF_TABLELOG_MAX + 1) as usize]],
+    rankValOrigin: &[[u32; (HUF_TABLELOG_ABSOLUTEMAX + 1) as usize]],
     maxWeight: u32,
     nbBitsBaseline: u32,
 ) {
@@ -590,9 +621,29 @@ unsafe fn HUF_decodeSymbolX2_bmi2(
     e.length as u32
 }
 
+/// Port of `HUF_nbBitsOfFirstSymbolX2`. The nbBits of an entry with 2
+/// symbols is the length of both. This returns the length of the first
+/// symbol: the smallest k such that the first k bits of `val` select a
+/// node of the (complete) prefix code whose leftmost and rightmost
+/// entries start with the same symbol.
+#[inline]
+pub fn HUF_nbBitsOfFirstSymbolX2(dtable: &[HUF_DTable], dtLog: u32, val: usize) -> u32 {
+    let mut k = 1u32;
+    while k < dtLog {
+        let mask = (1usize << (dtLog - k)) - 1;
+        let leftmost = read_entry_x2(dtable, val & !mask).sequence as u8;
+        let rightmost = read_entry_x2(dtable, val | mask).sequence as u8;
+        if leftmost == rightmost {
+            break;
+        }
+        k += 1;
+    }
+    k
+}
+
 /// Port of `HUF_decodeLastSymbolX2`. At stream boundary: writes only 1
-/// byte from `sequence`, and uses a guarded `BIT_skipBits` that may
-/// clamp `bitsConsumed` if the skip would overflow the bit register.
+/// byte from `sequence`, and skips only the bits of that first symbol:
+/// the bitstream must be exactly consumed after it.
 pub fn HUF_decodeLastSymbolX2(
     dst: &mut [u8],
     p: usize,
@@ -603,15 +654,10 @@ pub fn HUF_decodeLastSymbolX2(
     let val = crate::common::bitstream::BIT_lookBitsFast(bitD, dtLog);
     let e = read_entry_x2(dtable, val);
     dst[p] = e.sequence as u8;
-    let container_bits = (core::mem::size_of::<usize>() as u32) * 8;
-    if e.length == 1 {
-        crate::common::bitstream::BIT_skipBits(bitD, e.nbBits as u32);
-    } else if bitD.bitsConsumed < container_bits {
-        crate::common::bitstream::BIT_skipBits(bitD, e.nbBits as u32);
-        if bitD.bitsConsumed > container_bits {
-            bitD.bitsConsumed = container_bits;
-        }
-    }
+    crate::common::bitstream::BIT_skipBits(
+        bitD,
+        if e.length == 1 { e.nbBits as u32 } else { HUF_nbBitsOfFirstSymbolX2(dtable, dtLog, val) },
+    );
     1
 }
 
@@ -628,15 +674,12 @@ unsafe fn HUF_decodeLastSymbolX2_bmi2(
     let val = HUF_lookBitsFast_bmi2(bitD, dtLog);
     let e = read_entry_x2(dtable, val);
     dst[p] = e.sequence as u8;
-    let container_bits = (core::mem::size_of::<usize>() as u32) * 8;
-    if e.length == 1 {
-        crate::common::bitstream::BIT_skipBits(bitD, e.nbBits as u32);
-    } else if bitD.bitsConsumed < container_bits {
-        crate::common::bitstream::BIT_skipBits(bitD, e.nbBits as u32);
-        if bitD.bitsConsumed > container_bits {
-            bitD.bitsConsumed = container_bits;
-        }
-    }
+    // Skip only the bits of the first symbol: the bitstream must be exactly
+    // consumed after it.
+    crate::common::bitstream::BIT_skipBits(
+        bitD,
+        if e.length == 1 { e.nbBits as u32 } else { HUF_nbBitsOfFirstSymbolX2(dtable, dtLog, val) },
+    );
     1
 }
 
@@ -885,7 +928,8 @@ pub fn HUF_readDTableX1(
     let mut rankStart = [0u32; RANK_LEN];
     let mut symbols = [0u8; SYM_LEN];
     let mut huffWeight = [0u8; SYM_LEN];
-    let mut stats_wksp = [0u32; 256];
+    let mut stats_wksp =
+        [0u32; crate::common::entropy_common::HUF_READ_STATS_WORKSPACE_SIZE_U32];
 
     let mut nbSymbols: u32 = 0;
     let mut tableLog: u32 = 0;
@@ -1021,26 +1065,39 @@ pub fn HUF_readDTableX2(
 ) -> usize {
     use crate::common::error::{ErrorCode, ERROR};
 
-    const MAXW_PLUS1: usize = (HUF_TABLELOG_MAX + 1) as usize;
+    use crate::common::entropy_common::HUF_READ_STATS_WORKSPACE_SIZE_U32;
+
+    const MAXW_PLUS1: usize = (HUF_TABLELOG_ABSOLUTEMAX + 1) as usize;
     const SYM_LEN: usize = (HUF_SYMBOLVALUE_MAX + 1) as usize;
+    // Upstream `DEBUG_STATIC_ASSERT(HUF_DECOMPRESS_WORKSPACE_SIZE >= sizeof(*wksp))`
+    // on `HUF_ReadDTableX2_Workspace` (the fields below).
+    const _: () = assert!(
+        HUF_DECOMPRESS_WORKSPACE_SIZE
+            >= (HUF_TABLELOG_ABSOLUTEMAX as usize * MAXW_PLUS1
+                + MAXW_PLUS1
+                + (HUF_TABLELOG_ABSOLUTEMAX as usize + 3)
+                + HUF_READ_STATS_WORKSPACE_SIZE_U32)
+                * 4
+                + 2 * SYM_LEN
+    );
 
     let mut dtd = HUF_getDTableDesc(dtable);
     let mut maxTableLog = dtd.maxTableLog as u32;
 
     // Workspace fields (upstream lays them in `HUF_ReadDTableX2_Workspace`).
-    let mut rankStats = [0u32; (HUF_TABLELOG_MAX + 1) as usize];
-    let mut rankStart0 = [0u32; (HUF_TABLELOG_MAX + 3) as usize];
+    let mut rankStats = [0u32; (HUF_TABLELOG_ABSOLUTEMAX + 1) as usize];
+    let mut rankStart0 = [0u32; (HUF_TABLELOG_ABSOLUTEMAX + 3) as usize];
     let mut sortedSymbol = [0u8; SYM_LEN];
     let mut weightList = [0u8; SYM_LEN];
-    let mut stats_wksp = [0u32; 256];
-    // rankVal is [HUF_TABLELOG_MAX]["HUF_TABLELOG_MAX+1"] (first dim
-    // indexed by consumed-bits, second by weight).
-    let mut rankVal = [[0u32; MAXW_PLUS1]; HUF_TABLELOG_MAX as usize];
+    let mut stats_wksp = [0u32; HUF_READ_STATS_WORKSPACE_SIZE_U32];
+    // rankVal is [HUF_TABLELOG_ABSOLUTEMAX]["HUF_TABLELOG_ABSOLUTEMAX+1"]
+    // (first dim indexed by consumed-bits, second by weight).
+    let mut rankVal = [[0u32; MAXW_PLUS1]; HUF_TABLELOG_ABSOLUTEMAX as usize];
 
     if workSpace.len() * 4 < HUF_DECOMPRESS_WORKSPACE_SIZE {
         return ERROR(ErrorCode::Generic);
     }
-    if maxTableLog > HUF_TABLELOG_MAX {
+    if maxTableLog > HUF_TABLELOG_ABSOLUTEMAX {
         return ERROR(ErrorCode::TableLogTooLarge);
     }
 
@@ -1417,7 +1474,7 @@ fn HUF_decompress4X1_usingDTable_internal_fast_impl(
     cSrc: &[u8],
     dtable: &[HUF_DTable],
 ) -> usize {
-    use crate::common::bitstream::BIT_DStream_t;
+    use crate::common::bitstream::{BIT_DStream_t, BIT_endOfDStream};
     use crate::common::error::{ERR_isError, ErrorCode, ERROR};
 
     let mut args = match HUF_DecompressFastArgs_init(dst.len(), cSrc, dtable) {
@@ -1449,7 +1506,8 @@ fn HUF_decompress4X1_usingDTable_internal_fast_impl(
             dtable,
             HUF_DECODER_FAST_TABLELOG,
         );
-        if args.op[i] != segmentEnd {
+        // Produce exactly the expected output and consume the entire stream.
+        if args.op[i] != segmentEnd || BIT_endOfDStream(&bit) == 0 {
             return ERROR(ErrorCode::CorruptionDetected);
         }
     }
@@ -1984,9 +2042,7 @@ pub fn HUF_decompress4X_usingDTable<const BMI2: bool>(
     if dtd.tableLog == 0 {
         return crate::common::error::ERROR(crate::common::error::ErrorCode::CorruptionDetected);
     }
-    // The fast loop's end checks differ from the body's (it does not
-    // require each bitstream to end exactly), so which one runs is
-    // observable on corrupted streams.
+    // Rust: the const `BMI2` stands for upstream's `flags` (bmi2 only).
     let flags = if BMI2 { HUF_flags_bmi2 } else { 0 };
     if dtd.tableType != 0 {
         HUF_decompress4X2_usingDTable_internal(dst, cSrc, dtable, flags)
@@ -2192,7 +2248,7 @@ fn HUF_decompress4X2_usingDTable_internal_fast_impl(
     cSrc: &[u8],
     dtable: &[HUF_DTable],
 ) -> usize {
-    use crate::common::bitstream::BIT_DStream_t;
+    use crate::common::bitstream::{BIT_DStream_t, BIT_endOfDStream};
     use crate::common::error::{ERR_isError, ErrorCode, ERROR};
 
     let mut args = match HUF_DecompressFastArgs_init(dst.len(), cSrc, dtable) {
@@ -2224,7 +2280,8 @@ fn HUF_decompress4X2_usingDTable_internal_fast_impl(
             dtable,
             HUF_DECODER_FAST_TABLELOG,
         );
-        if args.op[i] != segmentEnd {
+        // Produce exactly the expected output and consume the entire stream.
+        if args.op[i] != segmentEnd || BIT_endOfDStream(&bit) == 0 {
             return ERROR(ErrorCode::CorruptionDetected);
         }
     }
@@ -3102,8 +3159,8 @@ mod tests {
                 HUF_compress1X_repeat(&mut c, &src, 255, 11, None, None, 0)
             };
             assert!(!crate::common::error::ERR_isError(n) && n > 0 && n < src.len());
-            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
-            dtable[0] = (HUF_TABLELOG_MAX - 1) * 0x01_00_00_01;
+            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_ABSOLUTEMAX)];
+            dtable[0] = (HUF_TABLELOG_ABSOLUTEMAX - 1) * 0x01_00_00_01;
             let mut wksp = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
             let mut out = vec![0u8; src.len()];
             let r = dec(&mut dtable, &mut out, &c[..n], &mut wksp, 0);
@@ -3207,9 +3264,9 @@ mod tests {
         let src: Vec<u8> = (0..512u32).map(|i| (i & 1) as u8).collect();
         let bmi2 = if ZSTD_cpuSupportsBmi2() != 0 { HUF_flags_bmi2 } else { 0 };
         for x2 in [false, true] {
-            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
-            // HUF_CREATE_STATIC_DTABLEX1 / X2 with HUF_TABLELOG_MAX.
-            dtable[0] = if x2 { HUF_TABLELOG_MAX } else { HUF_TABLELOG_MAX - 1 } * 0x01_00_00_01;
+            let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_ABSOLUTEMAX)];
+            // HUF_CREATE_STATIC_DTABLEX1 / X2 with HUF_TABLELOG_ABSOLUTEMAX.
+            dtable[0] = if x2 { HUF_TABLELOG_ABSOLUTEMAX } else { HUF_TABLELOG_ABSOLUTEMAX - 1 } * 0x01_00_00_01;
             let r = if x2 {
                 HUF_readDTableX2_wksp(&mut dtable, &header, &mut workspace, 0)
             } else {
@@ -3242,5 +3299,198 @@ mod tests {
                 assert_eq!(&decoded[..], &src[..]);
             }
         }
+    }
+}
+
+/// Upstream tests of phase-2 group P2-1 (`docs/UPSTREAM_SYNC.md`) that
+/// call crate-internal Huffman functions. The frame-level parts are in
+/// `tests/upstream_sync.rs`.
+#[cfg(test)]
+mod upstream_sync_p21_tests {
+    use super::*;
+    use crate::common::entropy_common::{HUF_isError, HUF_readStats_wksp, HUF_READ_STATS_WORKSPACE_SIZE_U32};
+    use crate::common::zstd_internal::ZSTD_cpuSupportsBmi2;
+    use crate::compress::huf_compress::{
+        HUF_compress4X_usingCTable, HUF_readCTable, HUF_CElt, HUF_CTABLE_SIZE_ST,
+    };
+
+    /// `HUF_CREATE_STATIC_DTABLEX1(dtable, maxTableLog)`.
+    fn dtable_x1(maxTableLog: u32) -> Vec<HUF_DTable> {
+        let mut dt = vec![0u32; HUF_DTABLE_SIZE_U32(maxTableLog - 1)];
+        dt[0] = (maxTableLog - 1) * 0x01_00_00_01;
+        dt
+    }
+
+    /// `HUF_CREATE_STATIC_DTABLEX2(dtable, maxTableLog)`.
+    fn dtable_x2(maxTableLog: u32) -> Vec<HUF_DTable> {
+        let mut dt = vec![0u32; HUF_DTABLE_SIZE_U32(maxTableLog)];
+        dt[0] = maxTableLog * 0x01_00_00_01;
+        dt
+    }
+
+    /// `HUF_decompress4X_usingDTable` with upstream's `flags` argument.
+    fn decompress4X(dst: &mut [u8], cSrc: &[u8], dtable: &[HUF_DTable], flags: i32) -> usize {
+        if HUF_getDTableDesc(dtable).tableType != 0 {
+            HUF_decompress4X2_usingDTable_internal(dst, cSrc, dtable, flags)
+        } else {
+            HUF_decompress4X1_usingDTable_internal(dst, cSrc, dtable, flags)
+        }
+    }
+
+    /// S154 (upstream `9c4a5eab7`, fuzzer.c `test_huffmanCodeLength`, the
+    /// decoding-table part): a DTable can have 12 bits, only reading the
+    /// tree description is limited, unless `HUF_flags_allowLongCodes`.
+    #[test]
+    fn S154_dtable_readers_limit_tree_descriptions_to_11_bits() {
+        const TREES: [[u8; 7]; 2] =
+            [[0x8a, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10], [0x8b, 0xcb, 0xa9, 0x87, 0x65, 0x43, 0x21]];
+        let mut workspace = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
+        for (tree, treeBytes) in TREES.iter().enumerate() {
+            let valid = tree == 0;
+            for allowLongCodes in [false, true] {
+                let flags = if allowLongCodes { HUF_flags_allowLongCodes } else { 0 };
+                let expectError = !valid && !allowLongCodes;
+                let mut dtableX1 = dtable_x1(HUF_TABLELOG_ABSOLUTEMAX);
+                let r = HUF_readDTableX1_wksp(&mut dtableX1, treeBytes, &mut workspace, flags);
+                assert_eq!(HUF_isError(r) != 0, expectError, "X1 tree {tree} flags {flags}");
+                let mut dtableX2 = dtable_x2(HUF_TABLELOG_ABSOLUTEMAX);
+                let r = HUF_readDTableX2_wksp(&mut dtableX2, treeBytes, &mut workspace, flags);
+                assert_eq!(HUF_isError(r) != 0, expectError, "X2 tree {tree} flags {flags}");
+            }
+        }
+    }
+
+    /// S155 (upstream `5e8fa6177`, fuzzer.c `test_huffmanStreamsAgree`):
+    /// every Huffman decoder must reject a stream that is not exactly
+    /// consumed (RFC 8878, section 4.2.2), so all of them agree with the
+    /// traditional X1 decoder, on valid and on corrupted streams: one symbol
+    /// too few or too many, and per stream no end mark, an extra bit or a
+    /// missing bit in its last byte.
+    #[test]
+    fn S155_huffman_decoders_consume_streams_exactly() {
+        let header = [0x81u8, 0x21]; // 3 symbols, with 1, 2 and 2 bits
+        let mut ctable = vec![0 as HUF_CElt; HUF_CTABLE_SIZE_ST(HUF_SYMBOLVALUE_MAX)];
+        let mut dtable1 = dtable_x1(HUF_TABLELOG_MAX);
+        let mut dtable2 = dtable_x2(HUF_TABLELOG_MAX);
+        let mut workspace = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
+        let mut src = [0u8; 200];
+        let mut compressed = [0u8; 300];
+        let mut decoded = [[0u8; 200]; 2];
+        let bmi2 = if ZSTD_cpuSupportsBmi2() != 0 { HUF_flags_bmi2 } else { 0 };
+        let mut maxSymbol = HUF_SYMBOLVALUE_MAX;
+        let mut hasZero = 0;
+        assert_eq!(HUF_readCTable(&mut ctable, &mut maxSymbol, &header, &mut hasZero), 2);
+        assert_eq!(HUF_readDTableX1_wksp(&mut dtable1, &header, &mut workspace, 0), header.len());
+        assert_eq!(HUF_readDTableX2_wksp(&mut dtable2, &header, &mut workspace, 0), header.len());
+        // The first decoder is the reference: the traditional X1 decoder.
+        let decoders: [(&[HUF_DTable], i32); 6] = [
+            (&dtable1, bmi2 | HUF_flags_disableFast | HUF_flags_disableAsm),
+            (&dtable1, bmi2),
+            (&dtable1, bmi2 | HUF_flags_disableAsm),
+            (&dtable2, bmi2 | HUF_flags_disableFast | HUF_flags_disableAsm),
+            (&dtable2, bmi2),
+            (&dtable2, bmi2 | HUF_flags_disableAsm),
+        ];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (((i * 7) ^ (i >> 2)) % 3) as u8;
+        }
+
+        for srcSize in 188..src.len() {
+            let cSize = HUF_compress4X_usingCTable(&mut compressed, &src[..srcSize], &ctable, 0);
+            assert!(HUF_isError(cSize) == 0 && cSize != 0);
+            for variant in 0u32..15 {
+                // Variants 3 and up corrupt the last byte of stream (variant - 3) % 4
+                let stream = variant.wrapping_sub(3) % 4;
+                let mut lastByte = cSize - 1;
+                let mut dstSize = srcSize;
+                if variant >= 3 && stream < 3 {
+                    lastByte = 5;
+                    for j in 0..=stream as usize {
+                        lastByte += crate::common::mem::MEM_readLE16(&compressed[2 * j..]) as usize;
+                    }
+                }
+                let saved = compressed[lastByte];
+                match if variant < 3 { variant } else { 3 + (variant - 3) / 4 } {
+                    1 => dstSize = srcSize + 1, // one symbol too few in the streams
+                    2 => dstSize = srcSize - 1, // one symbol too many in the streams
+                    3 => compressed[lastByte] = 0, // no end mark
+                    4 => compressed[lastByte] = (compressed[lastByte] << 1) | 1, // an extra bit
+                    5 => compressed[lastByte] >>= 1, // a missing bit
+                    _ => {}                          // valid
+                }
+                let mut reference = 0;
+                for (i, &(table, flags)) in decoders.iter().enumerate() {
+                    let out = &mut decoded[(i != 0) as usize][..dstSize];
+                    let r = decompress4X(out, &compressed[..cSize], table, flags);
+                    if i == 0 {
+                        reference = r;
+                        if variant == 0 {
+                            assert_eq!(r, srcSize);
+                            assert_eq!(&decoded[0][..srcSize], &src[..srcSize]);
+                        }
+                    } else {
+                        assert_eq!(
+                            HUF_isError(r),
+                            HUF_isError(reference),
+                            "srcSize {srcSize} variant {variant} decoder {i}"
+                        );
+                        if HUF_isError(r) == 0 {
+                            assert_eq!(&decoded[0][..dstSize], &decoded[1][..dstSize]);
+                        }
+                    }
+                }
+                compressed[lastByte] = saved;
+            }
+        }
+    }
+
+    /// S196 (upstream `8c24c160a`, fuzzer.c `test_huffmanWeightsMaxSymbol`):
+    /// the FSE table for Huffman weights names weight-symbols; its largest
+    /// symbol must fit the tight bound (11 in a frame, 12 in a dictionary),
+    /// even when the stream never outputs it. The headers give symbol 1 a
+    /// probability of 63/64 and the large symbol -1 at accuracy log 6; the
+    /// stream encodes six weights of 1. Both DTable readers succeed with
+    /// exactly the advertised decompress workspace.
+    #[test]
+    fn S196_huffman_weights_bounded_by_the_maximum_weight() {
+        let header11: &[u8] = &[0x06, 0x11, 0xe0, 0xef, 0x05, 0x82, 0x10];
+        let header12: &[u8] = &[0x06, 0x11, 0xe0, 0xef, 0x07, 0x82, 0x10];
+        let header255: &[u8] = &[
+            0x1a, 0x11, 0xe0, 0xef, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x82, 0x10,
+        ];
+        let cases = [(header11, true, true), (header12, false, true), (header255, false, false)];
+        for (header, frameOk, dictOk) in cases {
+            for allowLongCodes in [false, true] {
+                let mut huffWeight = [0u8; (HUF_SYMBOLVALUE_MAX + 1) as usize];
+                let mut rankStats = [0u32; (HUF_TABLELOG_ABSOLUTEMAX + 1) as usize];
+                let mut wksp = [0u32; HUF_READ_STATS_WORKSPACE_SIZE_U32];
+                let (mut nbSymbols, mut tableLog) = (0u32, 0u32);
+                let flags = if allowLongCodes { HUF_flags_allowLongCodes } else { 0 };
+                let expectOk = if allowLongCodes { dictOk } else { frameOk };
+                let hwSize = huffWeight.len();
+                let r = HUF_readStats_wksp(
+                    &mut huffWeight, hwSize, &mut rankStats, &mut nbSymbols, &mut tableLog, header, &mut wksp,
+                    flags,
+                );
+                assert_eq!(HUF_isError(r) == 0, expectOk, "header {} flags {flags}", header.len());
+                if expectOk {
+                    assert_eq!(r, header.len());
+                    assert_eq!(nbSymbols, 7);
+                    assert_eq!(huffWeight[0], 1);
+                }
+            }
+        }
+        let mut workspace = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
+        let mut dtable = dtable_x1(HUF_TABLELOG_ABSOLUTEMAX);
+        assert_eq!(HUF_readDTableX1_wksp(&mut dtable, header11, &mut workspace, 0), header11.len());
+        assert!(HUF_isError(HUF_readDTableX1_wksp(&mut dtable, header12, &mut workspace, 0)) != 0);
+        let r = HUF_readDTableX1_wksp(&mut dtable, header12, &mut workspace, HUF_flags_allowLongCodes);
+        assert_eq!(r, header12.len());
+        let mut dtable = dtable_x2(HUF_TABLELOG_ABSOLUTEMAX);
+        assert_eq!(HUF_readDTableX2_wksp(&mut dtable, header11, &mut workspace, 0), header11.len());
+        assert!(HUF_isError(HUF_readDTableX2_wksp(&mut dtable, header12, &mut workspace, 0)) != 0);
+        let r = HUF_readDTableX2_wksp(&mut dtable, header12, &mut workspace, HUF_flags_allowLongCodes);
+        assert_eq!(r, header12.len());
     }
 }

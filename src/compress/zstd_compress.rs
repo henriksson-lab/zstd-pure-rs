@@ -5121,6 +5121,14 @@ pub fn ZSTD_loadCEntropy(
     }
     pos += hufHeaderSize;
 
+    // A dictionary can have a table with codes longer than HUF_TABLELOG_MAX,
+    // which is not valid in a frame, so frames must not reuse it.
+    if crate::compress::huf_compress::HUF_readCTableHeader(&entropy.huf.CTable).tableLog as u32
+        > crate::decompress::huf_decompress::HUF_TABLELOG_MAX
+    {
+        entropy.huf.repeatMode = HUF_repeat::HUF_repeat_none;
+    }
+
     // --- FSE offset table ---
     let mut offcodeNCount = [0i16; (MaxOff + 1) as usize];
     let mut offcodeMaxValue: u32 = MaxOff;

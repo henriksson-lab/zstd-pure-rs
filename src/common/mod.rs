@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn huf_header_namespace_spans_common_compress_and_decompress_translation() {
-        assert_eq!(huf::HUF_TABLELOG_MAX, 12);
+        assert_eq!(huf::HUF_TABLELOG_MAX, 11);
         assert_eq!(huf::HUF_DTABLE_SIZE_U32(6), 65);
         assert_eq!(huf::HUF_OPTIMAL_DEPTH_THRESHOLD, 8);
         assert_eq!(huf::HUF_repeat::HUF_repeat_valid as u32, 2);

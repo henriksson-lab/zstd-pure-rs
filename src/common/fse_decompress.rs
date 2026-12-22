@@ -522,7 +522,7 @@ pub fn FSE_decompress_wksp(
     maxLog: u32,
     workSpace: &mut [u8],
 ) -> usize {
-    FSE_decompress_wksp_body_default(dst, cSrc, maxLog, workSpace)
+    FSE_decompress_wksp_body_default(dst, cSrc, maxLog, FSE_MAX_SYMBOL_VALUE, workSpace)
 }
 
 /// Port of `FSE_decompress_wksp_body`. Reads the NCount header from
@@ -532,6 +532,7 @@ fn FSE_decompress_wksp_body(
     dst: &mut [u8],
     cSrc: &[u8],
     maxLog: u32,
+    maxSymbolValue: u32,
     workSpace: &mut [u8],
     bmi2: i32,
 ) -> usize {
@@ -539,6 +540,10 @@ fn FSE_decompress_wksp_body(
     // typed array local and reserve the same byte count from the caller's
     // workspace before handing the remainder to the DTable build step.
     const N_COUNT_BYTES: usize = ((FSE_MAX_SYMBOL_VALUE + 1) as usize) * 2;
+    let mut maxSymbolValue = maxSymbolValue;
+    if maxSymbolValue > FSE_MAX_SYMBOL_VALUE {
+        return ERROR(ErrorCode::MaxSymbolValueTooLarge);
+    }
     let wksp_len = workSpace.len();
     if wksp_len < N_COUNT_BYTES {
         return ERROR(ErrorCode::Generic);
@@ -547,7 +552,6 @@ fn FSE_decompress_wksp_body(
 
     // Parse NCount.
     let mut ncount = [0i16; (FSE_MAX_SYMBOL_VALUE + 1) as usize];
-    let mut maxSymbolValue: u32 = FSE_MAX_SYMBOL_VALUE;
     let mut tableLog: u32 = 0;
     let NCountLength = crate::common::entropy_common::FSE_readNCount_bmi2(
         &mut ncount,
@@ -606,9 +610,10 @@ fn FSE_decompress_wksp_body_default(
     dst: &mut [u8],
     cSrc: &[u8],
     maxLog: u32,
+    maxSymbolValue: u32,
     workSpace: &mut [u8],
 ) -> usize {
-    FSE_decompress_wksp_body(dst, cSrc, maxLog, workSpace, 0)
+    FSE_decompress_wksp_body(dst, cSrc, maxLog, maxSymbolValue, workSpace, 0)
 }
 
 /// Port of `FSE_decompress_wksp_bmi2`. Upstream conditionally dispatches
@@ -619,10 +624,11 @@ pub fn FSE_decompress_wksp_bmi2(
     dst: &mut [u8],
     cSrc: &[u8],
     maxLog: u32,
+    maxSymbolValue: u32,
     workSpace: &mut [u8],
     bmi2: i32,
 ) -> usize {
-    FSE_decompress_wksp_body(dst, cSrc, maxLog, workSpace, bmi2)
+    FSE_decompress_wksp_body(dst, cSrc, maxLog, maxSymbolValue, workSpace, bmi2)
 }
 
 #[cfg(test)]
@@ -863,7 +869,7 @@ mod tests {
         let mut workspace = vec![0u8; 512];
         let mut dst = vec![0u8; src.len()];
 
-        let rc = FSE_decompress_wksp_bmi2(&mut dst, &stream, FSE_MAX_TABLELOG, &mut workspace, 0);
+        let rc = FSE_decompress_wksp_bmi2(&mut dst, &stream, FSE_MAX_TABLELOG, FSE_MAX_SYMBOL_VALUE, &mut workspace, 0);
         assert_eq!(
             crate::common::error::ERR_getErrorCode(rc),
             ErrorCode::TableLogTooLarge

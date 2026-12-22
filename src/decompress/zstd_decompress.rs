@@ -7645,7 +7645,7 @@ pub const ZSTD_MAGICNUMBER_DICTIONARY: u32 = 0xEC30A437;
 pub fn ZSTD_loadDEntropy(dctx: &mut ZSTD_DCtx, repOut: &mut [u32; 3], dict: &[u8]) -> usize {
     use crate::common::error::{ERR_isError, ErrorCode, ERROR};
     use crate::common::mem::MEM_readLE32;
-    use crate::decompress::huf_decompress::HUF_readDTableX2;
+    use crate::decompress::huf_decompress::{HUF_flags_allowLongCodes, HUF_readDTableX2};
     use crate::decompress::zstd_decompress_block::{
         LLFSELog, LL_base, LL_bits, MLFSELog, ML_base, ML_bits, MaxLL, MaxML, MaxOff, OF_base,
         OF_bits, OffFSELog, ZSTD_buildFSETable,
@@ -7657,7 +7657,12 @@ pub fn ZSTD_loadDEntropy(dctx: &mut ZSTD_DCtx, repOut: &mut [u32; 3], dict: &[u8
     let mut pos = 8usize; // skip magic + dictID
 
     // --- HUF DTable ---
-    let hSize = HUF_readDTableX2(&mut dctx.hufTable, &dict[pos..], &mut dctx.workspace, 0);
+    let hSize = HUF_readDTableX2(
+        &mut dctx.hufTable,
+        &dict[pos..],
+        &mut dctx.workspace,
+        HUF_flags_allowLongCodes,
+    );
     if ERR_isError(hSize) {
         return ERROR(ErrorCode::DictionaryCorrupted);
     }
@@ -7736,10 +7741,10 @@ pub fn ZSTD_loadDEntropy(dctx: &mut ZSTD_DCtx, repOut: &mut [u32; 3], dict: &[u8
     dctx.ml_default_active = false;
 
     // --- 3 × 4-byte rep values ---
-    if pos + 12 > dict.len() {
+    if dict.len() - pos < 12 {
         return ERROR(ErrorCode::DictionaryCorrupted);
     }
-    let dictContentSize = dict.len() - (pos + 12);
+    let dictContentSize = dict.len() - pos - 12;
     for slot in repOut.iter_mut() {
         let r = MEM_readLE32(&dict[pos..pos + 4]);
         if r == 0 || (r as usize) > dictContentSize {
@@ -9698,7 +9703,7 @@ mod upstream_sync_w7_tests {
         };
         use crate::decompress::huf_decompress::{
             HUF_decompress1X_DCtx_wksp, HUF_DECOMPRESS_WORKSPACE_SIZE_U32, HUF_DTABLE_SIZE_U32,
-            HUF_TABLELOG_MAX,
+            HUF_TABLELOG_ABSOLUTEMAX,
         };
 
         let literals: Vec<u8> = (0..32u8).map(|i| i & 1).collect();
@@ -9715,14 +9720,14 @@ mod upstream_sync_w7_tests {
         let tableHeader = &tableHeader[..tableHeaderSize];
 
         // A formatted dictionary with this Huffman table, minimal FSE tables
-        // (tableLog 5, normalized count 32 for symbol 0), repcodes of 4, and
-        // 16 bytes of content.
+        // (tableLog 5, normalized count 16 for symbols 0 and 1; S157: a
+        // single symbol is corrupted), repcodes of 4, and 16 bytes of content.
         let mut dictionary = Vec::new();
         dictionary.extend_from_slice(&ZSTD_MAGIC_DICTIONARY.to_le_bytes());
         dictionary.extend_from_slice(&1u32.to_le_bytes());
         dictionary.extend_from_slice(tableHeader);
         for _ in 0..3 {
-            dictionary.extend_from_slice(&0x03F0u16.to_le_bytes());
+            dictionary.extend_from_slice(&0x3F10u16.to_le_bytes());
         }
         for _ in 0..3 {
             dictionary.extend_from_slice(&4u32.to_le_bytes());
@@ -9784,8 +9789,8 @@ mod upstream_sync_w7_tests {
         }
 
         // The generic HUF API still promises its raw/RLE shortcuts.
-        let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_MAX)];
-        dtable[0] = HUF_TABLELOG_MAX * 0x01_00_00_01;
+        let mut dtable = vec![0u32; HUF_DTABLE_SIZE_U32(HUF_TABLELOG_ABSOLUTEMAX)];
+        dtable[0] = HUF_TABLELOG_ABSOLUTEMAX * 0x01_00_00_01;
         let mut workspace = vec![0u32; HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
         let r = HUF_decompress1X_DCtx_wksp(&mut dtable, &mut output[..32], b"A", &mut workspace, 0);
         assert_eq!(r, 32);

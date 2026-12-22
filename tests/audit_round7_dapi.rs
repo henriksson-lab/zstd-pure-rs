@@ -2,7 +2,6 @@
 //! sequences and corrupt input, found with `tools/parity dapiseq`).
 //! Expected values are upstream's results for the same calls.
 #![allow(non_snake_case)]
-use zstd_pure_rs::common::xxhash::XXH64;
 use zstd_pure_rs::prelude::*;
 
 #[test]
@@ -117,11 +116,13 @@ fn bufferless_noncontiguous_dst_drops_dictionary() {
 }
 
 /// Treeless (repeat-table) 4-stream literals go through upstream's fast
-/// Huffman loop first, which does not require each bitstream to end
-/// exactly; a corrupted stream that loop accepts decodes (to upstream's
-/// bytes) instead of failing in the strict fallback decoder.
+/// Huffman loop first. Until v1.6.0 it did not require each bitstream to
+/// end exactly, so a corrupted stream that loop accepted decoded (to
+/// 12000 bytes, XXH64 0xe11b_99cd_3c57_8e49) instead of failing in the
+/// strict fallback decoder. Since upstream S155 (`5e8fa6177`) the fast loop
+/// checks the end too: v1.6.0-sec reports `corruption_detected`.
 #[test]
-fn treeless_four_stream_literals_use_the_fast_loop() {
+fn treeless_four_stream_literals_are_exactly_consumed() {
     let mut x = 0x1234_5678u64;
     let src: Vec<u8> = (0..12_000)
         .map(|_| {
@@ -150,8 +151,8 @@ fn treeless_four_stream_literals_use_the_fast_loop() {
     frame[1168] ^= 2;
     let mut out = vec![0u8; src.len() + 64];
     let r = ZSTD_decompress(&mut out, &frame);
-    assert_eq!(r, 12_000, "{}", if ZSTD_isError(r) { ZSTD_getErrorName(r) } else { "" });
-    assert_eq!(XXH64(&out[..r], 0), 0xe11b_99cd_3c57_8e49); // upstream's output
+    assert!(ZSTD_isError(r), "decoded {r}");
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::CorruptionDetected); // upstream's result
 }
 
 /// `ZSTD_DCtx_reset(session)` (here through `ZSTD_initDStream_usingDDict`)

@@ -520,7 +520,7 @@ fn compressSequences_no_delimiter_rejects_sub_minmatch_with_validation_disabled(
 }
 
 #[test]
-fn compressSequences_validateSequences_checks_finalized_repcode_offbase() {
+fn compressSequences_validateSequences_checks_raw_offset_with_repcode_search() {
     use crate::compress::zstd_ldm::ZSTD_ParamSwitch_e;
 
     let src = b"abcde".to_vec();
@@ -546,7 +546,7 @@ fn compressSequences_validateSequences_checks_finalized_repcode_offbase() {
     let rc = ZSTD_compressSequences(&mut cctx, &mut dst, &seqs, &src);
     assert!(
         !ERR_isError(rc),
-        "repcode search validates the finalized offBase, not the raw offset"
+        "S186: the raw offset is validated before repcode resolution (4 <= posInSrc 5)"
     );
 }
 
@@ -565,7 +565,7 @@ fn compressSequences_no_delimiter_validateSequences_accepts_post_sequence_offset
     let rc = ZSTD_compressSequences(&mut cctx, &mut dst, &seqs, &src);
     assert!(
         !ERR_isError(rc),
-        "no-delimiter mode validates finalized offBase against post-sequence posInSrc"
+        "no-delimiter mode validates the raw offset against post-sequence posInSrc"
     );
 }
 
@@ -5201,13 +5201,13 @@ fn zstd_public_api_surface_touches_every_entry_point() {
         );
     }
 
-    // ZSTD_validateSequence: accept in-window, reject far offsets.
+    // ZSTD_validateSequence (raw offsets since S186): accept in-window, reject far offsets.
     {
         // posInSrc=100, windowLog=20 → windowSize=1MB. Offset of
         // 50 with matchLength 4 → OK.
         assert_eq!(
             ZSTD_validateSequence(
-                crate::compress::seq_store::OFFSET_TO_OFFBASE(50),
+                50,
                 4,
                 4,
                 100,
@@ -5219,7 +5219,7 @@ fn zstd_public_api_surface_touches_every_entry_point() {
         );
         // Offset larger than posInSrc+dict → reject.
         assert!(crate::common::error::ERR_isError(ZSTD_validateSequence(
-            crate::compress::seq_store::OFFSET_TO_OFFBASE(9999),
+            9999,
             4,
             4,
             100,
@@ -5229,7 +5229,7 @@ fn zstd_public_api_surface_touches_every_entry_point() {
         )));
         // matchLength below minMatch → reject.
         assert!(crate::common::error::ERR_isError(ZSTD_validateSequence(
-            crate::compress::seq_store::OFFSET_TO_OFFBASE(10),
+            10,
             2,
             4,
             100,

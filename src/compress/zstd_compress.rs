@@ -2744,7 +2744,9 @@ pub fn ZSTD_compress_advanced_internal(
     dict: &[u8],
     params: &ZSTD_CCtx_params,
 ) -> usize {
-    let rc = ZSTD_compressBegin_ownDict(
+    // S174: a one-shot call starts and ends with a clean streaming session.
+    ZSTD_CCtx_reset(cctx, ZSTD_ResetDirective::ZSTD_reset_session_only);
+    let mut cSize = ZSTD_compressBegin_ownDict(
         cctx,
         dict,
         crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_auto,
@@ -2754,10 +2756,11 @@ pub fn ZSTD_compress_advanced_internal(
         src.len() as u64,
         ZSTD_buffered_policy_e::ZSTDb_not_buffered,
     );
-    if ERR_isError(rc) {
-        return rc;
+    if !ERR_isError(cSize) {
+        cSize = ZSTD_compressEnd_public(cctx, dst, ZSTD_src::input(src, 0, src.len()));
     }
-    ZSTD_compressEnd_public(cctx, dst, ZSTD_src::input(src, 0, src.len()))
+    cctx.pledgedSrcSizePlusOne = 0;
+    cSize
 }
 
 /// Port of `ZSTD_compress_usingDict` (`zstd_compress.c:5496`).
@@ -2905,11 +2908,14 @@ fn ZSTD_compress_usingCDict_internal(
     cdict: &ZSTD_CDict,
     fParams: ZSTD_FrameParameters,
 ) -> usize {
-    let rc = ZSTD_compressBegin_usingCDict_internal(cctx, cdict, fParams, src.len() as u64);
-    if ERR_isError(rc) {
-        return rc;
+    // S174: a one-shot call starts and ends with a clean streaming session.
+    ZSTD_CCtx_reset(cctx, ZSTD_ResetDirective::ZSTD_reset_session_only);
+    let mut cSize = ZSTD_compressBegin_usingCDict_internal(cctx, cdict, fParams, src.len() as u64);
+    if !ERR_isError(cSize) {
+        cSize = ZSTD_compressEnd_public(cctx, dst, ZSTD_src::input(src, 0, src.len()));
     }
-    ZSTD_compressEnd_public(cctx, dst, ZSTD_src::input(src, 0, src.len()))
+    cctx.pledgedSrcSizePlusOne = 0;
+    cSize
 }
 
 /// Port of `ZSTD_compress_usingCDict_advanced` (`zstd_compress.c:5924`).
@@ -4286,11 +4292,17 @@ pub const ZSTD_BLOCKSIZE_MAX_MIN: usize = 1 << 10;
 pub const ZSTD_OVERLAPLOG_MIN: u32 = 0;
 pub const ZSTD_OVERLAPLOG_MAX: u32 = 9;
 
-/// Upstream `ZSTD_LDM_HASHLOG_MIN` / `MAX` (`zstd.h:1295-96`). Aliased
-/// onto the ZSTD-wide hashLog bounds so the LDM parametric API can
-/// share validation.
+/// Upstream `ZSTD_LDM_HASHLOG_MIN` / `MAX` (`zstd.h`). The minimum is
+/// `ZSTD_HASHLOG_MIN`. The maximum is `ZSTD_HASHLOG_MAX_64` on 64-bit and
+/// `ZSTD_LDM_HASHLOG_MAX_32` on 32-bit (S185): `(1 << 29) *
+/// sizeof(ldmEntry_t)` does not fit in a 32-bit `size_t`.
 pub const ZSTD_LDM_HASHLOG_MIN: u32 = 6; // ZSTD_HASHLOG_MIN
-pub const ZSTD_LDM_HASHLOG_MAX: u32 = 30; // ZSTD_HASHLOG_MAX
+pub const ZSTD_LDM_HASHLOG_MAX_32: u32 = 28;
+pub const ZSTD_LDM_HASHLOG_MAX: u32 = if crate::common::mem::MEM_32bits() != 0 {
+    ZSTD_LDM_HASHLOG_MAX_32
+} else {
+    crate::compress::zstd_ldm::ZSTD_HASHLOG_MAX_64
+};
 
 /// Upstream `ZSTD_LDM_MINMATCH_MIN` / `MAX` (`zstd.h:1297-98`).
 pub const ZSTD_LDM_MINMATCH_MIN: u32 = 4;
@@ -9663,19 +9675,10 @@ fn ZSTD_transferSequences_wBlockDelim(
         if litLength > available || matchLength > available - litLength {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
-        let offBase = if externalRepSearch == ZSTD_ParamSwitch_e::ZSTD_ps_disable {
-            OFFSET_TO_OFFBASE(inSeqs[idx].offset)
-        } else {
-            let ll0 = (litLength == 0) as u32;
-            let offBase = ZSTD_finalizeOffBase(inSeqs[idx].offset, &updatedRepcodes.rep, ll0);
-            ZSTD_updateRep(&mut updatedRepcodes.rep, offBase, ll0);
-            offBase
-        };
-
         if cctx.appliedParams.validateSequences != 0 {
             let posInSrc = seqPos.posInSrc + litLength + matchLength;
             let rc = ZSTD_validateSequence(
-                offBase,
+                inSeqs[idx].offset,
                 matchLength as u32,
                 cctx.appliedParams.cParams.minMatch,
                 posInSrc,
@@ -9687,6 +9690,14 @@ fn ZSTD_transferSequences_wBlockDelim(
                 return rc;
             }
         }
+        let offBase = if externalRepSearch == ZSTD_ParamSwitch_e::ZSTD_ps_disable {
+            OFFSET_TO_OFFBASE(inSeqs[idx].offset)
+        } else {
+            let ll0 = (litLength == 0) as u32;
+            let offBase = ZSTD_finalizeOffBase(inSeqs[idx].offset, &updatedRepcodes.rep, ll0);
+            ZSTD_updateRep(&mut updatedRepcodes.rep, offBase, ll0);
+            offBase
+        };
         if idx - seqPos.idx as usize >= seqStore.maxNbSeq {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
@@ -9841,13 +9852,10 @@ fn ZSTD_transferSequences_noDelim(
         if u64::from(litLength) + u64::from(matchLength) > (src.len().min(blockSize) - ip) as u64 {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
-        let ll0 = (litLength == 0) as u32;
-        let offBase = ZSTD_finalizeOffBase(rawOffset, &updatedRepcodes.rep, ll0);
-        ZSTD_updateRep(&mut updatedRepcodes.rep, offBase, ll0);
         if cctx.appliedParams.validateSequences != 0 {
             let posInSrc = seqPos.posInSrc + litLengthU + matchLengthU;
             let rc = ZSTD_validateSequence(
-                offBase,
+                rawOffset,
                 matchLength,
                 cctx.appliedParams.cParams.minMatch,
                 posInSrc,
@@ -9859,6 +9867,10 @@ fn ZSTD_transferSequences_noDelim(
                 return rc;
             }
         }
+        // Check if this offset can be represented with a repcode
+        let ll0 = (litLength == 0) as u32;
+        let offBase = ZSTD_finalizeOffBase(rawOffset, &updatedRepcodes.rep, ll0);
+        ZSTD_updateRep(&mut updatedRepcodes.rep, offBase, ll0);
         if idx - seqPos.idx as usize >= seqStore.maxNbSeq {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
         }
@@ -10317,13 +10329,14 @@ fn zstd_safecopy_copy16(dst: &mut [u8], op: usize, src: &[u8], ip: usize) {
     MEM_write64(&mut dst[op + 8..op + 16], b);
 }
 
-/// Port of `ZSTD_validateSequence`. Checks that a sequence's offBase
-/// fits within the effective window + dict bound, and that its match
-/// length clears the configured `minMatch` floor.
+/// Port of `ZSTD_validateSequence`. Checks that a sequence's raw offset
+/// (as given in `ZSTD_Sequence`, before conversion to offBase) is
+/// non-zero and within the effective window + dict bound, and that its
+/// match length clears the configured `minMatch` floor.
 ///
 /// Returns `0` on success or an `externalSequences_invalid` error.
 pub fn ZSTD_validateSequence(
-    offBase: u32,
+    rawOffset: u32,
     matchLength: u32,
     minMatch: u32,
     posInSrc: usize,
@@ -10335,19 +10348,19 @@ pub fn ZSTD_validateSequence(
     // Once we've decoded more than `windowSize` bytes, we can't
     // reference anything further back than that. Before that, dict
     // bytes are also reachable.
+    let maxValidOffset =
+        u32::MAX as usize - crate::decompress::zstd_decompress_block::ZSTD_REP_NUM;
     let offsetBound = if posInSrc > windowSize {
         windowSize
     } else {
-        posInSrc.saturating_add(dictSize)
+        posInSrc.saturating_add(dictSize).min(maxValidOffset)
     };
     let matchLenLowerBound = if minMatch == 3 || useSequenceProducer {
         3
     } else {
         4
     };
-    let maxOffBase =
-        offsetBound.saturating_add(crate::decompress::zstd_decompress_block::ZSTD_REP_NUM);
-    if offBase as usize > maxOffBase {
+    if rawOffset == 0 || rawOffset as usize > offsetBound {
         return ERROR(ErrorCode::ExternalSequencesInvalid);
     }
     if matchLength < matchLenLowerBound {
@@ -12198,15 +12211,26 @@ mod local_streaming_static_tests {
         assert_eq!(rc, ERROR(ErrorCode::CannotProduceUncompressedBlock));
     }
 
+    /// S186/S187: `ZSTD_validateSequence` takes the raw offset, rejects a
+    /// zero offset, and caps the dictionary bound at `u32::MAX - 3`.
     #[test]
-    fn validate_sequence_matches_upstream_zero_offset_bound_edge() {
-        use crate::compress::seq_store::REPCODE_TO_OFFBASE;
-
-        assert_eq!(
-            ZSTD_validateSequence(REPCODE_TO_OFFBASE(1), 3, 3, 0, 10, 0, false),
-            0
-        );
-        assert_eq!(ZSTD_validateSequence(0, 3, 3, 0, 10, 0, false), 0);
+    fn S187_validate_sequence_rejects_zero_offset_and_caps_the_bound() {
+        let bad = ERROR(ErrorCode::ExternalSequencesInvalid);
+        // Before S186 the offBase of a repcode (1) passed at posInSrc 0.
+        assert_eq!(ZSTD_validateSequence(1, 3, 3, 0, 10, 0, false), bad);
+        assert_eq!(ZSTD_validateSequence(0, 3, 3, 0, 10, 0, false), bad);
+        assert_eq!(ZSTD_validateSequence(0, 3, 3, 100, 10, 0, false), bad);
+        assert_eq!(ZSTD_validateSequence(100, 3, 3, 100, 10, 0, false), 0);
+        assert_eq!(ZSTD_validateSequence(101, 3, 3, 100, 10, 0, false), bad);
+        // Past the window, the window size is the bound.
+        assert_eq!(ZSTD_validateSequence(1024, 3, 3, 2000, 10, 0, false), 0);
+        assert_eq!(ZSTD_validateSequence(1025, 3, 3, 2000, 10, 1 << 20, false), bad);
+        // A dictionary bound beyond u32 is capped at u32::MAX - ZSTD_REP_NUM.
+        let huge = u32::MAX as usize;
+        assert_eq!(ZSTD_validateSequence(0xFFFF_FFFC, 3, 3, 10, 31, huge, false), 0);
+        for off in [0xFFFF_FFFDu32, 0xFFFF_FFFE, 0xFFFF_FFFF] {
+            assert_eq!(ZSTD_validateSequence(off, 3, 3, 10, 31, huge, false), bad);
+        }
     }
 
     #[test]

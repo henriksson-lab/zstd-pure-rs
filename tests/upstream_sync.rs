@@ -3777,3 +3777,300 @@ fn S197_window_limit_holds_for_the_single_pass_shortcut() {
     assert_eq!(ZSTD_DCtx_setParameter(&mut zd, ZSTD_dParameter::ZSTD_d_windowLogMax, 10), 0);
     assert_eq!(p22_stream(&mut zd, &mut dst, &buf[..n], n), 0);
 }
+
+// ---------------------------------------------------------------------
+// P2-3: compressor security and robustness fixes (S168, S174, S185, S186,
+// S187). Expected values from the C reference (v1.6.0-sec `b351c75d2`).
+// ---------------------------------------------------------------------
+
+/// S168 (upstream `ec54f30ac`, fuzzer.c "ZSTD_generateSequences doesn't
+/// affect later compressions"): the sequence collector is reset after
+/// `ZSTD_generateSequences`, so a later `ZSTD_compress2` on the same context
+/// compresses normally and does not write into the sequence array. (Already
+/// in the port: the collector and its buffer are reset after the call.)
+/// Before the fix, upstream's second `ZSTD_compress2` emitted raw blocks
+/// (153615 bytes here) and appended to the caller's array.
+#[test]
+fn S168_generateSequences_does_not_affect_later_compressions() {
+    let srcSize = 150 << 10;
+    let src = RDG_genBuffer(srcSize, 0.5, 0.0, 1);
+    let seqsCapacity = ZSTD_sequenceBound(srcSize);
+    let mut seqs = vec![ZSTD_Sequence::default(); seqsCapacity];
+    let mut compressed = vec![0u8; ZSTD_compressBound(srcSize)];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+
+    let before = ZSTD_compress2(&mut cctx, &mut compressed, &src);
+    assert!(!ZSTD_isError(before), "{}", ZSTD_getErrorName(before));
+    assert_eq!((before, XXH64(&compressed[..before], 0)), (53707, 0xfec1bd4013237a83));
+    let nbSeqs = ZSTD_generateSequences(&mut cctx, &mut seqs, &src);
+    assert_eq!(nbSeqs, 9189, "{}", ZSTD_getErrorName(nbSeqs));
+    assert_eq!((seqs[0].offset, seqs[0].litLength, seqs[0].matchLength), (1, 2, 7));
+    let seqsCopy = seqs.clone();
+    let after = ZSTD_compress2(&mut cctx, &mut compressed, &src);
+    assert_eq!(after, before);
+    assert_eq!(XXH64(&compressed[..after], 0), 0xfec1bd4013237a83);
+    let fields = |v: &[ZSTD_Sequence]| -> Vec<(u32, u32, u32, u32)> {
+        v.iter().map(|s| (s.offset, s.litLength, s.matchLength, s.rep)).collect()
+    };
+    assert!(fields(&seqs) == fields(&seqsCopy));
+}
+
+/// One step of fuzzer.c `FUZ_reset_testDirtyCompressStream`.
+fn reset_test_dirty_compress_stream(api: u32) {
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut dctx = ZSTD_createDCtx();
+    let dict = mdict_make_dict(2222, b'B');
+    let cdict = ZSTD_createCDict(&dict, 1).unwrap();
+    let dirtySrc = b"abandoned-stream-input";
+    let oneShotSrc = b"one-shot-payload";
+    let streamSrc = b"stream-payload";
+    let mut cBuf = [0u8; 256];
+    let mut dBuf = [0u8; 256];
+
+    // Sticky parameter should survive the session-only reset.
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_checksumFlag, 1)));
+
+    for dirty in 0..5 {
+        // 0: clean CCtx (the one-shot pledged size must not leak)
+        // 1: mid-stream buffered zcss_load
+        // 2: mid-stream zcss_flush (tiny output buffer)
+        // 3: mid-stream stableInBuffer (stableIn_notConsumed > 0)
+        // 4: mid-stream multithreaded (with the `mt` feature)
+        if dirty == 3 {
+            assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_c_stableInBuffer, 1)));
+        } else if dirty == 4
+            && ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_nbWorkers, 2))
+        {
+            assert!(!cfg!(feature = "mt"));
+            continue;
+        }
+
+        let (mut op, mut ip) = (0, 0);
+        if dirty == 2 {
+            let r = ZSTD_compressStream2(
+                &mut cctx, &mut cBuf[..1], &mut op, dirtySrc, &mut ip, ZSTD_EndDirective::ZSTD_e_flush,
+            );
+            assert_eq!((r, op, ip), (30, 1, 22), "api {api} dirty {dirty}"); // C
+        } else if dirty != 0 {
+            let r = ZSTD_compressStream2(
+                &mut cctx, &mut cBuf, &mut op, dirtySrc, &mut ip, ZSTD_EndDirective::ZSTD_e_continue,
+            );
+            let expected = [0, 0, 0, 6, 1][dirty]; // C
+            assert_eq!((r, op, ip), (expected, 0, 22), "api {api} dirty {dirty}");
+        }
+
+        let r = match api {
+            1 => ZSTD_compress_usingDict(&mut cctx, &mut cBuf, oneShotSrc, &dict, 1),
+            2 => ZSTD_compress_usingCDict(&mut cctx, &mut cBuf, oneShotSrc, &cdict),
+            3 => {
+                let params = ZSTD_getParams(1, oneShotSrc.len() as u64, dict.len());
+                ZSTD_compress_advanced(&mut cctx, &mut cBuf, oneShotSrc, &dict, params)
+            }
+            4 => {
+                let fParams = ZSTD_FrameParameters { contentSizeFlag: 1, checksumFlag: 0, noDictIDFlag: 0 };
+                ZSTD_compress_usingCDict_advanced(&mut cctx, &mut cBuf, oneShotSrc, &cdict, fParams)
+            }
+            _ => ZSTD_compressCCtx(&mut cctx, &mut cBuf, oneShotSrc, 1),
+        };
+        assert!(!ZSTD_isError(r), "api {api} dirty {dirty}: {}", ZSTD_getErrorName(r));
+        let expected = if api == 0 { (25, 0x68281f0a9b0b3d5e) } else { (27, 0x04317f56e882fc8e) }; // C
+        assert_eq!((r, XXH64(&cBuf[..r], 0)), expected, "api {api} dirty {dirty}");
+
+        // Verify the one-shot frame decompresses cleanly.
+        let d = if api == 0 {
+            ZSTD_decompressDCtx(&mut dctx, &mut dBuf, &cBuf[..r])
+        } else {
+            ZSTD_decompress_usingDict(&mut dctx, &mut dBuf, &cBuf[..r], &dict)
+        };
+        assert_eq!(d, oneShotSrc.len(), "api {api} dirty {dirty}: {}", ZSTD_getErrorName(d));
+        assert!(dBuf[..d] == oneShotSrc[..]);
+
+        // Sticky parameters remain intact after session-only reset.
+        let mut checksumFlag = 0;
+        assert_eq!(ZSTD_CCtx_getParameter(&cctx, ZSTD_cParameter::ZSTD_c_checksumFlag, &mut checksumFlag), 0);
+        assert_eq!(checksumFlag, 1);
+
+        // Start a fresh streaming frame immediately with no explicit reset.
+        let (mut op, mut ip) = (0, 0);
+        let r = ZSTD_compressStream2(
+            &mut cctx, &mut cBuf, &mut op, &streamSrc[..7], &mut ip, ZSTD_EndDirective::ZSTD_e_continue,
+        );
+        let expected = [0, 0, 0, 6, 1][dirty]; // C
+        assert_eq!((r, op, ip), (expected, 0, 7), "api {api} dirty {dirty}: {}", ZSTD_getErrorName(r));
+        loop {
+            let r = ZSTD_compressStream2(
+                &mut cctx, &mut cBuf, &mut op, streamSrc, &mut ip, ZSTD_EndDirective::ZSTD_e_end,
+            );
+            assert!(!ZSTD_isError(r), "api {api} dirty {dirty}: {}", ZSTD_getErrorName(r));
+            if r == 0 {
+                break;
+            }
+        }
+        // C: the stable-input frame differs from the buffered one
+        let expected = if dirty == 3 { 0xa9091d01db16cabb } else { 0x798c7b93fc18df63 };
+        assert_eq!((op, XXH64(&cBuf[..op], 0)), (27, expected), "api {api} dirty {dirty}");
+        let d = ZSTD_decompressDCtx(&mut dctx, &mut dBuf, &cBuf[..op]);
+        assert_eq!(d, streamSrc.len(), "api {api} dirty {dirty}: {}", ZSTD_getErrorName(d));
+        assert!(dBuf[..d] == streamSrc[..]);
+
+        if dirty == 3 {
+            assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_c_stableInBuffer, 0)));
+        } else if dirty == 4 {
+            assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_nbWorkers, 0)));
+        }
+    }
+}
+
+/// S174 (upstream `a1afcaade`, fuzzer.c "one-shot compression resets the
+/// streaming session"): the one-shot functions start with a session reset
+/// and clear the pledged size when done, on a clean or a dirty context.
+/// Before the fix, a stream after a one-shot call inherited its pledged size
+/// (`srcSize_wrong`, in C and in the port), and C crashed on a context left
+/// mid-stream.
+#[test]
+fn S174_one_shot_compression_resets_the_streaming_session() {
+    for api in 0..5 {
+        reset_test_dirty_compress_stream(api);
+    }
+}
+
+/// S174: the pledged size of a one-shot frame does not leak into the next
+/// stream, whether or not the lengths match.
+#[test]
+fn S174_one_shot_pledged_size_does_not_leak_into_a_stream() {
+    let src = [b'x'; 100];
+    let mut dst = [0u8; 256];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    for streamSize in [30, 50] {
+        let r = ZSTD_compressCCtx(&mut cctx, &mut dst, &src[..50], 3);
+        assert_eq!((r, XXH64(&dst[..r], 0)), (17, 0xc2e1eafd017b44a6)); // C
+        let (mut op, mut ip) = (0, 0);
+        let r = ZSTD_compressStream2(
+            &mut cctx, &mut dst, &mut op, &src[..streamSize], &mut ip, ZSTD_EndDirective::ZSTD_e_end,
+        );
+        assert_eq!(r, 0, "{}", ZSTD_getErrorName(r));
+        // C: at 50 bytes the stream frame is the one-shot frame
+        let expected = if streamSize == 30 { 0xbaf946932a620543 } else { 0xc2e1eafd017b44a6 };
+        assert_eq!((op, XXH64(&dst[..op], 0)), (17, expected));
+    }
+}
+
+/// S185 (upstream `f7219934b`, fuzzer.c `test_hashLogUpperBounds`): at the
+/// largest accepted hashLog and ldmHashLog, the match-state (4-byte entries)
+/// and LDM (8-byte entries) hash table sizes fit in `size_t`. The bounds are
+/// 29 and 28 on 32-bit targets (30 and 30 on 64-bit).
+#[test]
+fn S185_hash_table_sizes_fit_at_the_hashLog_upper_bounds() {
+    let h = ZSTD_cParam_getBounds(ZSTD_cParameter::ZSTD_c_hashLog);
+    let ldm = ZSTD_cParam_getBounds(ZSTD_cParameter::ZSTD_c_ldmHashLog);
+    assert!(!ZSTD_isError(h.error));
+    assert!(!ZSTD_isError(ldm.error));
+    assert!((1usize << h.upperBound) <= usize::MAX / 4);
+    assert!((1usize << ldm.upperBound) <= usize::MAX / 8);
+    let expected = if usize::BITS == 32 { (29, 28) } else { (30, 30) };
+    assert_eq!((h.upperBound, ldm.upperBound), expected);
+    assert_eq!((ZSTD_HASHLOG_MAX as i32, ZSTD_LDM_HASHLOG_MAX as i32), expected);
+    assert_eq!((ZSTD_HASHLOG_MAX_32, ZSTD_HASHLOG_MAX_64, ZSTD_LDM_HASHLOG_MAX_32), (29, 30, 28));
+
+    // One above the bound is rejected.
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let r = ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_hashLog, h.upperBound + 1);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::ParameterOutOfBound);
+    let r = ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_ldmHashLog, ldm.upperBound + 1);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::ParameterOutOfBound);
+    let r = ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_ldmHashLog, ldm.upperBound);
+    assert!(!ZSTD_isError(r));
+}
+
+fn s186_compress_sequences(
+    cctx: &mut ZSTD_CCtx,
+    delim: bool,
+    repSearch: bool,
+    seqs: &[ZSTD_Sequence],
+    dst: &mut [u8],
+    src: &[u8],
+) -> usize {
+    let reset = ZSTD_ResetDirective::ZSTD_reset_session_and_parameters;
+    assert_eq!(ZSTD_CCtx_reset(cctx, reset), 0);
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_blockDelimiters, delim as i32)));
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_validateSequences, 1)));
+    let ps = if repSearch { 1 } else { 2 }; // ZSTD_ps_enable / ZSTD_ps_disable
+    assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_repcodeResolution, ps)));
+    let n = if delim { 2 } else { 1 }; // without delimiters, the last literals are implicit
+    ZSTD_compressSequences(cctx, dst, &seqs[..n], src)
+}
+
+/// S186 + S187 (upstream `92ab1b09c`, `b092c919a`, fuzzer.c
+/// `test_validateSequencesOffsetOverflow`): with `ZSTD_c_validateSequences`,
+/// the raw offset is validated before its conversion to offBase: 0 and
+/// offsets above `u32::MAX - 3` are rejected in both delimiter modes, with
+/// and without repcode resolution. (The port rejected them already, with or
+/// without validation.) A valid offset still round-trips.
+#[test]
+fn S186_S187_validated_sequences_reject_overflowing_offsets() {
+    let src = [b'a'; 100];
+    let mut dst = [0u8; 1024];
+    let mut decoded = [0u8; 100];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    for delim in [false, true] {
+        for repSearch in [false, true] {
+            let mut seqs = [
+                ZSTD_Sequence { offset: 0, litLength: 10, matchLength: 10, rep: 0 },
+                ZSTD_Sequence { offset: 0, litLength: 80, matchLength: 0, rep: 0 },
+            ];
+            for offset in [0, 0xFFFF_FFFD, 0xFFFF_FFFE, 0xFFFF_FFFF] {
+                seqs[0].offset = offset;
+                let r = s186_compress_sequences(&mut cctx, delim, repSearch, &seqs, &mut dst, &src);
+                mdict_check_error(r, ErrorCode::ExternalSequencesInvalid);
+                assert_eq!(ZSTD_CCtx_reset(&mut cctx, ZSTD_ResetDirective::ZSTD_reset_session_only), 0);
+            }
+            seqs[0].offset = 1;
+            let r = s186_compress_sequences(&mut cctx, delim, repSearch, &seqs, &mut dst, &src);
+            assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+            // C
+            let expected = if delim && !repSearch { 0x1a1c89a2e0440a7c } else { 0x0c5f058db4eadade };
+            assert_eq!((r, XXH64(&dst[..r], 0)), (17, expected), "delim {delim} rep {repSearch}");
+            assert_eq!(ZSTD_decompress(&mut decoded, &dst[..r]), src.len());
+            assert!(decoded == src);
+        }
+    }
+}
+
+/// S186 behaviour change: with validation, a raw offset beyond the bound is
+/// rejected even when it equals a repcode. The first sequence (ll 0, ml 4)
+/// has posInSrc 4, so offset 8 (rep[2], REPCODE2 with ll0) is out of bound;
+/// before S186 its offBase 2 passed the check. Offsets 4 and 3 are in bound
+/// (the bound counts the match itself, as upstream's does), so they compress,
+/// and the frames do not decode (C: `corruption_detected` too).
+#[test]
+fn S186_raw_offset_beyond_the_bound_equal_to_a_repcode() {
+    let src = [b'a'; 100];
+    let mut dst = [0u8; 1024];
+    let mut decoded = [0u8; 100];
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    for delim in [false, true] {
+        for repSearch in [false, true] {
+            for offset in [8u32, 4, 3, 5] {
+                let seqs = [
+                    ZSTD_Sequence { offset, litLength: 0, matchLength: 4, rep: 0 },
+                    ZSTD_Sequence { offset: 0, litLength: 96, matchLength: 0, rep: 0 },
+                ];
+                let r = s186_compress_sequences(&mut cctx, delim, repSearch, &seqs, &mut dst, &src);
+                if offset == 8 || offset == 5 {
+                    mdict_check_error(r, ErrorCode::ExternalSequencesInvalid);
+                    continue;
+                }
+                assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+                // C
+                let expected = match (offset, delim && !repSearch) {
+                    (3, _) => 0x4c2831f0623b4a11,
+                    (_, true) => 0x32f38ea961e7d491,
+                    _ => 0xb60ae82593b578ad,
+                };
+                let what = format!("delim {delim} rep {repSearch} offset {offset}");
+                assert_eq!((r, XXH64(&dst[..r], 0)), (17, expected), "{what}");
+                mdict_check_error(ZSTD_decompress(&mut decoded, &dst[..r]), ErrorCode::CorruptionDetected);
+            }
+        }
+    }
+}

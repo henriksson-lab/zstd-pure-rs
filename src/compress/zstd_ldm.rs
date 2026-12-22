@@ -45,8 +45,16 @@ pub const LDM_MIN_MATCH_LENGTH: u32 = 64;
 pub const ZSTD_LDM_BUCKETSIZELOG_MAX: u32 = 8;
 /// Upstream `ZSTD_HASHLOG_MIN`.
 pub const ZSTD_HASHLOG_MIN: u32 = 6;
-/// Upstream `ZSTD_HASHLOG_MAX` — capped at 30 for sanity.
-pub const ZSTD_HASHLOG_MAX: u32 = 30;
+/// Upstream `ZSTD_HASHLOG_MAX_32` / `ZSTD_HASHLOG_MAX_64` (S185):
+/// `(1 << 30) * sizeof(U32)` does not fit in a 32-bit `size_t`.
+pub const ZSTD_HASHLOG_MAX_32: u32 = 29;
+pub const ZSTD_HASHLOG_MAX_64: u32 = 30;
+/// Upstream `ZSTD_HASHLOG_MAX`, resolved against the pointer width.
+pub const ZSTD_HASHLOG_MAX: u32 = if crate::common::mem::MEM_32bits() != 0 {
+    ZSTD_HASHLOG_MAX_32
+} else {
+    ZSTD_HASHLOG_MAX_64
+};
 
 /// Upstream `ZSTD_LDM_DEFAULT_WINDOW_LOG` (`zstd_ldm.h:21`) — aliased
 /// onto `ZSTD_WINDOWLOG_LIMIT_DEFAULT` (27). Applied when LDM is
@@ -238,7 +246,7 @@ pub struct ldmParams_t {
 /// an `ldmParams_t` against the active cParams:
 ///   - `hashRateLog`: derived from either `hashLog` or the strategy
 ///     (mapping strategy 1..=9 → rate 7..=4 via `7 - strategy/3`).
-///   - `hashLog`: clamped to `[ZSTD_HASHLOG_MIN, ZSTD_HASHLOG_MAX]`,
+///   - `hashLog`: clamped to `[ZSTD_HASHLOG_MIN, ZSTD_LDM_HASHLOG_MAX]`,
 ///     derived from `windowLog - hashRateLog`, or set directly to
 ///     `ZSTD_HASHLOG_MIN` when the rate is at least the window size.
 ///   - `minMatchLength`: defaults to `LDM_MIN_MATCH_LENGTH` (halved
@@ -249,7 +257,7 @@ pub fn ZSTD_ldm_adjustParameters(params: &mut ldmParams_t, cParams: &ZSTD_compre
     params.windowLog = cParams.windowLog;
     if params.hashRateLog == 0 {
         if params.hashLog > 0 {
-            debug_assert!(params.hashLog <= ZSTD_HASHLOG_MAX);
+            debug_assert!(params.hashLog <= crate::compress::zstd_compress::ZSTD_LDM_HASHLOG_MAX);
             if params.windowLog > params.hashLog {
                 params.hashRateLog = params.windowLog - params.hashLog;
             }
@@ -263,7 +271,10 @@ pub fn ZSTD_ldm_adjustParameters(params: &mut ldmParams_t, cParams: &ZSTD_compre
             params.hashLog = ZSTD_HASHLOG_MIN;
         } else {
             params.hashLog =
-                (params.windowLog - params.hashRateLog).clamp(ZSTD_HASHLOG_MIN, ZSTD_HASHLOG_MAX);
+                (params.windowLog - params.hashRateLog).clamp(
+                    ZSTD_HASHLOG_MIN,
+                    crate::compress::zstd_compress::ZSTD_LDM_HASHLOG_MAX,
+                );
         }
     }
     if params.minMatchLength == 0 {

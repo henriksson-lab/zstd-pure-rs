@@ -8,9 +8,10 @@ upstream). The vendored library (`zstd/`) is upstream **v1.6.0**
 fixes made after v1.6.0, so the C reference is **`v1.6.0-sec`**: a local
 branch of the vendored repo, v1.6.0 plus the same fixes cherry-picked
 (`git cherry-pick -x`, library files exactly as upstream's commits). Head
-after groups P2-1 (S154, S155, S157, S190, S193, S196, S198, S199) and
-P2-2 (S130, S149, S156, S164, S167, S197): `c10e56789`. `tools/parity`, `fuzz/` and the C-generated test values
-follow it. Status as of 2026-12-22, branch `soundness-0.3`.
+after groups P2-1 (S154, S155, S157, S190, S193, S196, S198, S199),
+P2-2 (S130, S149, S156, S164, S167, S197) and P2-3 (S168, S174, S185,
+S186, S187): `b351c75d2`. `tools/parity`, `fuzz/` and the C-generated test
+values follow it. Status as of 2026-12-22, branch `soundness-0.3`.
 
 ## Summary
 
@@ -136,8 +137,6 @@ memory, the copies make Rust's output differ (it stays decodable):
   since S40 also before the frame's parameters are applied); they return
   `stabilityCondition_notRespected`, and the caller finishes with
   `ZSTD_compressStream2` and the same buffer.
-- `ZSTD_generateSequences` switches sequence collection off after the call
-  (upstream leaves the context collecting into the caller's array).
 - `ZSTD_resetCCtx_internal` resolves unresolved advanced parameters
   (row match finder, block splitter, LDM, max block size) instead of
   asserting.
@@ -170,9 +169,11 @@ memory, the copies make Rust's output differ (it stays decodable):
   multi-threaded job buffers, dictionary copies) still abort on failure.
 - Public functions return an error where upstream asserts or reads out of
   bounds on bad input:
-  - external sequences with an offset above `u32::MAX - 3`, a zero match
-    length with a non-zero offset, or two lengths over 16 bits in one
-    block (`ExternalSequencesInvalid`);
+  - external sequences with an offset above `u32::MAX - 3` or a zero match
+    length with a non-zero offset, also without `ZSTD_c_validateSequences`
+    (upstream rejects such offsets and a zero offset only with validation,
+    since S186/S187), or two lengths over 16 bits in one block
+    (`ExternalSequencesInvalid`);
   - invalid cParams in the size estimates and `ZSTD_compressBegin_advanced`
     (`ParameterOutOfBound`);
   - on 32-bit targets, CCtx and LDM table size estimates whose sum
@@ -210,9 +211,10 @@ memory, the copies make Rust's output differ (it stays decodable):
   runs on that thread (upstream has no rayon pool; blocking there could
   leave no thread to run the job).
 - `ZSTD_resetCCtx_internal` puts the stream stage back to `zcss_init`, so
-  a one-shot or bufferless call made while a stream is in progress
-  abandons the stream (upstream resumes it with positions into the
-  reallocated buffers).
+  a bufferless call (`ZSTD_compressBegin*`) made while a stream is in
+  progress abandons the stream (upstream resumes it with positions into
+  the reallocated buffers). The one-shot functions reset the session
+  upstream too since S174.
 - `ZSTD_compressSequences` /
   `ZSTD_compressSequencesAndLiterals` refuse inputs that would take the
   multi-threaded path (`parameter_unsupported`); upstream emits a frame

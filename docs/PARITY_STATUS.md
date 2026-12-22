@@ -7,10 +7,11 @@ upstream). The vendored library (`zstd/`) is upstream **v1.6.0**
 (`docs/UPSTREAM_SYNC.md`, S1–S111). Phase 2 ports upstream's security
 fixes made after v1.6.0, so the C reference is **`v1.6.0-sec`**: a local
 branch of the vendored repo, v1.6.0 plus the same fixes cherry-picked
-(`git cherry-pick -x`, library files exactly as upstream's commits). Head
-after groups P2-1 (S154, S155, S157, S190, S193, S196, S198, S199),
-P2-2 (S130, S149, S156, S164, S167, S197) and P2-3 (S168, S174, S185,
-S186, S187): `b351c75d2`. `tools/parity`, `fuzz/` and the C-generated test
+(`git cherry-pick -x`, library files exactly as upstream's commits). Phase 2
+is complete; head after groups P2-1 (S154, S155, S157, S190, S193, S196,
+S198, S199), P2-2 (S130, S149, S156, S164, S167, S197), P2-3 (S168, S174,
+S185, S186, S187) and P2-4 (S145, S160, S195, and the CLI steps S147,
+S150): `04475fa29`. `tools/parity`, `fuzz/` and the C-generated test
 values follow it. Status as of 2026-12-22, branch `soundness-0.3`.
 
 ## Summary
@@ -189,7 +190,6 @@ memory, the copies make Rust's output differ (it stays decodable):
     current format, e.g. after switching to magicless (`SrcSizeWrong`);
   - window sizes whose decoding buffer size overflows
     (`FrameParameterWindowTooLarge`);
-  - COVER `k - d + 1 >= 2^29`, whose map would not fit the u32 hash;
   - a dictionary size whose u32 cast wraps in `ZDICT_finalizeDictionary`
     (`DictionaryCreationFailed`);
   - `ZSTD_DECOMPRESSION_MARGIN` with a zero block size (upstream's macro

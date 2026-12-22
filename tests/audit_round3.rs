@@ -315,8 +315,9 @@ fn samples(n: usize, size: usize, seed: u32) -> (Vec<u8>, Vec<usize>) {
 }
 
 /// COVER's active-dmer map has 4 << highbit(k - d + 1) slots; for
-/// k ≥ 2^29 that no longer fits a u32 hash (release index panic, or an
-/// endless probe loop for k ≥ 2^31).
+/// k - d + 1 ≥ 2^30 that no longer fits a u32 hash (release index panic, or
+/// an endless probe loop for k ≥ 2^31). `COVER_map_init` refuses them
+/// (`memory_allocation`, as upstream since S195).
 #[test]
 fn cover_rejects_k_beyond_its_map() {
     let (data, sizes) = samples(10, 100, 5);
@@ -325,7 +326,7 @@ fn cover_rejects_k_beyond_its_map() {
         let mut dict = vec![0u8; cap];
         let p = ZDICT_cover_params_t { k, d: 8, ..Default::default() };
         let rc = ZDICT_trainFromBuffer_cover(&mut dict, cap, &data, &sizes, 10, p);
-        assert!(ZDICT_isError(rc) != 0);
+        assert_eq!(ZSTD_getErrorCode(rc), ErrorCode::MemoryAllocation);
     }
 }
 

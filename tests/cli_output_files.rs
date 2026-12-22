@@ -703,9 +703,9 @@ fn S101_output_is_created_next_to_the_opened_source() {
 /// S101 (cli-tests `file-handling/same-file-parent-race.sh`): the output is
 /// compared with the source that was opened, not with whatever its
 /// pathname resolves to later. Covers the same pathname, a hard link and
-/// another spelling of the parent after the parent is swapped right after
-/// the source is opened, and the converse: aliases in the swapped-in
-/// directory are no false positive.
+/// another spelling of the parent (opened separately from the source)
+/// after the parent is swapped right after the source is opened, and the
+/// converse: aliases in the swapped-in directory are no false positive.
 #[test]
 #[allow(non_snake_case)]
 #[cfg(target_os = "linux")]
@@ -746,7 +746,10 @@ fn S101_same_file_check_uses_the_opened_source() {
                     fs::hard_link(s.join("work/job"), s.join("work/alias")).unwrap();
                     "work/alias"
                 }
-                _ => "held/job",
+                // S150: the parent exists before the rename and is opened
+                // separately from the source (was `held/job`, which only
+                // exists after the rename; its lookup now fails up front).
+                _ => "work/../work/job",
             };
             let mut args = vec!["-q", "-f"];
             if decompress {

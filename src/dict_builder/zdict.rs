@@ -560,7 +560,7 @@ fn ZDICT_count(buffer: &[u8], mut pIn: usize, mut pMatch: usize) -> usize {
 }
 
 /// Port of `dictItem`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct dictItem {
     pos: u32,
     length: u32,
@@ -590,17 +590,41 @@ fn isIncluded(buffer: &[u8], in_off: usize, into_off: usize, length: usize) -> i
     (u == length) as i32
 }
 
+/// Port of `ZDICT_rankUp`. Moves `table[u]` toward the front while its
+/// savings exceed its predecessor's. Each entry it passes moves back one
+/// slot (index + 1); `*trackedSlot` is updated when it designates one of
+/// them. Returns the new slot of the moved entry.
+fn ZDICT_rankUp(table: &mut [dictItem], mut u: u32, trackedSlot: &mut u32) -> u32 {
+    let elt = table[u as usize];
+    let startU = u;
+    while (u > 1) && (table[(u - 1) as usize].savings < elt.savings) {
+        table[u as usize] = table[(u - 1) as usize];
+        u -= 1;
+    }
+    table[u as usize] = elt;
+    if (*trackedSlot >= u) && (*trackedSlot < startU) {
+        *trackedSlot += 1;
+    }
+    u
+}
+
 /// Port of `ZDICT_tryMerge`. Checks if `elt` can be merged into the table;
 /// returns the destination id, or 0 if not merged. `table[0].pos` is the
 /// element count.
+///
+/// `*eltNbToSkipPtr` is the slot of a table entry to exclude from merging
+/// (0: none), usually the entry `elt` was copied from. If the merge moves
+/// that entry back one slot (index + 1), `*eltNbToSkipPtr` is updated, so it
+/// keeps designating the same entry.
 fn ZDICT_tryMerge(
     table: &mut [dictItem],
-    mut elt: dictItem,
-    eltNbToSkip: u32,
+    elt: dictItem,
+    eltNbToSkipPtr: &mut u32,
     buffer: &[u8],
 ) -> u32 {
     use crate::common::mem::MEM_read64;
     let tableSize = table[0].pos;
+    let eltNbToSkip = *eltNbToSkipPtr;
     let eltEnd = elt.pos + elt.length;
 
     /* tail overlap */
@@ -620,14 +644,7 @@ fn ZDICT_tryMerge(
                 .savings
                 .wrapping_add(elt.savings.wrapping_mul(addedLength) / elt.length); /* rough */
             table[u as usize].savings = table[u as usize].savings.wrapping_add(elt.length / 8); /* bonus */
-            elt = table[u as usize];
-            /* sort : improve rank */
-            while (u > 1) && (table[(u - 1) as usize].savings < elt.savings) {
-                table[u as usize] = table[(u - 1) as usize];
-                u -= 1;
-            }
-            table[u as usize] = elt;
-            return u;
+            return ZDICT_rankUp(table, u, eltNbToSkipPtr);
         }
         u += 1;
     }
@@ -652,13 +669,7 @@ fn ZDICT_tryMerge(
                     .savings
                     .wrapping_add(elt.savings.wrapping_mul(addedLength as u32) / elt.length);
             }
-            elt = table[u as usize];
-            while (u > 1) && (table[(u - 1) as usize].savings < elt.savings) {
-                table[u as usize] = table[(u - 1) as usize];
-                u -= 1;
-            }
-            table[u as usize] = elt;
-            return u;
+            return ZDICT_rankUp(table, u, eltNbToSkipPtr);
         }
 
         if MEM_read64(&buffer[table[u as usize].pos as usize..])
@@ -706,13 +717,26 @@ fn ZDICT_removeDictItem(table: &mut [dictItem], id: u32) {
 /// Port of `ZDICT_insertDictItem`.
 fn ZDICT_insertDictItem(table: &mut [dictItem], maxSize: u32, elt: dictItem, buffer: &[u8]) {
     /* merge if possible */
-    let mut mergeId = ZDICT_tryMerge(table, elt, 0, buffer);
+    let mut noSkip = 0u32;
+    let mut mergeId = ZDICT_tryMerge(table, elt, &mut noSkip, buffer);
     if mergeId != 0 {
         let mut newMerge = 1u32;
         while newMerge != 0 {
-            newMerge = ZDICT_tryMerge(table, table[mergeId as usize], mergeId, buffer);
+            /* table[absorbedId] is merged away, so it must be dropped.
+             * ZDICT_tryMerge() updates absorbedId if its rank sort moves that entry. */
+            let mut absorbedId = mergeId;
+            let absorbed = table[absorbedId as usize];
+            newMerge = ZDICT_tryMerge(table, absorbed, &mut absorbedId, buffer);
             if newMerge != 0 {
-                ZDICT_removeDictItem(table, mergeId);
+                let merged = table[newMerge as usize];
+                debug_assert!(table[absorbedId as usize] == absorbed);
+                ZDICT_removeDictItem(table, absorbedId);
+                /* the removal moved every later entry forward one slot */
+                if newMerge > absorbedId {
+                    newMerge -= 1;
+                }
+                debug_assert!(table[newMerge as usize] == merged);
+                let _ = merged;
             }
             mergeId = newMerge;
         }
@@ -1320,6 +1344,8 @@ pub fn ZDICT_finalizeDictionary(
     /* The final dictionary content must be at least as large as the largest repcode. */
     let minContentSize = ZDICT_maxRep(&repStartValue) as usize;
     let paddingSize: usize;
+    // C `dictContent`: offset of the kept content in `customDictContent`.
+    let mut dictContent: usize = 0;
 
     /* check conditions */
     if dictBufferCapacity < dictContentSize {
@@ -1362,7 +1388,9 @@ pub fn ZDICT_finalizeDictionary(
 
     /* Shrink the content size if it doesn't fit in the buffer. */
     if hSize + dictContentSize > dictBufferCapacity {
-        dictContentSize = dictBufferCapacity - hSize;
+        let newContentSize = dictBufferCapacity - hSize;
+        dictContent += dictContentSize - newContentSize;
+        dictContentSize = newContentSize;
     }
 
     /* Pad the dictionary content with zeros if it is too small. */
@@ -1381,7 +1409,7 @@ pub fn ZDICT_finalizeDictionary(
         /* header | padding | content */
         let content_dst = hSize + paddingSize;
         dictBuffer[content_dst..content_dst + dictContentSize]
-            .copy_from_slice(&customDictContent[..dictContentSize]);
+            .copy_from_slice(&customDictContent[dictContent..dictContent + dictContentSize]);
         dictBuffer[..hSize].copy_from_slice(&header[..hSize]);
         for b in &mut dictBuffer[hSize..hSize + paddingSize] {
             *b = 0;
@@ -1463,3 +1491,51 @@ fn ZDICT_addEntropyTablesFromBuffer_advanced(
     core::cmp::min(dictBufferCapacity, hSize + dictContentSize)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S160 (upstream `7c1d37c3b`): the reproduction from the commit
+    /// message. The fourth item bridges the second and third; the cascading
+    /// merge lifts the absorbing entry from slot 3 to slot 1, which moves the
+    /// absorbed entry from slot 2 to slot 3. Before the fix the fixpoint
+    /// removed slot 2, so the unrelated segment at 1000 was deleted and the
+    /// absorbed entry survived as a duplicate.
+    #[test]
+    fn S160_insertDictItem_keeps_the_slot_of_the_absorbed_entry() {
+        // Distinct bytes, so the front-overlap MEM_read64 comparison never matches.
+        let mut x = 1u32;
+        let buffer: Vec<u8> = (0..2048)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let mut table = [dictItem::default(); 8];
+        ZDICT_initDictItem(&mut table[0]);
+        let item = |pos, length, savings| dictItem { pos, length, savings };
+        for elt in [item(1000, 10, 200), item(340, 20, 100), item(300, 20, 90), item(320, 30, 60)] {
+            ZDICT_insertDictItem(&mut table, 8, elt, &buffer);
+        }
+        assert_eq!(table[0].pos, 3);
+        assert_eq!(table[1], item(300, 60, 238));
+        assert_eq!(table[2], item(1000, 10, 200));
+    }
+
+    /// `ZDICT_rankUp` moves the tracked slot back one slot when the moved
+    /// entry passes it, and leaves it otherwise.
+    #[test]
+    fn S160_rankUp_tracks_the_passed_slot() {
+        let item = |savings| dictItem { pos: savings, length: 1, savings };
+        let mut table = [item(0), item(50), item(40), item(30), item(45)];
+        let mut tracked = 2;
+        assert_eq!(ZDICT_rankUp(&mut table, 4, &mut tracked), 2);
+        assert_eq!(tracked, 3);
+        assert_eq!(table[3], item(40));
+        let mut table = [item(0), item(50), item(40), item(30), item(45)];
+        let mut tracked = 1;
+        assert_eq!(ZDICT_rankUp(&mut table, 4, &mut tracked), 2);
+        assert_eq!(tracked, 1);
+    }
+}

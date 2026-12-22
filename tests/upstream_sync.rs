@@ -424,7 +424,9 @@ fn S22_cover_rejects_training_set_smaller_than_a_dmer() {
 /// S20 (upstream `ac5660ce3`): COVER orders equal dmers by sample position.
 /// Upstream's test: train on low-entropy samples, where ties are frequent,
 /// and compare the dictionary hash for both comparator paths (d=8 uses
-/// `COVER_cmp8`, d=16 `COVER_cmp`). Hashes are upstream's.
+/// `COVER_cmp8`, d=16 `COVER_cmp`). Hashes are upstream's, updated for
+/// S145's suffix-preserving truncation as upstream's `22b038168` did (they
+/// were `0x77EB0C1D595FF7A3` and `0xE02EC0FD3A5BBF6D` before).
 #[test]
 fn S20_cover_orders_equal_dmers_by_position() {
     let totalSampleSize = 1 << 20;
@@ -434,7 +436,7 @@ fn S20_cover_orders_equal_dmers_by_position() {
     assert_eq!(XXH64(&samples, 0), 0x14864262F44257BE); // same data as upstream's
     let samplesSizes = vec![sampleUnitSize; nbSamples];
     let mut dict = vec![0u8; 16 * 1024];
-    for (d, expectedHash) in [(8, 0x77EB0C1D595FF7A3u64), (16, 0xE02EC0FD3A5BBF6D)] {
+    for (d, expectedHash) in [(8, 0xEB65A69F477627E9u64), (16, 0xDEE361B685E0019B)] {
         let params = ZDICT_cover_params_t { k: 256, d, ..Default::default() };
         let size = ZDICT_trainFromBuffer_cover(
             &mut dict, 16 * 1024, &samples, &samplesSizes, nbSamples as u32, params,
@@ -4073,4 +4075,121 @@ fn S186_raw_offset_beyond_the_bound_equal_to_a_repcode() {
             }
         }
     }
+}
+
+/// S145 (upstream `2737692a9`, fuzzer.c
+/// `test_finalizeDictionaryTruncationKeepsSuffix`): when the header and the
+/// content do not fit, `ZDICT_finalizeDictionary` keeps the end of the
+/// content, as zdict.h documents. Before, it kept the start. The dictionary
+/// hash is upstream's (v1.6.0-sec `b351c75d2` gave `bd4701677d2aa184`, with
+/// the prefix).
+#[test]
+fn S145_finalizeDictionary_truncation_keeps_the_content_suffix() {
+    let content: Vec<u8> = (0..101u32).map(|i| (i * 37 + 11) as u8).collect();
+    let mut samples = vec![0u8; 8 * 1024];
+    for i in 0..8 {
+        for j in 0..1024 {
+            samples[i * 1024 + j] = (32 + ((j * 7 + i * 13) % 95)) as u8;
+        }
+    }
+    let mut dst = [0u8; 256];
+    let params = ZDICT_params_t { compressionLevel: 0, notificationLevel: 0, dictID: 32768 };
+    let result = ZDICT_finalizeDictionary(
+        &mut dst, 256, &content, content.len(), &samples, &[1024; 8], 8, params,
+    );
+    assert!(ZDICT_isError(result) == 0, "{}", ZDICT_getErrorName(result));
+    let headerSize = ZDICT_getDictHeaderSize(&dst[..result]);
+    assert!(ZDICT_isError(headerSize) == 0 && headerSize <= result);
+    let kept = result - headerSize;
+    assert!(kept > 0 && kept < content.len());
+    assert_eq!(dst[headerSize..result], content[content.len() - kept..]);
+    assert_eq!((result, headerSize, kept), (256, 165, 91));
+    assert_eq!(XXH64(&dst[..result], 0), 0x5f9a7f8d9d664d1d);
+}
+
+/// S145 and S160 (upstream `2737692a9`, `7c1d37c3b`): trained dictionaries
+/// change. COVER and fastCover (and the default trainer, which optimizes
+/// fastCover) finalize their content with truncation, which now keeps the
+/// end of the content. The legacy trainer's merge fixpoint no longer
+/// deletes an unrelated segment (its `debug_assert!`s run here too).
+/// Hashes are upstream's on v1.6.0-sec with both fixes (`p24_check.c`);
+/// all but the 4 KB legacy dictionary differ from v1.6.0-sec `b351c75d2`.
+#[test]
+fn S145_S160_trained_dictionaries_match_upstream() {
+    // (capacity, sample size, sample count, matchProba, seed), then the
+    // expected (size, hash) of default, COVER, fastCover and legacy.
+    let cases: [((usize, usize, usize, f64, u32), [(usize, u64); 4]); 3] = [
+        (
+            (16 << 10, 8 << 10, 128, 0.5, 0),
+            [
+                (16384, 0x8f1632328b1c7d2e),
+                (16384, 0x33bb102322340cc9),
+                (16384, 0xa3507d1d7e16e4d1),
+                (16384, 0x33c3374d87309483),
+            ],
+        ),
+        (
+            (4 << 10, 1 << 10, 100, 0.3, 1),
+            [
+                (4096, 0x6b1db5e46de578db),
+                (4096, 0x9adc00ae4e6c5b16),
+                (4096, 0x5177dbb195ba4f5d),
+                (1880, 0x01f4cc2a96eb1934),
+            ],
+        ),
+        (
+            (110 << 10, 4 << 10, 200, 0.5, 2),
+            [
+                (112640, 0xb45da916f1a8d2c5),
+                (112640, 0x6d6434a4fffe1832),
+                (112640, 0x02589d279eced1cd),
+                (40858, 0xb259faa634f26bd2),
+            ],
+        ),
+    ];
+    for ((cap, unit, nb, prob, seed), expected) in cases {
+        let samples = RDG_genBuffer(unit * nb, prob, 0.0, seed);
+        let sizes = vec![unit; nb];
+        let mut dict = vec![0u8; cap];
+        let mut got = Vec::new();
+        let r = ZDICT_trainFromBuffer(&mut dict, cap, &samples, &sizes, nb as u32);
+        got.push((r, XXH64(&dict[..r.min(cap)], 0)));
+        let p = ZDICT_cover_params_t { k: 200, d: 8, ..Default::default() };
+        let r = ZDICT_trainFromBuffer_cover(&mut dict, cap, &samples, &sizes, nb as u32, p);
+        got.push((r, XXH64(&dict[..r.min(cap)], 0)));
+        let p = ZDICT_fastCover_params_t { k: 200, d: 8, ..Default::default() };
+        let r = ZDICT_trainFromBuffer_fastCover(&mut dict, cap, &samples, &sizes, nb as u32, p);
+        got.push((r, XXH64(&dict[..r.min(cap)], 0)));
+        let p = ZDICT_legacy_params_t::default();
+        let r = ZDICT_trainFromBuffer_legacy(&mut dict, cap, &samples, &sizes, nb as u32, p);
+        got.push((r, XXH64(&dict[..r.min(cap)], 0)));
+        assert_eq!(got, expected, "cap {cap} unit {unit} nb {nb} p {prob} seed {seed}");
+    }
+}
+
+/// S195 (upstream `8fd1b8163`, fuzzer.c "COVER_map_init rejects overflowing
+/// dmer map sizes"): a `k` whose active-dmer map would need a shift by 32
+/// or more fails with `memory_allocation` from `COVER_map_init`, before the
+/// dictionary buffer is touched. Before, the port refused these parameters
+/// in `COVER_checkParameters` (`parameter_outOfBound`). Context-init errors
+/// now come first (upstream: `srcSize_wrong` for one 4-byte sample). The
+/// dictionary buffers are zeroed allocations that are never written, as
+/// upstream's test relies on. 64-bit only (the capacity is `k` bytes).
+#[test]
+#[cfg(target_pointer_width = "64")]
+#[cfg_attr(miri, ignore)]
+fn S195_cover_map_sizes_that_overflow_are_allocation_errors() {
+    let samples = RDG_genBuffer(128, 0.5, 0.0, 0);
+    let tiny = [16usize; 8];
+    for (k, d) in [((1u32 << 30) + 8, 8), (u32::MAX, 1), ((1 << 30) + 7, 8), ((1 << 31) + 7, 8)] {
+        let mut dict = vec![0u8; k as usize];
+        let p = ZDICT_cover_params_t { k, d, ..Default::default() };
+        let r = ZDICT_trainFromBuffer_cover(&mut dict, k as usize, &samples, &tiny, 8, p);
+        assert_eq!(ZSTD_getErrorCode(r), ErrorCode::MemoryAllocation, "k {k} d {d}");
+    }
+    let k = (1u32 << 30) + 8;
+    let mut dict = vec![0u8; k as usize];
+    let p = ZDICT_cover_params_t { k, d: 8, ..Default::default() };
+    let r = ZDICT_trainFromBuffer_cover(&mut dict, k as usize, &samples, &[4], 1, p);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::SrcSizeWrong);
 }

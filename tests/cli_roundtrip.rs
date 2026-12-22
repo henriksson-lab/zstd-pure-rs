@@ -3515,6 +3515,74 @@ fn S167_reserved_content_size() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Upstream S147 (`b9e790798`) and S150 (`f9c899e04`): the output's parent
+/// directory is bound before the source is opened, and an error opening it
+/// is reported (`cannot open output directory for ...`) instead of falling
+/// back to pathname-based output. A FIFO source with a missing output
+/// directory therefore fails without blocking on the FIFO. Messages and
+/// exit codes checked with upstream's CLI on v1.6.0-sec.
+#[test]
+#[cfg(unix)]
+#[allow(non_snake_case)]
+fn S147_S150_output_directory_errors() {
+    let tmp = temp_path("output_dir_errors", "dir");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("f"), b"hello\n").unwrap();
+    fs::write(tmp.join("h"), b"hello\n").unwrap();
+    let run = |args: &[&str]| Command::new(bin_path()).args(args).current_dir(&tmp).output().unwrap();
+    let out = run(&["-q", "f"]);
+    assert!(out.status.success());
+    for (args, name, reason) in [
+        (&["-q", "f", "-o", "missing/out.zst"][..], "missing/out.zst", "No such file or directory"),
+        (&["-qd", "f.zst", "-o", "missing/out"][..], "missing/out", "No such file or directory"),
+        (&["-qf", "f", "h", "-o", "missing/c.zst"][..], "missing/c.zst", "No such file or directory"),
+        (&["-qdf", "f.zst", "h", "-o", "missing/d"][..], "missing/d", "No such file or directory"),
+        (&["-q", "f", "-o", "out/"][..], "out/", "Invalid argument"),
+        (&["-q", "--rm", "h", "-o", "missing/h.zst"][..], "missing/h.zst", "No such file or directory"),
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("zstd: cannot open output directory for {name}: {reason}\n"),
+            "{args:?}"
+        );
+    }
+    assert!(tmp.join("h").exists(), "--rm must keep the source");
+    // Test mode has no output.
+    assert!(run(&["-qt", "f.zst", "-o", "missing/x"]).status.success());
+
+    // A FIFO source with no writer: opening it first would block.
+    let fifo_made = Command::new("mkfifo").arg("p").current_dir(&tmp).status().is_ok_and(|s| s.success());
+    if fifo_made {
+        for args in [&["-q", "p", "-o", "missing/p.zst"][..], &["-qd", "p", "-o", "missing/p"][..]] {
+            let mut child = Command::new(bin_path())
+                .args(args)
+                .current_dir(&tmp)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut status = None;
+            for _ in 0..200 {
+                status = child.try_wait().unwrap();
+                if status.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            assert_eq!(status.and_then(|s| s.code()), Some(1), "{args:?} blocked on the FIFO");
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn cli_format_file_suffix_inference_matches_upstream() {
     let tmp = temp_path("format_suffix", "dir");

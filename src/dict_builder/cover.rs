@@ -86,23 +86,50 @@ pub fn COVER_map_clear(map: &mut COVER_map_t) {
 }
 
 /// Port of `COVER_map_init`. Returns 1 on success, 0 on failure.
+/// The map is only guaranteed to be large enough to hold `size` elements.
+/// Sizes whose map would need a shift by 32 or more (`size >= 2^30`), or
+/// whose allocation size overflows `usize`, are rejected.
 pub fn COVER_map_init(map: &mut COVER_map_t, size: u32) -> i32 {
-    if size == 0 || size >= COVER_MAP_MAX_SIZE {
+    map.data = Vec::new();
+    map.sizeLog = 0;
+    map.size = 0;
+    map.sizeMask = 0;
+    if size == 0 {
         return 0;
     }
-    map.sizeLog = ZSTD_highbit32(size) + 2;
-    map.size = 1u32 << map.sizeLog;
-    map.sizeMask = map.size - 1;
-    let Ok(data) = super::training_vec(
-        map.size as usize,
-        COVER_map_pair_t {
-            key: MAP_EMPTY_VALUE,
-            value: MAP_EMPTY_VALUE
-        },
-    ) else {
-        return 0;
-    };
-    map.data = data;
+    {
+        let sizeLog = ZSTD_highbit32(size) + 2;
+        if sizeLog >= 32 {
+            return 0;
+        }
+        {
+            let mapSize = 1u32 << sizeLog;
+            if (mapSize as usize)
+                .checked_mul(core::mem::size_of::<COVER_map_pair_t>())
+                .is_none()
+            {
+                return 0;
+            }
+            map.sizeLog = sizeLog;
+            map.size = mapSize;
+            map.sizeMask = mapSize - 1;
+            // The allocation is filled with MAP_EMPTY_VALUE, which is what
+            // upstream's COVER_map_clear() then writes.
+            let Ok(data) = super::training_vec(
+                mapSize as usize,
+                COVER_map_pair_t {
+                    key: MAP_EMPTY_VALUE,
+                    value: MAP_EMPTY_VALUE,
+                },
+            ) else {
+                map.sizeLog = 0;
+                map.size = 0;
+                map.sizeMask = 0;
+                return 0;
+            };
+            map.data = data;
+        }
+    }
     1
 }
 
@@ -382,17 +409,8 @@ fn COVER_checkParameters(parameters: ZDICT_cover_params_t, maxDictSize: usize) -
     if parameters.splitPoint <= 0.0 || parameters.splitPoint > 1.0 {
         return 0;
     }
-    // Rust: the active-dmer map holds 4 << highbit(k - d + 1) slots, which
-    // must fit the u32 hash (upstream shifts by 32 or more past this).
-    if parameters.k - parameters.d + 1 >= COVER_MAP_MAX_SIZE {
-        return 0;
-    }
     1
 }
-
-/// Rust-only bound on `COVER_map_init`'s `size`: below 1<<30 sizeLog stays ≤ 31;
-/// at 1<<30 upstream computes `1 << 32`.
-const COVER_MAP_MAX_SIZE: u32 = 1 << 30;
 
 /// Port of `COVER_ctx_destroy`.
 fn COVER_ctx_destroy(ctx: &mut COVER_ctx_t<'_>) {
@@ -971,6 +989,17 @@ fn COVER_tryParameters(
 
     let totalCompressedSize = ERROR(ErrorCode::Generic);
     let mut activeDmers = COVER_map_t::default();
+    // Upstream mallocs dict and freqs first, but checks the map first; the
+    // map goes first here, so that a map size refused since S195 does not
+    // fill a dictBufferCapacity-sized buffer.
+    if COVER_map_init(&mut activeDmers, parameters.k - parameters.d + 1) == 0 {
+        COVER_best_finish(
+            best,
+            parameters,
+            COVER_dictSelectionError(ERROR(ErrorCode::Generic)),
+        );
+        return;
+    }
     let Ok(mut dict) = super::training_vec(dictBufferCapacity, 0u8) else {
         COVER_best_finish(
             best,
@@ -985,7 +1014,7 @@ fn COVER_tryParameters(
         COVER_best_finish(best, parameters, selection);
         return;
     };
-    if COVER_map_init(&mut activeDmers, parameters.k - parameters.d + 1) != 0 {
+    {
         let tail = COVER_buildDictionary(
             ctx,
             &mut freqs,
@@ -1148,6 +1177,21 @@ mod tests {
     use super::*;
     use crate::common::error::ERR_isError;
     use crate::dict_builder::zdict::{ZDICT_finalizeDictionary, ZDICT_DICTSIZE_MIN};
+
+    /// S195 (upstream `8fd1b8163`): `COVER_map_init` rejects sizes whose map
+    /// would need a shift by 32 or more, and leaves the map empty.
+    #[test]
+    fn S195_COVER_map_init_rejects_overflowing_sizes() {
+        let mut map = COVER_map_t::default();
+        for size in [0, 1 << 30, (1 << 30) + 1, u32::MAX] {
+            assert_eq!(COVER_map_init(&mut map, size), 0, "size {size}");
+            assert!(map.data.is_empty());
+            assert_eq!((map.sizeLog, map.size, map.sizeMask), (0, 0, 0));
+        }
+        assert_eq!(COVER_map_init(&mut map, 5), 1);
+        assert_eq!((map.sizeLog, map.size, map.sizeMask, map.data.len()), (4, 16, 15, 16));
+        assert!(map.data.iter().all(|p| p.key == MAP_EMPTY_VALUE && p.value == MAP_EMPTY_VALUE));
+    }
 
     /// S34 (upstream `52dac33ba`, fuzzer.c "COVER_selectDict shrinkDict with
     /// content < ZDICT_DICTSIZE_MIN", issue #4750): the shrink loop tries

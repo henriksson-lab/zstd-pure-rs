@@ -1345,9 +1345,15 @@ fn util_base_name(filename: &Path) -> (&std::ffi::OsStr, usize) {
 
 /// `UTIL_openParentDir`: open `filename`'s parent directory, or share
 /// `ref_dir` when `ref_name` has a byte-for-byte identical directory
-/// prefix (equivalent spellings are not canonicalized). Unbound when the
-/// parent cannot be opened, or `filename` names no file (ends in `/`).
-fn util_open_parent_dir(filename: &Path, ref_dir: &ParentDir, ref_name: Option<&Path>) -> ParentDir {
+/// prefix (equivalent spellings are not canonicalized). An error when the
+/// parent cannot be opened, or `filename` names no file (ends in `/`:
+/// `EINVAL`). Platforms without directory-relative operations return an
+/// unbound directory, for the pathname fallback.
+fn util_open_parent_dir(
+    filename: &Path,
+    ref_dir: &ParentDir,
+    ref_name: Option<&Path>,
+) -> io::Result<ParentDir> {
     #[cfg(unix)]
     {
         use rustix::fs::{Mode, OFlags};
@@ -1361,23 +1367,24 @@ fn util_open_parent_dir(filename: &Path, ref_dir: &ParentDir, ref_name: Option<&
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let (base, prefix_len) = util_base_name(filename);
         if base.is_empty() {
-            return ParentDir::default();
+            return Err(io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error()));
         }
         let bytes = filename.as_os_str().as_bytes();
         if let (Some(fd), Some(ref_name)) = (&ref_dir.fd, ref_name) {
             let ref_bytes = ref_name.as_os_str().as_bytes();
             if util_base_name(ref_name).1 == prefix_len && ref_bytes[..prefix_len] == bytes[..prefix_len] {
-                return ParentDir { fd: Some(fd.clone()) };
+                return Ok(ParentDir { fd: Some(fd.clone()) });
             }
         }
         let dir_name: &[u8] = if prefix_len == 0 { b"." } else { &bytes[..prefix_len] };
         let dir_name = std::ffi::OsStr::from_bytes(dir_name);
-        ParentDir { fd: rustix::fs::open(dir_name, flags, Mode::empty()).ok().map(std::sync::Arc::new) }
+        let fd = rustix::fs::open(dir_name, flags, Mode::empty())?;
+        Ok(ParentDir { fd: Some(std::sync::Arc::new(fd)) })
     }
     #[cfg(not(unix))]
     {
         let _ = (filename, ref_dir, ref_name);
-        ParentDir::default()
+        Ok(ParentDir::default())
     }
 }
 
@@ -2504,6 +2511,23 @@ fn open_dst_file(
     }))))
 }
 
+/// `FIO_openDstDir`: the output's parent directory. Pathname-based output
+/// is used only when directory-relative operations are unavailable (and for
+/// stdout and test mode), not after an error opening the parent, which is
+/// reported (`None`).
+fn fio_open_dst_dir(out: &Out, src_dir: &ParentDir, src: Option<&Path>) -> Option<ParentDir> {
+    let Out::File(path) = out else {
+        return Some(ParentDir::default());
+    };
+    match util_open_parent_dir(path, src_dir, src) {
+        Ok(dir) => Some(dir),
+        Err(err) => {
+            displaylevel!(1, "zstd: cannot open output directory for {}: {}\n", path.display(), strerror(&err));
+            None
+        }
+    }
+}
+
 /// `FIO_removeFile`: unlink `path` in its parent `dir` (unbound: by
 /// pathname), even if it's read-only. When `expected` is given, check
 /// that `path` still resolves to the file it describes (same device and
@@ -2813,10 +2837,18 @@ fn compress_src_file(
             }
         }
     }
+    // Bind both parents before opening a potentially blocking source.
     let src_dir = if is_stdin {
         ParentDir::default()
     } else {
-        util_open_parent_dir(src, &ParentDir::default(), None)
+        util_open_parent_dir(src, &ParentDir::default(), None).unwrap_or_default()
+    };
+    let dst_dir = match &dst {
+        Dst::Name(out) => match fio_open_dst_dir(out, &src_dir, Some(src)) {
+            Some(dir) => dir,
+            None => return Ok(1),
+        },
+        Dst::Open(_) => ParentDir::default(),
     };
     let Some((reader, src_meta)) = open_src_file(prefs, &src_dir, src) else {
         return Ok(1);
@@ -2846,10 +2878,6 @@ fn compress_src_file(
                 && out != Out::Stdout
                 && src_meta.as_ref().is_some_and(|meta| meta.is_file());
             let source = if transfer { src_meta.as_ref() } else { None };
-            let dst_dir = match &out {
-                Out::File(path) => util_open_parent_dir(path, &src_dir, Some(src)),
-                _ => ParentDir::default(),
-            };
             let Some(mut sink) =
                 open_dst_file(prefs, dst_dir, Some(src), src_meta.as_ref(), &out, source, false)?
             else {
@@ -2926,9 +2954,8 @@ fn compress_filenames(
         }
         // Rust keeps the output's parent directory for the final rename
         // (upstream only uses the shared output through its stream).
-        let dst_dir = match &out {
-            Out::File(path) => util_open_parent_dir(path, &ParentDir::default(), None),
-            _ => ParentDir::default(),
+        let Some(dst_dir) = fio_open_dst_dir(&out, &ParentDir::default(), None) else {
+            return Ok(1);
         };
         match open_dst_file(prefs, dst_dir, None, None, &out, None, false)? {
             None => error = 1,
@@ -3243,10 +3270,19 @@ fn decompress_src_file(
         displaylevel!(1, "zstd: {} is a directory -- ignored \n", src.display());
         return Ok(1);
     }
+    // Bind both parents before opening a potentially blocking source
+    // (test mode, `Out::Null`, has no output parent).
     let src_dir = if is_stdin {
         ParentDir::default()
     } else {
-        util_open_parent_dir(src, &ParentDir::default(), None)
+        util_open_parent_dir(src, &ParentDir::default(), None).unwrap_or_default()
+    };
+    let dst_dir = match &dst {
+        Dst::Name(out) => match fio_open_dst_dir(out, &src_dir, Some(src)) {
+            Some(dir) => dir,
+            None => return Ok(1),
+        },
+        Dst::Open(_) => ParentDir::default(),
     };
     let Some((reader, src_meta)) = open_src_file(prefs, &src_dir, src) else {
         return Ok(1);
@@ -3269,10 +3305,6 @@ fn decompress_src_file(
                 && out != Out::Stdout
                 && src_meta.as_ref().is_some_and(|meta| meta.is_file());
             let source = if transfer { src_meta.as_ref() } else { None };
-            let dst_dir = match &out {
-                Out::File(path) => util_open_parent_dir(path, &src_dir, Some(src)),
-                _ => ParentDir::default(),
-            };
             let Some(mut sink) =
                 open_dst_file(prefs, dst_dir, Some(src), src_meta.as_ref(), &out, source, true)?
             else {
@@ -3315,9 +3347,8 @@ fn decompress_filenames(
         if multi_files_concat_warning(prefs, &out) || concat_output_is_an_input(files, &out) {
             return Ok(1);
         }
-        let dst_dir = match &out {
-            Out::File(path) => util_open_parent_dir(path, &ParentDir::default(), None),
-            _ => ParentDir::default(),
+        let Some(dst_dir) = fio_open_dst_dir(&out, &ParentDir::default(), None) else {
+            return Ok(1);
         };
         let mut sink = match open_dst_file(prefs, dst_dir, None, None, &out, None, true)? {
             Some(sink) => sink,
@@ -4886,7 +4917,7 @@ mod tests {
         fs::write(&path, b"same file guard").unwrap();
         let prefs = test_prefs();
         let src_stat = fs::metadata(&path).unwrap();
-        let dir = util_open_parent_dir(&path, &ParentDir::default(), None);
+        let dir = util_open_parent_dir(&path, &ParentDir::default(), None).unwrap();
         let opened = open_dst_file(&prefs, dir, Some(&path), Some(&src_stat), &Out::File(path.clone()), None, false)
             .unwrap()
             .is_some();

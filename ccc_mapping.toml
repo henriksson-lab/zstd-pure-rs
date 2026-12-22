@@ -3274,3 +3274,8 @@ other_path = "zstd/lib/decompress/zstd_decompress.c"
 rust  = "ZSTD_DCtx_getFrameDDict"
 other = "ZSTD_DCtx_getFrameDDict"
 other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
+rust  = "ZDICT_rankUp"
+other = "ZDICT_rankUp"
+other_path = "zstd/lib/dictBuilder/zdict.c"

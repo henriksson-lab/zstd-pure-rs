@@ -217,7 +217,9 @@ pub fn ZSTD_deriveSeqStoreChunkInto(
         ZSTD_longLengthType_e::ZSTD_llt_none => (ZSTD_longLengthType_e::ZSTD_llt_none, 0),
         _ => {
             let p = originalSeqStore.longLengthPos as usize;
-            if p < startIdx || p > endIdx {
+            // Half-open range: a marker at `endIdx` belongs to the next
+            // chunk (upstream `1fe007c2d`).
+            if p < startIdx || p >= endIdx {
                 (ZSTD_longLengthType_e::ZSTD_llt_none, 0)
             } else {
                 (originalSeqStore.longLengthType, (p - startIdx) as u32)
@@ -612,6 +614,73 @@ pub fn ZSTD_newRep(rep: &[u32; ZSTD_REP_NUM], offBase: u32, ll0: u32) -> Repcode
 mod tests {
     use super::*;
 
+    /// Upstream `test_blockSplitter_longLengthBoundaries` (fuzzer.c,
+    /// `1fe007c2d`): every half-open chunk of a four-sequence store keeps
+    /// the long-length marker only when it lies inside the chunk, and
+    /// `ZSTD_seqToCodes` then stamps MaxLL/MaxML on that sequence only.
+    /// Upstream's sentinel bytes have no counterpart: each chunk owns its
+    /// code vectors, so the check is on their contents and length.
+    #[test]
+    fn S98_block_splitter_long_length_boundaries() {
+        use crate::decompress::zstd_decompress_block::{MaxLL, MaxML};
+        use crate::compress::zstd_compress::ZSTD_seqToCodes;
+        let types = [
+            ZSTD_longLengthType_e::ZSTD_llt_literalLength,
+            ZSTD_longLengthType_e::ZSTD_llt_matchLength,
+        ];
+        let seq = SeqDef {
+            offBase: 4,
+            litLength: 1,
+            mlBase: 0,
+        };
+        const N: usize = 4;
+        for &ty in &types {
+            let nbLits = N + if ty == ZSTD_longLengthType_e::ZSTD_llt_literalLength {
+                0x10000
+            } else {
+                0
+            };
+            let mut original = SeqStore_t::with_capacity(N, 0x10000 + N);
+            original.sequences.extend_from_slice(&[seq; N]);
+            original.literals.resize(nbLits, 0);
+            original.longLengthType = ty;
+            original.longLengthPos = 2;
+            for start in 0..=N {
+                for end in start..=N {
+                    let containsLong = start <= 2 && 2 < end;
+                    let mut chunk = ZSTD_deriveSeqStoreChunk(&original, start, end);
+                    ZSTD_seqToCodes(&mut chunk);
+                    assert_eq!(chunk.llCode.len(), end - start);
+                    for i in start..end {
+                        let isLong = i == 2;
+                        let ll = if isLong && ty == ZSTD_longLengthType_e::ZSTD_llt_literalLength {
+                            MaxLL as u8
+                        } else {
+                            1
+                        };
+                        let ml = if isLong && ty == ZSTD_longLengthType_e::ZSTD_llt_matchLength {
+                            MaxML as u8
+                        } else {
+                            0
+                        };
+                        assert_eq!(chunk.llCode[i - start], ll, "{ty:?} [{start},{end}) {i}");
+                        assert_eq!(chunk.mlCode[i - start], ml, "{ty:?} [{start},{end}) {i}");
+                        assert_eq!(chunk.ofCode[i - start], 2);
+                    }
+                    let expected = if containsLong {
+                        ty
+                    } else {
+                        ZSTD_longLengthType_e::ZSTD_llt_none
+                    };
+                    assert_eq!(chunk.longLengthType, expected, "[{start},{end})");
+                    if containsLong {
+                        assert_eq!(chunk.longLengthPos as usize, 2 - start);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn ZSTD_longLengthType_e_discriminants_match_upstream() {
         // Upstream: `typedef enum { ZSTD_llt_none, ZSTD_llt_literalLength,
@@ -695,45 +764,6 @@ mod tests {
         let s1 = ZSTD_getSequenceLength(&ss, 1);
         assert_eq!(s0.litLength, 3); // untouched
         assert_eq!(s1.litLength, 2 + 0x10000); // long
-    }
-
-    #[test]
-    fn deriveSeqStoreChunk_keeps_long_length_at_end_boundary_like_c() {
-        let mut ss = SeqStore_t::with_capacity(8, 128);
-        ZSTD_storeSeqOnly(&mut ss, 3, OFFSET_TO_OFFBASE(10), 7);
-        ZSTD_storeSeqOnly(&mut ss, 4, OFFSET_TO_OFFBASE(11), 8);
-        ZSTD_storeSeqOnly(&mut ss, 5, OFFSET_TO_OFFBASE(12), 9);
-        ss.literals.extend_from_slice(&[b'a'; 12]);
-        ss.longLengthType = ZSTD_longLengthType_e::ZSTD_llt_matchLength;
-        ss.longLengthPos = 2;
-
-        let chunk = ZSTD_deriveSeqStoreChunk(&ss, 0, 2);
-        assert_eq!(chunk.sequences.len(), 2);
-        assert_eq!(
-            chunk.longLengthType,
-            ZSTD_longLengthType_e::ZSTD_llt_matchLength
-        );
-        assert_eq!(chunk.longLengthPos, 2);
-    }
-
-    #[test]
-    fn deriveSeqStoreChunk_end_boundary_marker_is_safe_for_seq_to_codes() {
-        let mut ss = SeqStore_t::with_capacity(8, 128);
-        ZSTD_storeSeqOnly(&mut ss, 3, OFFSET_TO_OFFBASE(10), 7);
-        ZSTD_storeSeqOnly(&mut ss, 4, OFFSET_TO_OFFBASE(11), 8);
-        ZSTD_storeSeqOnly(
-            &mut ss,
-            5,
-            OFFSET_TO_OFFBASE(12),
-            0x10000 + MINMATCH as usize,
-        );
-        ss.literals.extend_from_slice(&[b'a'; 12]);
-
-        let mut chunk = ZSTD_deriveSeqStoreChunk(&ss, 0, 2);
-        crate::compress::zstd_compress::ZSTD_seqToCodes(&mut chunk);
-        assert_eq!(chunk.llCode.len(), 2);
-        assert_eq!(chunk.mlCode.len(), 2);
-        assert_eq!(chunk.ofCode.len(), 2);
     }
 
     #[test]

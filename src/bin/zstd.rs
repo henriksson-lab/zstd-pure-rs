@@ -1117,9 +1117,13 @@ fn require_user_confirmation(
     }
     Ok(())
 }
-/// Upstream's `UTIL_setFDStat` + `UTIL_utime`: the output of a regular
+/// Upstream's `UTIL_setFDStat` + `UTIL_utimeInDir`: the output of a regular
 /// source file gets its group, permission bits, owner (best effort) and
-/// access/modification times.
+/// modification time, with the access time set to now (`UTIL_utimensat`'s
+/// `{UTIME_NOW, st_mtim}`). Upstream sets the times by name in the
+/// output's parent directory after closing it; here they are set on the
+/// open descriptor before the output is renamed into place, which is bound
+/// to the same file.
 fn transfer_source_stat(file: &File, source: &fs::Metadata) {
     #[cfg(unix)]
     {
@@ -1129,16 +1133,29 @@ fn transfer_source_stat(file: &File, source: &fs::Metadata) {
         let _ = file.set_permissions(fs::Permissions::from_mode(source.mode() & 0o777));
         let _ = fchown(file, Some(source.uid()), None);
     }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Timespec, Timestamps, UTIME_NOW};
+        use std::os::unix::fs::MetadataExt;
+
+        let times = Timestamps {
+            last_access: Timespec { tv_sec: 0, tv_nsec: UTIME_NOW },
+            last_modification: Timespec {
+                tv_sec: source.mtime() as _,
+                tv_nsec: source.mtime_nsec() as _,
+            },
+        };
+        let _ = rustix::fs::futimens(file, &times);
+    }
     #[cfg(not(unix))]
-    let _ = file.set_permissions(source.permissions());
-    let mut times = fs::FileTimes::new();
-    if let Ok(accessed) = source.accessed() {
-        times = times.set_accessed(accessed);
+    {
+        let _ = file.set_permissions(source.permissions());
+        let mut times = fs::FileTimes::new().set_accessed(std::time::SystemTime::now());
+        if let Ok(modified) = source.modified() {
+            times = times.set_modified(modified);
+        }
+        let _ = file.set_times(times);
     }
-    if let Ok(modified) = source.modified() {
-        times = times.set_modified(modified);
-    }
-    let _ = file.set_times(times);
 }
 fn upstream_default_nb_workers() -> u32 {
     let cores = std::thread::available_parallelism()
@@ -1170,19 +1187,6 @@ fn metadata_is_same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
     false
 }
 
-/// `UTIL_isSameFileStat` for two stats of the same path: dev/ino on unix.
-/// Windows' `stat_t` carries no file identity, so upstream compares the
-/// names there (`UTIL_isSameFileWin32(path, path)`), which always matches.
-#[cfg(unix)]
-fn stat_is_same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    metadata_is_same_file(left, right)
-}
-
-#[cfg(not(unix))]
-fn stat_is_same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
-    true
-}
-
 fn existing_files_are_same(left: &Path, right: &Path) -> io::Result<bool> {
     if path_is_stdout_mark(left) || path_is_stdout_mark(right) {
         return Ok(false);
@@ -1200,6 +1204,258 @@ fn existing_files_are_same(left: &Path, right: &Path) -> io::Result<bool> {
     let right_canon = fs::canonicalize(right)?;
     Ok(left_canon == right_canon)
 }
+// ---------------------------------------------------------------------
+// Directory-relative file operations (util.c `UTIL_*InDir`, upstream
+// `20e37a702`). With a parent descriptor, an operation resolves only the
+// last path component relative to that directory, even after the
+// directory is renamed or replaced at its original pathname. Unbound
+// (upstream's dirfd -1: non-unix, or the parent cannot be opened), they
+// keep the full-pathname behaviour.
+// ---------------------------------------------------------------------
+
+/// A `stat_t` as the CLI uses it: file type and identity (dev/ino, unix
+/// only).
+#[derive(Clone, Copy, Debug)]
+struct PathStat {
+    kind: FileKind,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    dev: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileKind {
+    Regular,
+    Directory,
+    Symlink,
+    Fifo,
+    BlockDevice,
+    Other,
+}
+
+impl PathStat {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        let file_type = meta.file_type();
+        let kind = if file_type.is_file() {
+            FileKind::Regular
+        } else if file_type.is_dir() {
+            FileKind::Directory
+        } else if file_type.is_symlink() {
+            FileKind::Symlink
+        } else if is_fifo(meta) {
+            FileKind::Fifo
+        } else if is_block_device(meta) {
+            FileKind::BlockDevice
+        } else {
+            FileKind::Other
+        };
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        PathStat { kind, dev, ino }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)] // `stat_t` field types vary by platform
+    fn from_rustix(stat: &rustix::fs::Stat) -> Self {
+        use rustix::fs::FileType;
+        let kind = match FileType::from_raw_mode(stat.st_mode as rustix::fs::RawMode) {
+            FileType::RegularFile => FileKind::Regular,
+            FileType::Directory => FileKind::Directory,
+            FileType::Symlink => FileKind::Symlink,
+            FileType::Fifo => FileKind::Fifo,
+            FileType::BlockDevice => FileKind::BlockDevice,
+            _ => FileKind::Other,
+        };
+        PathStat { kind, dev: stat.st_dev as u64, ino: stat.st_ino as u64 }
+    }
+
+    fn is_file(&self) -> bool {
+        self.kind == FileKind::Regular
+    }
+}
+
+/// `UTIL_isSameFileStat` for two stats of the same path (a pathname's and
+/// an opened file's): dev/ino on unix. Windows' `stat_t` carries no file
+/// identity, so upstream compares the names there
+/// (`UTIL_isSameFileWin32(path, path)`), which always matches.
+#[cfg(unix)]
+fn path_stat_is_same_file(left: &PathStat, right: &PathStat) -> bool {
+    left.dev == right.dev && left.ino == right.ino
+}
+
+#[cfg(not(unix))]
+fn path_stat_is_same_file(_left: &PathStat, _right: &PathStat) -> bool {
+    true
+}
+
+/// A parent directory descriptor from `UTIL_openParentDir`, or unbound
+/// (upstream's -1). A descriptor borrowed from `refDir` is shared, and
+/// dropping the last handle is `UTIL_closeParentDir`.
+#[derive(Clone, Default)]
+struct ParentDir {
+    #[cfg(unix)]
+    fd: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+}
+
+impl ParentDir {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<&std::os::fd::OwnedFd> {
+        self.fd.as_deref()
+    }
+}
+
+/// `UTIL_baseName`: the last `/`-separated component of `filename`, and
+/// the length of the directory prefix before it (separator included).
+#[cfg(unix)]
+fn util_base_name(filename: &Path) -> (&std::ffi::OsStr, usize) {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = filename.as_os_str().as_bytes();
+    let base = bytes.iter().rposition(|&b| b == b'/').map_or(0, |sep| sep + 1);
+    (std::ffi::OsStr::from_bytes(&bytes[base..]), base)
+}
+
+/// `UTIL_openParentDir`: open `filename`'s parent directory, or share
+/// `ref_dir` when `ref_name` has a byte-for-byte identical directory
+/// prefix (equivalent spellings are not canonicalized). Unbound when the
+/// parent cannot be opened, or `filename` names no file (ends in `/`).
+fn util_open_parent_dir(filename: &Path, ref_dir: &ParentDir, ref_name: Option<&Path>) -> ParentDir {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::ffi::OsStrExt;
+        // The directory is only used to resolve names: Linux's O_PATH
+        // doesn't require read permission on it (upstream also uses
+        // O_SEARCH where it exists, which rustix doesn't expose).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let (base, prefix_len) = util_base_name(filename);
+        if base.is_empty() {
+            return ParentDir::default();
+        }
+        let bytes = filename.as_os_str().as_bytes();
+        if let (Some(fd), Some(ref_name)) = (&ref_dir.fd, ref_name) {
+            let ref_bytes = ref_name.as_os_str().as_bytes();
+            if util_base_name(ref_name).1 == prefix_len && ref_bytes[..prefix_len] == bytes[..prefix_len] {
+                return ParentDir { fd: Some(fd.clone()) };
+            }
+        }
+        let dir_name: &[u8] = if prefix_len == 0 { b"." } else { &bytes[..prefix_len] };
+        let dir_name = std::ffi::OsStr::from_bytes(dir_name);
+        ParentDir { fd: rustix::fs::open(dir_name, flags, Mode::empty()).ok().map(std::sync::Arc::new) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (filename, ref_dir, ref_name);
+        ParentDir::default()
+    }
+}
+
+/// How `util_open_in_dir` opens a file (upstream's open flags).
+#[derive(Clone, Copy)]
+enum OpenMode {
+    /// `O_RDONLY`.
+    Read,
+    /// `O_WRONLY` (devices and pipes).
+    Write,
+    /// `O_WRONLY|O_TRUNC`.
+    Truncate,
+    /// `O_WRONLY|O_CREAT|O_EXCL` with the given permissions (`None`:
+    /// 0666, the default of `File::create`).
+    CreateNew(Option<u32>),
+}
+
+/// `UTIL_openInDir` (and `UTIL_fopenReadInDir` for `OpenMode::Read`).
+fn util_open_in_dir(dir: &ParentDir, filename: &Path, mode: OpenMode) -> io::Result<File> {
+    #[cfg(unix)]
+    if let Some(fd) = dir.fd() {
+        use rustix::fs::{Mode, OFlags};
+        let (flags, perms) = match mode {
+            OpenMode::Read => (OFlags::RDONLY, 0),
+            OpenMode::Write => (OFlags::WRONLY, 0),
+            OpenMode::Truncate => (OFlags::WRONLY | OFlags::TRUNC, 0),
+            OpenMode::CreateNew(perms) => {
+                (OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL, perms.unwrap_or(0o666))
+            }
+        };
+        let mode = Mode::from_raw_mode(perms as rustix::fs::RawMode);
+        let base = util_base_name(filename).0;
+        return Ok(File::from(rustix::fs::openat(fd, base, flags | OFlags::CLOEXEC, mode)?));
+    }
+    let _ = dir;
+    let mut options = File::options();
+    match mode {
+        OpenMode::Read => options.read(true),
+        OpenMode::Write => options.write(true),
+        OpenMode::Truncate => options.write(true).truncate(true),
+        OpenMode::CreateNew(_perms) => {
+            #[cfg(unix)]
+            if let Some(perms) = _perms {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(perms);
+            }
+            options.write(true).create_new(true)
+        }
+    };
+    options.open(filename)
+}
+
+/// `UTIL_removeInDir`.
+fn util_remove_in_dir(dir: &ParentDir, filename: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(fd) = dir.fd() {
+        let base = util_base_name(filename).0;
+        return Ok(rustix::fs::unlinkat(fd, base, rustix::fs::AtFlags::empty())?);
+    }
+    let _ = dir;
+    fs::remove_file(filename)
+}
+
+/// `UTIL_statInDir` (follows symbolic links).
+fn util_stat_in_dir(dir: &ParentDir, filename: &Path) -> io::Result<PathStat> {
+    #[cfg(unix)]
+    if let Some(fd) = dir.fd() {
+        let base = util_base_name(filename).0;
+        let stat = rustix::fs::statat(fd, base, rustix::fs::AtFlags::empty())?;
+        return Ok(PathStat::from_rustix(&stat));
+    }
+    let _ = dir;
+    fs::metadata(filename).map(|meta| PathStat::from_metadata(&meta))
+}
+
+/// `UTIL_isLinkInDir`.
+fn util_is_link_in_dir(dir: &ParentDir, filename: &Path) -> bool {
+    #[cfg(unix)]
+    if let Some(fd) = dir.fd() {
+        let base = util_base_name(filename).0;
+        return rustix::fs::statat(fd, base, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| PathStat::from_rustix(&stat).kind == FileKind::Symlink);
+    }
+    let _ = dir;
+    fs::symlink_metadata(filename).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Rust-only: renames the temporary output over the destination, both in
+/// the destination's parent `dir` (upstream writes the destination
+/// directly, so it has no rename).
+fn util_rename_in_dir(dir: &ParentDir, from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(fd) = dir.fd() {
+        let from = util_base_name(from).0;
+        let to = util_base_name(to).0;
+        return Ok(rustix::fs::renameat(fd, from, fd, to)?);
+    }
+    let _ = dir;
+    fs::rename(from, to)
+}
+
 fn resolve_compression_level(level: i32, ultra: bool, display_level: i32) -> i32 {
     let max_level = if ultra { ZSTD_maxCLevel() } else { 19 };
     if level > max_level {
@@ -1792,6 +2048,9 @@ impl InBuf {
 /// An existing regular file whose directory takes no new entries is
 /// written in place, as upstream always does (`in_place`), and removed
 /// when processing fails (upstream's `FIO_removeFile` on error).
+/// All of it happens in the destination's parent `dir` (S101), and a
+/// failed output is only removed while its name still resolves to the
+/// file that was created (`created`, the fstat right after creation; S93).
 struct OutFile {
     display: String,
     final_path: PathBuf,
@@ -1802,15 +2061,26 @@ struct OutFile {
     source: Option<fs::Metadata>,
     committed: bool,
     in_place: bool,
+    dir: ParentDir,
+    created: Option<PathStat>,
 }
 
 impl Drop for OutFile {
     fn drop(&mut self) {
         if !self.committed {
+            let Some(created) = &self.created else {
+                return;
+            };
             if let Some(tmp) = &self.tmp_path {
-                let _ = fs::remove_file(tmp);
+                // Rust-only temporary name: removed silently, with the
+                // same identity check as `FIO_removeFile`.
+                if util_stat_in_dir(&self.dir, tmp)
+                    .is_ok_and(|stat| stat.is_file() && path_stat_is_same_file(&stat, created))
+                {
+                    let _ = util_remove_in_dir(&self.dir, tmp);
+                }
             } else if self.in_place {
-                let _ = fio_remove_file(&self.final_path, None);
+                let _ = fio_remove_file(&self.dir, &self.final_path, Some(created));
             }
         }
     }
@@ -1911,7 +2181,7 @@ impl OutFile {
             transfer_source_stat(self.writer.get_ref(), source);
         }
         if let Some(tmp) = &self.tmp_path {
-            if let Err(err) = fs::rename(tmp, &self.final_path) {
+            if let Err(err) = util_rename_in_dir(&self.dir, tmp, &self.final_path) {
                 displaylevel!(1, "zstd: {}: {} \n", self.display, strerror(&err));
                 return Ok(false);
             }
@@ -1997,15 +2267,17 @@ fn is_block_device(_meta: &fs::Metadata) -> bool {
     false
 }
 
-/// `FIO_openSrcFile`.
+/// `FIO_openSrcFile`. `dir` is the source's parent directory (unbound
+/// for stdin).
 fn open_src_file(
     prefs: &Prefs,
+    dir: &ParentDir,
     src: &Path,
 ) -> Option<(Box<dyn Read>, Option<fs::Metadata>)> {
     if src == Path::new("-") {
         return Some((Box::new(io::stdin()), None));
     }
-    let meta = match fs::metadata(src) {
+    let meta = match util_stat_in_dir(dir, src) {
         Ok(meta) => meta,
         Err(err) => {
             displaylevel!(1, "zstd: can't stat {} : {} -- ignored \n", src.display(), strerror(&err));
@@ -2013,13 +2285,13 @@ fn open_src_file(
         }
     };
     if !meta.is_file()
-        && !is_fifo(&meta)
-        && !(prefs.allow_block_devices && is_block_device(&meta))
+        && meta.kind != FileKind::Fifo
+        && !(prefs.allow_block_devices && meta.kind == FileKind::BlockDevice)
     {
         displaylevel!(1, "zstd: {} is not a regular file -- ignored \n", src.display());
         return None;
     }
-    let file = match File::open(src) {
+    let file = match util_open_in_dir(dir, src, OpenMode::Read) {
         Ok(file) => file,
         Err(err) => {
             displaylevel!(1, "zstd: {}: {} \n", src.display(), strerror(&err));
@@ -2042,7 +2314,7 @@ fn open_src_file(
     // a different file or copy the old file's permissions to its output.
     // (`UTIL_isSameFileStat` compares names on Windows, so the check always
     // passes there.)
-    if !stat_is_same_file(&meta, &opened_meta) {
+    if !path_stat_is_same_file(&meta, &PathStat::from_metadata(&opened_meta)) {
         displaylevel!(1, "zstd: {} changed while opening -- ignored\n", src.display());
         return None;
     }
@@ -2052,10 +2324,14 @@ fn open_src_file(
 }
 
 /// `FIO_openDstFile`. `None` means the file was not opened (message
-/// already printed).
+/// already printed). `dir` is the destination's parent directory;
+/// `src_stat` is the fstat of the opened source (`None` without a source
+/// file, e.g. stdin), and `source` the stat to transfer to the output.
 fn open_dst_file(
     prefs: &Prefs,
+    dir: ParentDir,
     src: Option<&Path>,
+    src_stat: Option<&fs::Metadata>,
     dst: &Out,
     source: Option<&fs::Metadata>,
     sparse_allowed: bool,
@@ -2072,19 +2348,31 @@ fn open_dst_file(
     };
     let display = path.display().to_string();
 
-    if let Some(src) = src {
-        if existing_files_are_same(src, path).unwrap_or(false) {
-            displaylevel!(1, "zstd: Refusing to open an output file which will overwrite the input file \n");
-            return Ok(None);
+    let dst_stat = util_stat_in_dir(&dir, path).ok();
+    let dst_exists = dst_stat.is_some();
+    // Compare the opened source with the destination that will actually
+    // be modified: resolving either full pathname again could reach a
+    // replacement parent. Windows has no file identity in its stat, so the
+    // names are compared there (`UTIL_isSameFile`).
+    debug_assert!(src_stat.is_none() || src.is_some());
+    #[cfg(unix)]
+    let same_file = match (&dst_stat, src_stat) {
+        (Some(dst_stat), Some(src_stat)) => {
+            path_stat_is_same_file(&PathStat::from_metadata(src_stat), dst_stat)
         }
+        _ => false,
+    };
+    #[cfg(not(unix))]
+    let same_file = src_stat.is_some()
+        && src.is_some_and(|src| existing_files_are_same(src, path).unwrap_or(false));
+    if same_file {
+        displaylevel!(1, "zstd: Refusing to open an output file which will overwrite the input file \n");
+        return Ok(None);
     }
 
-    let dst_stat = fs::metadata(path).ok();
-    let dst_exists = dst_stat.is_some();
     // A dangling symbolic link counts as an existing file: writing
     // through it would create its target.
-    let dst_is_dangling_link =
-        !dst_exists && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    let dst_is_dangling_link = !dst_exists && util_is_link_in_dir(&dir, path);
     if (dst_stat.as_ref().is_some_and(|meta| meta.is_file()) || dst_is_dangling_link)
         && !prefs.overwrite
     {
@@ -2107,11 +2395,11 @@ fn open_dst_file(
     if dst_is_dangling_link {
         // Replaced, never written through. An existing regular file is
         // replaced by renaming the temporary output over it.
-        let _ = fs::remove_file(path);
+        let _ = util_remove_in_dir(&dir, path);
     }
 
     match &dst_stat {
-        Some(meta) if meta.is_dir() => {
+        Some(meta) if meta.kind == FileKind::Directory => {
             displaylevel!(1, "zstd: {display}: Is a directory\n");
             return Ok(None);
         }
@@ -2119,7 +2407,7 @@ fn open_dst_file(
             // Devices and pipes are written in place, without truncation
             // or sparse seeks, and refused if they turned into a regular
             // file since the stat.
-            let opened = File::options().write(true).open(path).and_then(|file| {
+            let opened = util_open_in_dir(&dir, path, OpenMode::Write).and_then(|file| {
                 if file.metadata().is_ok_and(|meta| meta.is_file()) {
                     Err(io::Error::from_raw_os_error(17)) // EEXIST
                 } else {
@@ -2137,6 +2425,8 @@ fn open_dst_file(
                     source: None,
                     committed: false,
                     in_place: false,
+                    dir,
+                    created: None,
                 })))),
                 Err(err) => {
                     displaylevel!(1, "zstd: {display}: {}\n", strerror(&err));
@@ -2152,24 +2442,18 @@ fn open_dst_file(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "out".into());
     let tmp_path = path.with_file_name(format!(".{file_name}.zstd-tmp.{}", std::process::id()));
-    let mut options = File::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if source.is_some() {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Upstream's TEMPORARY_FILE_PERMISSIONS until the source's are set.
-        options.mode(0o600);
-    }
-    let (file, tmp_path) = match options.open(&tmp_path) {
+    // Upstream's TEMPORARY_FILE_PERMISSIONS until the source's are set.
+    let perms = if source.is_some() { Some(0o600) } else { None };
+    let (file, tmp_path) = match util_open_in_dir(&dir, &tmp_path, OpenMode::CreateNew(perms)) {
         Ok(file) => (file, Some(tmp_path)),
         Err(err) => {
             // No sibling can be created (e.g. a directory without write
             // permission). Upstream opens the destination itself with
             // O_WRONLY|O_CREAT|O_TRUNC, which still works for an existing
             // writable file: do the same.
-            let in_place = fs::metadata(&path)
+            let in_place = util_stat_in_dir(&dir, path)
                 .is_ok_and(|meta| meta.is_file())
-                .then(|| File::options().write(true).truncate(true).open(&path).ok())
+                .then(|| util_open_in_dir(&dir, path, OpenMode::Truncate).ok())
                 .flatten();
             match in_place {
                 Some(file) => (file, None),
@@ -2180,6 +2464,8 @@ fn open_dst_file(
             }
         }
     };
+    // Identity of the file just created: on failure, remove only that one.
+    let created = file.metadata().ok().map(|meta| PathStat::from_metadata(&meta));
     Ok(Some(Sink::File(Box::new(OutFile {
         display,
         final_path: path.clone(),
@@ -2190,18 +2476,23 @@ fn open_dst_file(
         stored_skips: 0,
         source: source.cloned(),
         committed: false,
+        dir,
+        created,
     }))))
 }
 
-/// `FIO_removeFile`: unlink `path`, even if it's read-only. When
-/// `expected` is given, only unlink if `path` still resolves to the file
-/// it describes (same device and inode, the source file that was opened
-/// and processed): if a parent directory was swapped in between, `path`
-/// now names a different file, which is left alone. `None` when there is
-/// no identity to bind to (destination artefacts). Ok on success or safe
-/// refusal.
-fn fio_remove_file(path: &Path, expected: Option<&fs::Metadata>) -> io::Result<()> {
-    match fs::metadata(path) {
+/// `FIO_removeFile`: unlink `path` in its parent `dir` (unbound: by
+/// pathname), even if it's read-only. When `expected` is given, check
+/// that `path` still resolves to the file it describes (same device and
+/// inode): the source file that was opened and processed under `--rm`,
+/// or the output a failed operation created. Without a directory binding,
+/// a parent directory swapped since makes `path` name a different file,
+/// which is left alone. The check and the unlink are not atomic: the last
+/// component can still be replaced in between. `None` when there is no
+/// identity to bind to (an existing destination being overwritten). Ok on
+/// success or safe refusal.
+fn fio_remove_file(dir: &ParentDir, path: &Path, expected: Option<&PathStat>) -> io::Result<()> {
+    match util_stat_in_dir(dir, path) {
         Err(_) => {
             displaylevel!(2, "zstd: Failed to stat {} while trying to remove it\n", path.display());
             Ok(())
@@ -2210,11 +2501,11 @@ fn fio_remove_file(path: &Path, expected: Option<&fs::Metadata>) -> io::Result<(
             displaylevel!(2, "zstd: Refusing to remove non-regular file {}\n", path.display());
             Ok(())
         }
-        Ok(meta) if expected.is_some_and(|expected| !stat_is_same_file(&meta, expected)) => {
+        Ok(meta) if expected.is_some_and(|expected| !path_stat_is_same_file(&meta, expected)) => {
             displaylevel!(1, "zstd: {} changed while processing -- ignored for removal\n", path.display());
             Ok(())
         }
-        Ok(_) => fs::remove_file(path),
+        Ok(_) => util_remove_in_dir(dir, path),
     }
 }
 
@@ -2499,9 +2790,15 @@ fn compress_src_file(
             }
         }
     }
-    let Some((reader, src_meta)) = open_src_file(prefs, src) else {
+    let src_dir = if is_stdin {
+        ParentDir::default()
+    } else {
+        util_open_parent_dir(src, &ParentDir::default(), None)
+    };
+    let Some((reader, src_meta)) = open_src_file(prefs, &src_dir, src) else {
         return Ok(1);
     };
+    // The opened source's size, not a fresh lookup of its pathname.
     let file_size = src_meta.as_ref().filter(|meta| meta.is_file()).map(|meta| meta.len());
     let mut input = InBuf::new(reader, ZSTD_CStreamInSize());
 
@@ -2526,7 +2823,13 @@ fn compress_src_file(
                 && out != Out::Stdout
                 && src_meta.as_ref().is_some_and(|meta| meta.is_file());
             let source = if transfer { src_meta.as_ref() } else { None };
-            let Some(mut sink) = open_dst_file(prefs, Some(src), &out, source, false)? else {
+            let dst_dir = match &out {
+                Out::File(path) => util_open_parent_dir(path, &src_dir, Some(src)),
+                _ => ParentDir::default(),
+            };
+            let Some(mut sink) =
+                open_dst_file(prefs, dst_dir, Some(src), src_meta.as_ref(), &out, source, false)?
+            else {
                 return Ok(1);
             };
             let sizes = compress_filename_internal(prefs, ress, &mut input, &mut sink, src, file_size)?;
@@ -2572,7 +2875,8 @@ fn compress_src_file(
         }
     }
     if prefs.remove_src && !is_stdin {
-        if let Err(err) = fio_remove_file(src, src_meta.as_ref()) {
+        let expected = src_meta.as_ref().map(PathStat::from_metadata);
+        if let Err(err) = fio_remove_file(&src_dir, src, expected.as_ref()) {
             return Err(exm_throw(1, &format!("zstd: {}: {}", src.display(), strerror(&err))));
         }
     }
@@ -2597,7 +2901,13 @@ fn compress_filenames(
         if multi_files_concat_warning(prefs, &out) || concat_output_is_an_input(files, &out) {
             return Ok(1);
         }
-        match open_dst_file(prefs, None, &out, None, false)? {
+        // Rust keeps the output's parent directory for the final rename
+        // (upstream only uses the shared output through its stream).
+        let dst_dir = match &out {
+            Out::File(path) => util_open_parent_dir(path, &ParentDir::default(), None),
+            _ => ParentDir::default(),
+        };
+        match open_dst_file(prefs, dst_dir, None, None, &out, None, false)? {
             None => error = 1,
             Some(mut sink) => {
                 for src in files {
@@ -2910,7 +3220,12 @@ fn decompress_src_file(
         displaylevel!(1, "zstd: {} is a directory -- ignored \n", src.display());
         return Ok(1);
     }
-    let Some((reader, src_meta)) = open_src_file(prefs, src) else {
+    let src_dir = if is_stdin {
+        ParentDir::default()
+    } else {
+        util_open_parent_dir(src, &ParentDir::default(), None)
+    };
+    let Some((reader, src_meta)) = open_src_file(prefs, &src_dir, src) else {
         return Ok(1);
     };
     let mut input = InBuf::new(reader, ZSTD_DStreamInSize());
@@ -2931,7 +3246,13 @@ fn decompress_src_file(
                 && out != Out::Stdout
                 && src_meta.as_ref().is_some_and(|meta| meta.is_file());
             let source = if transfer { src_meta.as_ref() } else { None };
-            let Some(mut sink) = open_dst_file(prefs, Some(src), &out, source, true)? else {
+            let dst_dir = match &out {
+                Out::File(path) => util_open_parent_dir(path, &src_dir, Some(src)),
+                _ => ParentDir::default(),
+            };
+            let Some(mut sink) =
+                open_dst_file(prefs, dst_dir, Some(src), src_meta.as_ref(), &out, source, true)?
+            else {
                 return Ok(1);
             };
             let is_stdout = out == Out::Stdout;
@@ -2945,7 +3266,8 @@ fn decompress_src_file(
     // The source is closed before `--rm` removes it (upstream's `fclose`).
     drop(input);
     if prefs.remove_src && result == 0 && !is_stdin {
-        if let Err(err) = fio_remove_file(src, src_meta.as_ref()) {
+        let expected = src_meta.as_ref().map(PathStat::from_metadata);
+        if let Err(err) = fio_remove_file(&src_dir, src, expected.as_ref()) {
             displaylevel!(1, "zstd: {}: {} \n", src.display(), strerror(&err));
             result = 1;
         }
@@ -2970,7 +3292,11 @@ fn decompress_filenames(
         if multi_files_concat_warning(prefs, &out) || concat_output_is_an_input(files, &out) {
             return Ok(1);
         }
-        let mut sink = match open_dst_file(prefs, None, &out, None, true)? {
+        let dst_dir = match &out {
+            Out::File(path) => util_open_parent_dir(path, &ParentDir::default(), None),
+            _ => ParentDir::default(),
+        };
+        let mut sink = match open_dst_file(prefs, dst_dir, None, None, &out, None, true)? {
             Some(sink) => sink,
             None => return Err(exm_throw(19, &format!("cannot open {}", out.name()))),
         };
@@ -4465,11 +4791,11 @@ mod tests {
         let prefs = test_prefs();
         let path = env::temp_dir().join(format!("zstd-output-commit-{}.zst", std::process::id()));
         let out = Out::File(path.clone());
-        let mut sink = open_dst_file(&prefs, None, &out, None, false).unwrap().unwrap();
+        let mut sink = open_dst_file(&prefs, ParentDir::default(), None, None, &out, None, false).unwrap().unwrap();
         sink.write(b"previous output").unwrap();
         assert!(sink.close(true).unwrap());
 
-        let mut sink = open_dst_file(&prefs, None, &out, None, false).unwrap().unwrap();
+        let mut sink = open_dst_file(&prefs, ParentDir::default(), None, None, &out, None, false).unwrap().unwrap();
         sink.write(b"partial output").unwrap();
         assert!(sink.close(false).unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"previous output");
@@ -4478,7 +4804,7 @@ mod tests {
         // trailing zero run.
         let mut data = vec![0u8; 100_000];
         data[70_000] = 7;
-        let mut sink = open_dst_file(&prefs, None, &out, None, true).unwrap().unwrap();
+        let mut sink = open_dst_file(&prefs, ParentDir::default(), None, None, &out, None, true).unwrap().unwrap();
         sink.write(&data).unwrap();
         sink.sparse_end().unwrap();
         assert!(sink.close(true).unwrap());
@@ -4492,7 +4818,7 @@ mod tests {
         let path = env::temp_dir().join(format!("zstd-filter-stream-{}", std::process::id()));
         let prefs = test_prefs();
         let mut input = InBuf::new(Box::new(io::Cursor::new(payload.clone())), 1000);
-        let mut sink = open_dst_file(&prefs, None, &Out::File(path.clone()), None, false)
+        let mut sink = open_dst_file(&prefs, ParentDir::default(), None, None, &Out::File(path.clone()), None, false)
             .unwrap()
             .unwrap();
         let sizes = run_filter("cat", &[], &mut input, &mut sink, "cat").unwrap().unwrap();
@@ -4515,7 +4841,9 @@ mod tests {
         ));
         fs::write(&path, b"same file guard").unwrap();
         let prefs = test_prefs();
-        let opened = open_dst_file(&prefs, Some(&path), &Out::File(path.clone()), None, false)
+        let src_stat = fs::metadata(&path).unwrap();
+        let dir = util_open_parent_dir(&path, &ParentDir::default(), None);
+        let opened = open_dst_file(&prefs, dir, Some(&path), Some(&src_stat), &Out::File(path.clone()), None, false)
             .unwrap()
             .is_some();
         let content = fs::read(&path).unwrap();

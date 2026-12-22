@@ -3975,6 +3975,10 @@ pub fn ZSTD_seqToCodes(seqStore: &mut SeqStore_t) -> i32 {
             longOffsets = 1;
         }
     }
+    if seqStore.longLengthType != ZSTD_longLengthType_e::ZSTD_llt_none {
+        // Rust-only guard below; chunks clear an out-of-range marker (S98).
+        debug_assert!((seqStore.longLengthPos as usize) < nbSeq);
+    }
     if seqStore.longLengthType == ZSTD_longLengthType_e::ZSTD_llt_literalLength {
         if (seqStore.longLengthPos as usize) < nbSeq {
             seqStore.llCode[seqStore.longLengthPos as usize] = MaxLL as u8;

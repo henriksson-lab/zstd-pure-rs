@@ -50,13 +50,17 @@ required-features = ["cli"]
 [features]
 default = ["std"]
 std = []
-cli = ["std", "dep:clap", "mt"]
+# `rustix`: directory-relative file operations in the CLI (unix only).
+cli = ["std", "dep:clap", "mt", "dep:rustix"]
 # Enables multi-threaded compression path (zstdmt).
 mt = ["std", "dep:rayon"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"], optional = true }
 rayon = { version = "1.10", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"], optional = true }
 
 [profile.release]
 lto = true

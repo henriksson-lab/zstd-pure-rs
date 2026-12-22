@@ -431,9 +431,9 @@ pub fn ZSTD_ldm_gear_init(state: &mut ldmRollingHashState_t, params: &ldmParams_
     }
 }
 
-/// Port of `ZSTD_ldm_gear_reset`. Feeds `minMatchLength` bytes into a
-/// local hash WITHOUT recording any splits. Upstream doesn't store the
-/// warmed hash back into the rolling state.
+/// Port of `ZSTD_ldm_gear_reset`. Feeds `minMatchLength` bytes into the
+/// rolling hash WITHOUT recording any splits, so it is equivalent to
+/// `ZSTD_ldm_gear_feed` over the same bytes minus the split points.
 pub fn ZSTD_ldm_gear_reset(state: &mut ldmRollingHashState_t, data: &[u8], minMatchLength: usize) {
     let mut hash = state.rolling;
     let mut n = 0usize;
@@ -451,7 +451,7 @@ pub fn ZSTD_ldm_gear_reset(state: &mut ldmRollingHashState_t, data: &[u8], minMa
         hash = (hash << 1).wrapping_add(ZSTD_ldm_gearTab[data[n] as usize]);
         n += 1;
     }
-    let _ = hash;
+    state.rolling = hash;
 }
 
 /// Port of `ZSTD_ldm_gear_feed`. Rolls through `data[..size]`
@@ -1343,23 +1343,35 @@ mod tests {
         assert!(numSplits <= LDM_BATCH_SIZE as u32);
     }
 
+    /// Upstream `test_ldmGearReset` (fuzzer.c, `cf2bae0bf`): reset leaves
+    /// the same state as feeding the same bytes. A zero mask records
+    /// every byte, including a full split batch.
     #[test]
-    fn gear_hash_reset_warms_local_hash_without_storing_it() {
-        let params = ldmParams_t {
-            enableLdm: ZSTD_ParamSwitch_e::ZSTD_ps_enable,
-            minMatchLength: 64,
-            hashRateLog: 4,
-            ..Default::default()
-        };
-        let mut s = ldmRollingHashState_t {
-            rolling: 0,
-            stopMask: 0,
-        };
-        ZSTD_ldm_gear_init(&mut s, &params);
-        let initial = s.rolling;
-        let warmup = [0x42u8; 64];
-        ZSTD_ldm_gear_reset(&mut s, &warmup, 64);
-        assert_eq!(s.rolling, initial);
+    fn S99_ldm_gear_reset_matches_feed() {
+        const LENGTHS: [usize; 8] = [0, 1, 3, 4, 5, 63, 64, 65];
+        let mut data = [0u8; 65];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 17 + 31) as u8;
+        }
+        for &len in &LENGTHS {
+            let mut reset = ldmRollingHashState_t {
+                rolling: 0x12345678,
+                stopMask: 0,
+            };
+            let mut fed = reset;
+            let mut pos = 0usize;
+            ZSTD_ldm_gear_reset(&mut reset, &data, len);
+            while pos < len {
+                let mut splits = [0usize; LDM_BATCH_SIZE];
+                let mut numSplits = 0u32;
+                let consumed =
+                    ZSTD_ldm_gear_feed(&mut fed, &data[pos..len], &mut splits, &mut numSplits);
+                assert!(consumed > 0 && consumed <= len - pos);
+                pos += consumed;
+            }
+            assert_eq!(reset.rolling, fed.rolling, "len {len}");
+            assert_eq!(reset.stopMask, fed.stopMask, "len {len}");
+        }
     }
 
     fn ldm_params_for(strategy: u32) -> ldmParams_t {

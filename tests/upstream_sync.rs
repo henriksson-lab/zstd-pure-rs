@@ -3099,3 +3099,24 @@ fn S88_ddict_header_is_not_match_history() {
         }
     }
 }
+
+/// S94 (upstream `c6415ed16`): both sequence APIs forward the frame header's
+/// `dstSize_tooSmall` (upstream added the missing `FORWARD_IF_ERROR`; before,
+/// it advanced `op` by the error code). The header needs
+/// `ZSTD_FRAMEHEADERSIZE_MAX` (18) bytes of room.
+#[test]
+fn S94_sequence_apis_forward_the_frame_header_error() {
+    let src = RDG_genBuffer(1000, 0.5, 0.5, 94);
+    let seqs = [ZSTD_Sequence { offset: 0, litLength: 1000, matchLength: 0, rep: 0 }];
+    for cap in [0usize, 4, 17] {
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_blockDelimiters, 1)));
+        let mut dst = vec![0u8; cap];
+        let r = ZSTD_compressSequences(&mut cctx, &mut dst, &seqs, &src);
+        assert_eq!(ZSTD_getErrorCode(r), ErrorCode::DstSizeTooSmall, "compressSequences cap {cap}");
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_blockDelimiters, 1)));
+        let r = ZSTD_compressSequencesAndLiterals(&mut cctx, &mut dst, &seqs, &src, src.len() + 8, src.len());
+        assert_eq!(ZSTD_getErrorCode(r), ErrorCode::DstSizeTooSmall, "compressSequencesAndLiterals cap {cap}");
+    }
+}

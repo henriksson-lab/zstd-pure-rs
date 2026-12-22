@@ -3500,3 +3500,280 @@ fn S196_S198_golden_decompression_errors() {
         assert_eq!(ZSTD_getErrorCode(r), ErrorCode::CorruptionDetected, "{name} streaming");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2, group P2-2 (input validation and limits). Expected values are
+// upstream's at v1.6.0-sec after the P2-2 picks (`p22_check.c`, which also
+// gives the values before them, quoted where they differ).
+
+/// A result as `p22_check.c` prints it: the size, or the error name.
+fn p22_res(r: usize) -> String {
+    if ZSTD_isError(r) {
+        format!("err {}", ZSTD_getErrorName(r))
+    } else {
+        r.to_string()
+    }
+}
+
+fn p22_res64(r: u64) -> String {
+    match r {
+        ZSTD_CONTENTSIZE_ERROR => "CONTENTSIZE_ERROR".into(),
+        ZSTD_CONTENTSIZE_UNKNOWN => "CONTENTSIZE_UNKNOWN".into(),
+        n => n.to_string(),
+    }
+}
+
+/// Decompresses one frame with `ZSTD_decompressStream()`, giving `chunk`
+/// more input bytes per call (fuzzer.c `FUZ_decompressStreamBytewise` for
+/// `chunk == 1`). Returns the decompressed size, or an error, or
+/// `usize::MAX` for an incomplete frame (upstream's test returns `(size_t)-1`).
+fn p22_stream(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8], chunk: usize) -> usize {
+    session_reset(dctx);
+    let (mut op, mut size, mut ip, mut ret) = (0, 0, 0, 1);
+    while size < src.len() {
+        size = (size + chunk).min(src.len());
+        ret = ZSTD_decompressStream(dctx, dst, &mut op, &src[..size], &mut ip);
+        if ZSTD_isError(ret) {
+            return ret;
+        }
+    }
+    if ret == 0 {
+        op
+    } else {
+        usize::MAX
+    }
+}
+
+/// S130 (upstream `d395b7486`, fuzzer.c "skippable frames don't require a
+/// dictionary"): `ZSTD_getDictID_fromFrame` is 0 for every skippable magic
+/// variant. Before, it returned the variant.
+#[test]
+fn S130_skippable_frames_have_no_dictionary_id() {
+    let mut buf = [0u8; 64];
+    for magicVariant in 0..16u32 {
+        let n = ZSTD_writeSkippableFrame(&mut buf, b"0123456789", magicVariant);
+        assert_eq!(n, 18);
+        assert_eq!(ZSTD_getDictID_fromFrame(&buf[..n]), 0, "variant {magicVariant}");
+    }
+}
+
+/// S149 (upstream `539a64c42`, fuzzer.c "ZSTD_frameHeaderSize on skippable
+/// frame"): `ZSTD_frameHeaderSize` returns `ZSTD_SKIPPABLEHEADERSIZE` for a
+/// skippable frame, from `ZSTD_FRAMEHEADERSIZE_PREFIX` bytes on. Before, it
+/// read byte 4 (the frame size) as a frame header descriptor: 6 for an
+/// empty frame, 18 for one of 0xC3 bytes (and 8 for 10 bytes, by chance).
+#[test]
+fn S149_frameHeaderSize_of_a_skippable_frame() {
+    let mut buf = [0u8; 512];
+    let payload = [7u8; 0xC3];
+    for (size, variant) in [(10usize, 3u32), (0, 0), (0xC3, 15)] {
+        let n = ZSTD_writeSkippableFrame(&mut buf, &payload[..size], variant);
+        assert_eq!(n, ZSTD_SKIPPABLEHEADERSIZE + size);
+        assert_eq!(ZSTD_frameHeaderSize(&buf[..n]), ZSTD_SKIPPABLEHEADERSIZE, "size {size}");
+        let prefix = ZSTD_FRAMEHEADERSIZE_PREFIX(ZSTD_format_e::ZSTD_f_zstd1);
+        assert_eq!(ZSTD_frameHeaderSize(&buf[..prefix]), ZSTD_SKIPPABLEHEADERSIZE, "size {size}");
+        assert_eq!(p22_res(ZSTD_frameHeaderSize(&buf[..4])), "err Src size is incorrect");
+        assert_eq!(p22_res(ZSTD_frameHeaderSize(&buf[..0])), "err Src size is incorrect");
+    }
+    // Ordinary frames are unchanged.
+    let mut frame = [0u8; 64];
+    let n = ZSTD_compress(&mut frame, b"hello hello hello", 1);
+    assert!(!ZSTD_isError(n));
+    assert_eq!(ZSTD_frameHeaderSize(&frame[..n]), 6);
+    assert_eq!(ZSTD_frameHeaderSize(&frame[..5]), 6);
+    assert_eq!(p22_res(ZSTD_frameHeaderSize(&frame[..4])), "err Src size is incorrect");
+}
+
+/// S156 (upstream `b5645df97`, fuzzer.c `test_decompressBlockMaximumSize`):
+/// one-shot decoding checks a block's compressed size against
+/// Block_Maximum_Size, as streaming does. An RLE block of 1 byte in a frame
+/// with Window_Size 0 (Frame_Content_Size 0) was accepted one-shot before
+/// (and by streaming when the frame came whole, via the single-pass
+/// shortcut), decoding 0 bytes.
+#[test]
+fn S156_block_compressed_size_is_limited_by_block_maximum_size() {
+    // Magic number, then a header with only a Window_Descriptor: Window_Size = 1 KB
+    const WINDOW_1KB: [u8; 6] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    // A single segment header with Frame_Content_Size = 0: Window_Size = 0
+    const WINDOW_0: [u8; 6] = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00];
+    let frames: [(&[u8; 6], [u8; 4], Option<usize>); 4] = [
+        // RLE block that regenerates exactly Block_Maximum_Size
+        (&WINDOW_1KB, [0x03, 0x20, 0x00, b'a'], Some(1024)),
+        // RLE block that regenerates more than Block_Maximum_Size
+        (&WINDOW_1KB, [0x0B, 0x20, 0x00, b'a'], None),
+        // Block_Maximum_Size is 0, so a block with 1 byte of payload is too large
+        (&WINDOW_0, [0x03, 0x00, 0x00, b'a'], None),
+        // The same block, in a frame where it is allowed
+        (&WINDOW_1KB, [0x03, 0x00, 0x00, b'a'], Some(0)),
+    ];
+    let mut dctx = ZSTD_createDCtx();
+    let mut dst = [0u8; 2048];
+    for (i, (header, block, want)) in frames.iter().enumerate() {
+        let mut frame = header.to_vec();
+        frame.extend_from_slice(block);
+        let results = [
+            ZSTD_decompressDCtx(&mut dctx, &mut dst, &frame),
+            p22_stream(&mut dctx, &mut dst, &frame, 1),
+            p22_stream(&mut dctx, &mut dst, &frame, frame.len()),
+            ZSTD_decompress(&mut dst, &frame),
+        ];
+        for (j, r) in results.into_iter().enumerate() {
+            match want {
+                Some(n) => assert_eq!(r, *n, "frame {i} api {j}"),
+                None => {
+                    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::CorruptionDetected, "frame {i} api {j}")
+                }
+            }
+        }
+    }
+    // A smaller ZSTD_d_maxBlockSize also limits the compressed size: a raw
+    // block of 1025 bytes in a 2 KB window.
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x08];
+    let bh = (1025u32 << 3) | 1;
+    frame.extend_from_slice(&bh.to_le_bytes()[..3]);
+    frame.extend_from_slice(&[b'r'; 1025]);
+    let mut dst = [0u8; 4096];
+    assert_eq!(ZSTD_decompressDCtx(&mut dctx, &mut dst, &frame), 1025);
+    assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_maxBlockSize, 1024), 0);
+    let r = ZSTD_decompressDCtx(&mut dctx, &mut dst, &frame);
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::CorruptionDetected);
+    let r = p22_stream(&mut dctx, &mut dst, &frame, frame.len());
+    assert_eq!(ZSTD_getErrorCode(r), ErrorCode::CorruptionDetected);
+}
+
+/// S164 (upstream `38853a77c`, fuzzer.c "skippable frame with Frame_Size >=
+/// 0xFFFFFFF8"): User_Data can be up to 0xFFFFFFFF bytes. On 64-bit such a
+/// frame is valid, here truncated: `srcSize_wrong`, as for 0xFFFFFFF7.
+/// Before, the one-shot APIs returned `frameParameter_unsupported`. On
+/// 32-bit, the frame size doesn't fit in a size_t.
+#[test]
+fn S164_skippable_frame_sizes_up_to_0xFFFFFFFF() {
+    let expected = if usize::BITS == 64 {
+        ErrorCode::SrcSizeWrong
+    } else {
+        ErrorCode::FrameParameterUnsupported
+    };
+    let skippable8 = [0x50, 0x2a, 0x4d, 0x18, 0xf8, 0xff, 0xff, 0xff];
+    assert_eq!(ZSTD_getErrorCode(ZSTD_findFrameCompressedSize(&skippable8)), expected);
+    assert_eq!(ZSTD_getErrorCode(ZSTD_decompress(&mut [], &skippable8)), expected);
+    let mut dst = [0u8; 64];
+    let mut variant = 99;
+    let r = ZSTD_readSkippableFrame(&mut dst, Some(&mut variant), &skippable8);
+    assert_eq!(ZSTD_getErrorCode(r), expected);
+    assert_eq!(ZSTD_findDecompressedSize(&skippable8), ZSTD_CONTENTSIZE_ERROR);
+    assert_eq!(ZSTD_decompressBound(&skippable8), ZSTD_CONTENTSIZE_ERROR);
+    assert_eq!(ZSTD_getFrameContentSize(&skippable8), 0);
+    // Streaming skips the frame: it waits for more input.
+    let mut dctx = ZSTD_createDCtx();
+    assert_eq!(p22_stream(&mut dctx, &mut dst, &skippable8, 8), usize::MAX);
+    for last in [0xf7u8, 0xff] {
+        let mut frame = skippable8;
+        frame[4] = last;
+        assert_eq!(ZSTD_getErrorCode(ZSTD_findFrameCompressedSize(&frame)), expected, "{last:#x}");
+    }
+}
+
+/// S167 (upstream `fc21513f4`, fuzzer.c `test_reservedFrameContentSize`,
+/// the educational decoder's `reserved_content_size` frames and cli-tests
+/// `decompression/reserved-content-size.sh`): an 8-byte Frame_Content_Size
+/// of 2^64-1 (ZSTD_CONTENTSIZE_UNKNOWN) or 2^64-2 (ZSTD_CONTENTSIZE_ERROR)
+/// is `corruption_detected`, and the compressor rejects a pledged size of
+/// 2^64-2. Before, 2^64-1 read as "unknown" and the frames decoded (the
+/// single-segment one only one-shot: streaming took 2^64-1 as its window).
+#[test]
+fn S167_reserved_frame_content_sizes() {
+    let mut dctx = ZSTD_createDCtx();
+    let mut dst = [0u8; 16];
+    for which in 0..4 {
+        // An 8-byte Frame_Content_Size of 2^64-1 or 2^64-2, then a last raw block of 3 bytes
+        let mut frame = vec![
+            0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x19, 0, 0,
+            b'A', b'B', b'C',
+        ];
+        if which & 2 != 0 {
+            frame[6] = 0xfe;
+        }
+        if which & 1 != 0 {
+            frame.remove(5);
+            frame[4] = 0xe0;
+        }
+        let corruption = "err Data corruption detected";
+        let mut zfh = ZSTD_FrameHeader::default();
+        assert_eq!(p22_res(ZSTD_decompress(&mut dst, &frame)), corruption, "{which}");
+        assert_eq!(p22_res(ZSTD_getFrameHeader(&mut zfh, &frame)), corruption, "{which}");
+        assert_eq!(p22_res64(ZSTD_getFrameContentSize(&frame)), "CONTENTSIZE_ERROR", "{which}");
+        assert_eq!(p22_res64(ZSTD_findDecompressedSize(&frame)), "CONTENTSIZE_ERROR", "{which}");
+        assert_eq!(p22_res64(ZSTD_decompressBound(&frame)), "CONTENTSIZE_ERROR", "{which}");
+        assert_eq!(p22_res(ZSTD_findFrameCompressedSize(&frame)), corruption, "{which}");
+        assert_eq!(ZSTD_getDictID_fromFrame(&frame), 0, "{which}");
+        assert_eq!(p22_res(p22_stream(&mut dctx, &mut dst, &frame, frame.len())), corruption, "{which}");
+        assert_eq!(p22_res(p22_stream(&mut dctx, &mut dst, &frame, 1)), corruption, "{which}");
+    }
+    // A valid size in the same 8-byte field is accepted
+    let mut frame = [
+        0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x19, 0, 0, b'A', b'B', b'C',
+    ];
+    assert_eq!(ZSTD_decompress(&mut dst, &frame), 3);
+    // 2^64-3 is a size (a wrong one for this frame)
+    frame[6] = 0xfd;
+    frame[7..14].fill(0xff);
+    assert_eq!(ZSTD_getFrameContentSize(&frame), ZSTD_CONTENTSIZE_ERROR - 1);
+    assert_eq!(ZSTD_getErrorCode(ZSTD_decompress(&mut dst, &frame)), ErrorCode::CorruptionDetected);
+
+    // The compressor rejects a pledged size of 2^64-2, and accepts 2^64-1 (unknown) and 2^64-3
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let outOfBound = "err Parameter is out of bound";
+    assert_eq!(p22_res(ZSTD_CCtx_setPledgedSrcSize(&mut cctx, ZSTD_CONTENTSIZE_ERROR)), outOfBound);
+    assert_eq!(ZSTD_CCtx_setPledgedSrcSize(&mut cctx, ZSTD_CONTENTSIZE_UNKNOWN), 0);
+    assert_eq!(ZSTD_CCtx_setPledgedSrcSize(&mut cctx, ZSTD_CONTENTSIZE_ERROR - 1), 0);
+    assert_eq!(p22_res(ZSTD_initCStream_srcSize(&mut cctx, 3, ZSTD_CONTENTSIZE_ERROR)), outOfBound);
+    // ZSTD_resetCCtx_internal rejects it too
+    let params = ZSTD_getParams(3, 0, 0);
+    assert_eq!(ZSTD_CCtx_reset(&mut cctx, ZSTD_ResetDirective::ZSTD_reset_session_and_parameters), 0);
+    let r = ZSTD_compressBegin_advanced(&mut cctx, &[], params, ZSTD_CONTENTSIZE_ERROR);
+    assert_eq!(p22_res(r), outOfBound);
+    assert_eq!(ZSTD_compressBegin_advanced(&mut cctx, &[], params, ZSTD_CONTENTSIZE_ERROR - 1), 0);
+}
+
+/// S197 (upstream `b65d2f634`, zstreamtest.c "maxWindowSize applies to a
+/// whole frame in one call"): `ZSTD_decompressStream` checks the window
+/// against `ZSTD_d_windowLogMax` before the single-pass shortcut. Before, a
+/// frame given whole bypassed the limit (1025 and 256 bytes decoded).
+/// One-shot `ZSTD_decompressDCtx` still ignores the limit, as upstream.
+#[test]
+fn S197_window_limit_holds_for_the_single_pass_shortcut() {
+    // Single_Segment_flag, Frame_Content_Size = Window_Size = 1025, one RLE block of 1025 'A'
+    const SINGLE_SEGMENT: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x01, 0x03, 0x0b, 0x20, 0x00, 0x41];
+    // Window_Size = 2 GB (windowLog 31), Frame_Content_Size = 256, one RLE block of 256 'B'
+    const LARGE_WINDOW: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x40, 0xa8, 0x00, 0x00, 0x03, 0x08, 0x00, 0x42];
+    let tooLarge = "err Frame requires too much memory for decoding";
+    // (frame, limit 10, whole, bytewise, small output, one-shot)
+    let cases: [(&[u8], bool, &str, &str, &str, &str); 4] = [
+        (SINGLE_SEGMENT, false, "1025", "1025", "1", "1025"),
+        (SINGLE_SEGMENT, true, tooLarge, tooLarge, tooLarge, "1025"),
+        // windowLog 31 is above the default limit (27) too
+        (LARGE_WINDOW, false, tooLarge, tooLarge, tooLarge, "256"),
+        (LARGE_WINDOW, true, tooLarge, tooLarge, tooLarge, "256"),
+    ];
+    let mut zd = ZSTD_createDCtx();
+    let mut dst = vec![0u8; 4096];
+    for (i, (frame, limit, whole, bytewise, small, oneShot)) in cases.into_iter().enumerate() {
+        assert_eq!(ZSTD_DCtx_reset(&mut zd, ZSTD_DResetDirective::ZSTD_reset_session_and_parameters), 0);
+        if limit {
+            assert_eq!(ZSTD_DCtx_setParameter(&mut zd, ZSTD_dParameter::ZSTD_d_windowLogMax, 10), 0);
+        }
+        assert_eq!(p22_res(p22_stream(&mut zd, &mut dst, frame, frame.len())), whole, "case {i}");
+        assert_eq!(p22_res(p22_stream(&mut zd, &mut dst, frame, 1)), bytewise, "case {i}");
+        session_reset(&mut zd);
+        let (mut op, mut ip) = (0, 0);
+        let r = ZSTD_decompressStream(&mut zd, &mut dst[..100], &mut op, frame, &mut ip);
+        assert_eq!(p22_res(r), small, "case {i}");
+        assert_eq!(p22_res(ZSTD_decompressDCtx(&mut zd, &mut dst, frame)), oneShot, "case {i}");
+    }
+    // A skippable frame passes the limit (Window_Size 0 counts as 1 KB).
+    let mut buf = [0u8; 32];
+    let n = ZSTD_writeSkippableFrame(&mut buf, b"0123456789", 0);
+    assert_eq!(ZSTD_DCtx_reset(&mut zd, ZSTD_DResetDirective::ZSTD_reset_session_and_parameters), 0);
+    assert_eq!(ZSTD_DCtx_setParameter(&mut zd, ZSTD_dParameter::ZSTD_d_windowLogMax, 10), 0);
+    assert_eq!(p22_stream(&mut zd, &mut dst, &buf[..n], n), 0);
+}

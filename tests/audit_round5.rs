@@ -109,10 +109,11 @@ fn mt_first_job_with_cdict_keeps_force_max_window() {
     use ZSTD_cParameter::*;
     let Some(src) = source_corpus() else { return };
     let dict = &src[..32768];
-    // Upstream at v1.6.0-sec (upstream sync P2-1). The corpus is the vendored
-    // upstream source, which P2-1's picks (S154, S193) changed; at v1.6.0 it
-    // was (160371, 0xab13df01c2ee6fde) and (151677, 0xee2d90f50e281713).
-    for (level, want) in [(1, (161480, 0xd45c30f8b4bc741d)), (3, (151774, 0xbab2d3729d1bfb76))] {
+    // Upstream at v1.6.0-sec (upstream sync P2-2). The corpus is the vendored
+    // upstream source, which the phase-2 picks change; at v1.6.0 it was
+    // (160371, 0xab13df01c2ee6fde) and (151677, 0xee2d90f50e281713), after
+    // P2-1 (161480, 0xd45c30f8b4bc741d) and (151774, 0xbab2d3729d1bfb76).
+    for (level, want) in [(1, (160875, 0x7c97cd26c425d04e)), (3, (152222, 0x836b3e7ae9766f49))] {
         let mut c = ZSTD_createCCtx().unwrap();
         ZSTD_CCtx_setParameter(&mut c, ZSTD_c_compressionLevel, level);
         ZSTD_CCtx_setParameter(&mut c, ZSTD_c_nbWorkers, 2);

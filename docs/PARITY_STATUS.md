@@ -8,8 +8,8 @@ upstream). The vendored library (`zstd/`) is upstream **v1.6.0**
 fixes made after v1.6.0, so the C reference is **`v1.6.0-sec`**: a local
 branch of the vendored repo, v1.6.0 plus the same fixes cherry-picked
 (`git cherry-pick -x`, library files exactly as upstream's commits). Head
-after group P2-1 (S154, S155, S157, S190, S193, S196, S198, S199):
-`9ee9e3da7`. `tools/parity`, `fuzz/` and the C-generated test values
+after groups P2-1 (S154, S155, S157, S190, S193, S196, S198, S199) and
+P2-2 (S130, S149, S156, S164, S167, S197): `c10e56789`. `tools/parity`, `fuzz/` and the C-generated test values
 follow it. Status as of 2026-12-22, branch `soundness-0.3`.
 
 ## Summary
@@ -321,7 +321,8 @@ values (error codes included) and output.
   consumes (`dstSize_tooSmall`), and the port decodes such a block
   correctly. Only the block API (`ZSTD_decompressBlock`) can see this: the
   frame decoders (one-shot since S13, and streaming) reject any block that
-  decodes to more than `blockSizeMax`, and valid blocks stay far enough
+  decodes to more than `blockSizeMax` (or, since S156 also one-shot, whose
+  compressed size is larger), and valid blocks stay far enough
   behind the literals. The in-`dst` placements, including copied raw
   literals, keep upstream's limit. (S13's `ZSTD_safecopyDstBeforeSrc`
   wildcopy fix has no Rust counterpart: the port copies byte by byte.)

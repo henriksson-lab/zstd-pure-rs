@@ -1580,6 +1580,10 @@ pub fn ZSTD_resetCCtx_internal(
     use crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_UNKNOWN;
 
     debug_assert!(!ERR_isError(ZSTD_checkCParams(params.cParams)));
+    if pledgedSrcSize == crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_ERROR {
+        // pledgedSrcSize of 2^64-2 is not allowed
+        return ERROR(ErrorCode::ParameterOutOfBound);
+    }
     zc.isFirstBlock = 1;
     zc.traceBlockIndex = 0;
     // Rust: a reset abandons any stream in progress (its buffers are
@@ -11743,9 +11747,18 @@ pub fn ZSTD_CCtx_setFParams(cctx: &mut ZSTD_CCtx, fparams: ZSTD_FrameParameters)
 
 
 /// Port of `ZSTD_CCtx_setPledgedSrcSize` (`zstd_compress.c:1214`).
+///
+/// Note: 2^64-2 (`ZSTD_CONTENTSIZE_ERROR`) is not a size, and is rejected
+/// with an error. It is reserved in the Frame_Content_Size field, like
+/// `ZSTD_CONTENTSIZE_UNKNOWN`.
 pub fn ZSTD_CCtx_setPledgedSrcSize(cctx: &mut ZSTD_CCtx, pledgedSrcSize: u64) -> usize {
     if cctx.streamStage != ZSTD_cStreamStage::zcss_init {
         return ERROR(ErrorCode::StageWrong);
+    }
+    /* ZSTD_CONTENTSIZE_ERROR is not a size: it is not a valid Frame_Content_Size */
+    if pledgedSrcSize == crate::decompress::zstd_decompress::ZSTD_CONTENTSIZE_ERROR {
+        // pledgedSrcSize of 2^64-2 is not allowed
+        return ERROR(ErrorCode::ParameterOutOfBound);
     }
     cctx.pledgedSrcSizePlusOne = pledgedSrcSize.wrapping_add(1);
     0

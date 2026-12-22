@@ -3479,6 +3479,42 @@ fn S104_S106_adapt_bounds() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Upstream S167 (`fc21513f4`), cli-tests
+/// `decompression/reserved-content-size.sh`: a frame whose
+/// Frame_Content_Size is 2^64-1 or 2^64-2 is invalid (the values are
+/// reserved to mean "unknown size" and "error"); without the field, the same
+/// frame is valid.
+#[test]
+#[allow(non_snake_case)]
+fn S167_reserved_content_size() {
+    let tmp = temp_path("reserved_content_size", "dir");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let block = [0x19, 0, 0, b'A', b'B', b'C'];
+    let header = [0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0];
+    let mut reserved = header.to_vec();
+    reserved.extend_from_slice(&[0xff; 8]);
+    reserved.extend_from_slice(&block);
+    let mut error = reserved.clone();
+    error[6] = 0xfe;
+    let mut unknown = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0];
+    unknown.extend_from_slice(&block);
+    fs::write(tmp.join("reserved-size.zst"), &reserved).unwrap();
+    fs::write(tmp.join("error-size.zst"), &error).unwrap();
+    fs::write(tmp.join("unknown-size.zst"), &unknown).unwrap();
+    let run = |args: &[&str]| Command::new(bin_path()).args(args).current_dir(&tmp).output().unwrap();
+    let out = run(&["-t", "unknown-size.zst"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for file in ["reserved-size.zst", "error-size.zst"] {
+        let out = run(&["-t", file]);
+        assert!(!out.status.success(), "-t {file} must fail");
+        let out = run(&["-d", file, "-c"]);
+        assert!(!out.status.success(), "-d {file} -c must fail");
+        assert!(out.stdout.is_empty(), "-d {file} -c");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn cli_format_file_suffix_inference_matches_upstream() {
     let tmp = temp_path("format_suffix", "dir");

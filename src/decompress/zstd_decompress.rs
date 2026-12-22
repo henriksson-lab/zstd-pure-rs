@@ -163,12 +163,20 @@ pub fn ZSTD_frameHeaderSize_internal(src: &[u8], format: ZSTD_format_e) -> usize
         + (singleSegment & (fcsId == 0) as usize) // extra byte for FCS when singleSegment and fcsId==0
 }
 
-/// Port of `ZSTD_frameHeaderSize` (`zstd.h:1118`). Returns the byte
-/// count of the frame header beginning at `src`, or an error code if
-/// the header is malformed / truncated. Always assumes the default
-/// `ZSTD_f_zstd1` format — callers who need magicless support should
-/// use `ZSTD_frameHeaderSize_internal` with an explicit `format`.
+/// Port of `ZSTD_frameHeaderSize` (`zstd.h:1118`). `src.len()` must be
+/// `>= ZSTD_FRAMEHEADERSIZE_PREFIX`.
+/// Returns the size of the Frame Header (`ZSTD_SKIPPABLEHEADERSIZE` for
+/// a skippable frame), or an error code (if `src` is too small). Always
+/// assumes the default `ZSTD_f_zstd1` format — callers who need
+/// magicless support should use `ZSTD_frameHeaderSize_internal` with an
+/// explicit `format`.
 pub fn ZSTD_frameHeaderSize(src: &[u8]) -> usize {
+    if src.len() < ZSTD_FRAMEHEADERSIZE_PREFIX(ZSTD_format_e::ZSTD_f_zstd1) {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    }
+    if ZSTD_isSkippableFrame(src) != 0 {
+        return ZSTD_SKIPPABLEHEADERSIZE; /* magic number + frame size */
+    }
     ZSTD_frameHeaderSize_internal(src, ZSTD_format_e::ZSTD_f_zstd1)
 }
 
@@ -284,7 +292,13 @@ pub fn ZSTD_getFrameHeader_advanced(
         }
         1 => frameContentSize = MEM_readLE16(&src[pos..pos + 2]) as u64 + 256,
         2 => frameContentSize = MEM_readLE32(&src[pos..pos + 4]) as u64,
-        _ => frameContentSize = MEM_readLE64(&src[pos..pos + 8]),
+        _ => {
+            frameContentSize = MEM_readLE64(&src[pos..pos + 8]);
+            /* ZSTD_CONTENTSIZE_UNKNOWN and ZSTD_CONTENTSIZE_ERROR are not sizes */
+            if frameContentSize >= ZSTD_CONTENTSIZE_ERROR {
+                return ERROR(ErrorCode::CorruptionDetected);
+            }
+        }
     }
     if singleSegment != 0 {
         windowSize = frameContentSize;
@@ -5957,6 +5971,10 @@ pub fn ZSTD_decompressFrame_withOpStart(
         if cBlockSize > remaining {
             return ERROR(ErrorCode::SrcSizeWrong);
         }
+        /* An RLE block's compressed size is 1 byte, whatever size it regenerates */
+        if cBlockSize > dctx.fParams.blockSizeMax as usize {
+            return ERROR(ErrorCode::CorruptionDetected);
+        }
         let decodedSize = match bp.blockType {
             blockType_e::bt_compressed => ZSTD_decompressBlock_internal(
                 dctx,
@@ -6097,6 +6115,10 @@ pub fn ZSTD_decompressFrame(
         remaining -= ZSTD_blockHeaderSize;
         if cBlockSize > remaining {
             return ERROR(ErrorCode::SrcSizeWrong);
+        }
+        /* An RLE block's compressed size is 1 byte, whatever size it regenerates */
+        if cBlockSize > dctx.fParams.blockSizeMax as usize {
+            return ERROR(ErrorCode::CorruptionDetected);
         }
 
         let decodedSize = match bp.blockType {
@@ -7537,6 +7559,10 @@ pub fn ZSTD_getDictID_fromFrame(src: &[u8]) -> u32 {
     if crate::common::error::ERR_isError(rc) || rc != 0 {
         return 0;
     }
+    /* for skippable frames, dictID holds the magic variant : no dictionary is required */
+    if zfh.frameType == ZSTD_FrameType_e::ZSTD_skippableFrame {
+        return 0;
+    }
     zfh.dictID
 }
 
@@ -7801,8 +7827,10 @@ fn readSkippableFrameSize(src: &[u8]) -> usize {
         return ERROR(ErrorCode::SrcSizeWrong);
     }
     let sizeU32 = MEM_readLE32(&src[ZSTD_FRAMEIDSIZE..ZSTD_FRAMEIDSIZE + 4]);
+    /* Frame_Size can be up to 0xFFFFFFFF. Only reject it when the total
+     * frame size can't be represented in a size_t (32-bit builds). */
     let total = ZSTD_SKIPPABLEHEADERSIZE.wrapping_add(sizeU32 as usize);
-    if (total as u32) < sizeU32 {
+    if total < ZSTD_SKIPPABLEHEADERSIZE {
         return ERROR(ErrorCode::FrameParameterUnsupported);
     }
     if total > src.len() {
@@ -9228,6 +9256,18 @@ pub fn ZSTD_decompressStream(
                     zds.lhSize = hSize;
                     ip += toLoad;
                     continue;
+                }
+
+                // Control max memory usage as soon as the frame header is
+                // complete, before a decoding path is picked. The single-pass
+                // shortcut below returns before the buffered path reaches the
+                // same check, so the limit has to be applied here to hold for
+                // both. The buffered path re-applies it after
+                // ZSTD_decodeFrameHeader(), which re-reads fParams.
+                if zds.fParams.windowSize.max(1u64 << ZSTD_WINDOWLOG_ABSOLUTEMIN)
+                    > zds.d_maxWindowSize
+                {
+                    return ERROR(ErrorCode::FrameParameterWindowTooLarge);
                 }
 
                 // Select only after a complete ordinary frame header is

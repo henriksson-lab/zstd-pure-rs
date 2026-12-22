@@ -1,8 +1,7 @@
-/* Upstream reads uninitialized heap in a few places (see "uninitialized" in
- * docs/PARITY_STATUS.md), so its output can depend on what earlier frees left
- * in the heap; in a multi-threaded harness run that is not reproducible.
- * With zstd_parity_zero_alloc set, upstream's allocations are zeroed, which
- * is the state the Rust port reproduces. Off by default (benchmarks). */
+/* With zstd_parity_zero_alloc set, upstream's allocations are zeroed. Upstream
+ * read uninitialized heap in ZSTD_rescaleFreqs before S86, which made its
+ * output depend on what earlier frees left in the heap; capiseq zeroed it then.
+ * Off by default; capiseq sets it with CAPISEQ_ZERO_HEAP=1. */
 #include <stdlib.h>
 
 int zstd_parity_zero_alloc = 0;

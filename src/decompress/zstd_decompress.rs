@@ -5085,7 +5085,7 @@ mod tests {
         assert_eq!(rc, 0);
         begin_with_ref(&mut full);
         assert_eq!(full.dictID, 0x1020_3040);
-        assert_eq!(full.stream_dict, dict);
+        assert_eq!(full.stream_dict, content); // S88: header excluded
         assert_eq!(full.litEntropy, 1);
         assert_eq!(full.fseEntropy, 1);
         assert_eq!(full.ddict_rep, [8, 7, 1]);
@@ -5393,7 +5393,7 @@ mod tests {
 
         let mut dctx = ZSTD_DCtx::new();
         crate::decompress::zstd_ddict::ZSTD_copyDDictParameters(&mut dctx, ddict);
-        assert_eq!(dctx.stream_dict, dict);
+        assert_eq!(dctx.stream_dict, content); // S88: header excluded
         assert_eq!(dctx.dictID, 0x1357_2468);
         assert_eq!(dctx.litEntropy, 1);
         assert_eq!(dctx.fseEntropy, 1);
@@ -6157,7 +6157,10 @@ pub fn ZSTD_decompressFrame(
 }
 
 /// Port of `ZSTD_decompressDCtx` (`zstd_decompress.c`), with the upstream
-/// `(dctx, dst, src)` signature.
+/// `(dctx, dst, src)` signature. Compatible with sticky parameters.
+/// The streaming session of `dctx` is reset first, as with
+/// `ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only)`. See
+/// `ZSTD_DCtx_refPrefix` for the effect on a referenced prefix.
 pub fn ZSTD_decompressDCtx(
     dctx: &mut crate::decompress::zstd_decompress_block::ZSTD_DCtx,
     dst: &mut [u8],
@@ -6181,6 +6184,9 @@ pub(crate) fn ZSTD_decompressDCtx_withState(
     dst: &mut [u8],
     src: &[u8],
 ) -> usize {
+    // Reset first: this may discard a prefix abandoned by an unfinished
+    // stream, which must happen before the dictionary is resolved.
+    ZSTD_DCtx_resetSession(dctx);
     if dctx.refMultipleDDicts
         == crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refMultipleDDicts
         && dctx.ddictSet.is_some()
@@ -6222,13 +6228,15 @@ pub fn ZSTD_decompress(dst: &mut [u8], src: &[u8]) -> usize {
 /// contributes its entropy tables, repeat offsets and the content after
 /// its header; any other buffer is raw content). The context's own
 /// dictionary (`ZSTD_DCtx_loadDictionary` & co.) is neither used nor
-/// changed.
+/// changed. The streaming session of `dctx` is reset first, as with
+/// `ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only)`.
 pub fn ZSTD_decompress_usingDict(
     dctx: &mut ZSTD_DCtx,
     dst: &mut [u8],
     src: &[u8],
     dict: &[u8],
 ) -> usize {
+    ZSTD_DCtx_resetSession(dctx);
     let mut rep = crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default();
     let mut xxh = crate::common::xxhash::XXH64_state_t::default();
     ZSTD_decompressMultiFrame_internal(dctx, &mut rep, &mut xxh, dst, src, dict, None, false)
@@ -6766,7 +6774,18 @@ fn dctx_is_in_init_stage(dctx: &ZSTD_DCtx) -> bool {
     dctx.streamStage == ZSTD_dStreamStage::zdss_init
 }
 
+/// Port of `ZSTD_DCtx_resetSession`: abandon any active or failed
+/// streaming session. This is the implementation of
+/// `ZSTD_reset_session_only`. Single-shot entry points call it first, so
+/// that a DCtx left mid-stream (or in an undefined state after a
+/// streaming error) can be reused, and so that it is returned to a clean
+/// streaming state afterwards.
 fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
+    // A prefix is only used once: if a frame was started, it is abandoned
+    // now, so the prefix must not leak into the next frame.
+    if !dctx_is_in_init_stage(dctx) && dctx.dictUses == ZSTD_dictUses_e::ZSTD_use_once {
+        ZSTD_clearDict(dctx);
+    }
     dctx.streamStage = ZSTD_dStreamStage::zdss_init;
     dctx.noForwardProgress = 0;
     ZSTD_DCtx_resetFrameState(dctx);
@@ -6810,8 +6829,35 @@ pub fn ZSTD_DCtx_loadDictionary(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> usize {
 }
 
 /// Port of `ZSTD_DCtx_refPrefix` (`zstd_decompress.c:1735`): reference
-/// `prefix` as raw content for the next frame only (`ZSTD_use_once`).
-/// The DDict owns a copy of the bytes (GH #2).
+/// `prefix` (a single-usage dictionary, `ZSTD_use_once`) as raw content
+/// for decompression. The DDict owns a copy of the bytes (GH #2).
+///
+/// The prefix is **only used once**:
+/// - `ZSTD_decompressDCtx` uses it for exactly one call, including all
+///   frames in concatenated input. The call consumes the prefix even if
+///   the input is empty, contains only skippable frames, or produces an
+///   error.
+/// - `ZSTD_decompressStream` uses it until the first frame is completely
+///   decoded and flushed, as indicated by a return value of 0. This
+///   includes empty and skippable frames, even though they produce no
+///   output.
+///
+/// The explicit-dictionary functions `ZSTD_decompress_usingDict` and
+/// `ZSTD_decompress_usingDDict` use their dictionary argument instead and
+/// do not consume the prefix configured on the DCtx.
+///
+/// `ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only)` preserves an unused
+/// prefix if streaming decompression has not started. Once streaming has
+/// started, even with an incomplete header, a session-only reset abandons
+/// the frame and discards the prefix. Errors returned before streaming
+/// starts may leave an unused prefix installed. To unconditionally
+/// discard it, use `ZSTD_reset_session_and_parameters`, or
+/// `ZSTD_reset_parameters` when no frame is active (the latter fails with
+/// `ZSTD_error_stage_wrong` during decompression). Referencing any prefix
+/// (including an empty one) invalidates any previously set prefix or
+/// dictionary, including the multiple-DDict reference table; successfully
+/// loading or referencing another dictionary, or calling
+/// `ZSTD_initDStream`, also discards the prefix.
 pub fn ZSTD_DCtx_refPrefix(dctx: &mut ZSTD_DCtx, prefix: &[u8]) -> usize {
     ZSTD_DCtx_refPrefix_advanced(
         dctx,
@@ -6821,6 +6867,9 @@ pub fn ZSTD_DCtx_refPrefix(dctx: &mut ZSTD_DCtx, prefix: &[u8]) -> usize {
 }
 
 /// Port of `ZSTD_DCtx_refPrefix_advanced` (`zstd_decompress.c:1727`).
+/// Same as `ZSTD_DCtx_refPrefix`, but `dictContentType` controls how the
+/// prefix content is interpreted. The prefix has the same single-use
+/// lifetime and reset behavior described by `ZSTD_DCtx_refPrefix`.
 pub fn ZSTD_DCtx_refPrefix_advanced(
     dctx: &mut ZSTD_DCtx,
     prefix: &[u8],
@@ -7123,10 +7172,14 @@ pub fn ZSTD_DCtx_getParameter(dctx: &ZSTD_DCtx, param: ZSTD_dParameter, value: &
     0
 }
 
-/// Port of `ZSTD_DCtx_reset`. Matches upstream's three modes: clear
-/// per-frame streaming state on `session_only`, restore default
-/// parameters + drop the configured dict on `parameters`, do both
-/// on `session_and_parameters`.
+/// Port of `ZSTD_DCtx_reset`: return a DCtx to clean state. Session and
+/// parameters can be reset jointly or separately. `ZSTD_reset_parameters`
+/// can only be used when no frame is being decompressed; otherwise it
+/// returns `ZSTD_error_stage_wrong` without resetting the parameters.
+/// `ZSTD_reset_session_and_parameters` also abandons any active frame. A
+/// successful parameter reset discards any referenced prefix or
+/// dictionary. See `ZSTD_DCtx_refPrefix` for the effect of a session-only
+/// reset on a prefix.
 pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usize {
     let clear_session = matches!(
         reset,
@@ -7138,22 +7191,15 @@ pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usi
         ZSTD_DResetDirective::ZSTD_reset_parameters
             | ZSTD_DResetDirective::ZSTD_reset_session_and_parameters,
     );
-    // Upstream (zstd_decompress.c:1958) gates a pure params-reset on
-    // `streamStage == zdss_init`. The combined variant clears session
-    // first, so the gate only fires for `reset_parameters` alone.
-    if clear_params && !clear_session && !dctx_is_in_init_stage(dctx) {
-        return ERROR(ErrorCode::StageWrong);
-    }
-    // A prefix is only used once: if a frame was started, it is abandoned
-    // now, so the prefix must not leak into the next frame. (Upstream does
-    // this at the start of its session reset, which comes first there.)
-    if clear_session
-        && !dctx_is_in_init_stage(dctx)
-        && dctx.dictUses == ZSTD_dictUses_e::ZSTD_use_once
-    {
-        ZSTD_clearDict(dctx);
+    if clear_session {
+        ZSTD_DCtx_resetSession(dctx);
     }
     if clear_params {
+        // The combined variant cleared the session first, so the gate
+        // only fires for `reset_parameters` alone.
+        if !dctx_is_in_init_stage(dctx) {
+            return ERROR(ErrorCode::StageWrong);
+        }
         // Upstream (zstd_decompress.c:1958) routes through
         // `ZSTD_clearDict` + `ZSTD_DCtx_resetParameters` so every
         // dict- and parameter-related slot is wiped uniformly. We
@@ -7163,10 +7209,6 @@ pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usi
         ZSTD_clearDict(dctx);
         ZSTD_clearDDictSet(dctx);
         ZSTD_DCtx_resetParameters(dctx);
-    }
-    if clear_session {
-        // The bufferless input hint must use the format of the new session.
-        ZSTD_DCtx_resetSession(dctx);
     }
     0
 }
@@ -7501,13 +7543,16 @@ pub fn ZSTD_getDictID_fromFrame(src: &[u8]) -> u32 {
 /// Port of `ZSTD_decompress_usingDDict`. Decompresses `src` using a
 /// pre-digested decompression dictionary: every frame starts from
 /// `ZSTD_decompressBegin_usingDDict(dctx, ddict)`. The context's own
-/// dictionary is neither used nor changed.
+/// dictionary is neither used nor changed. The streaming session of
+/// `dctx` is reset first, as with
+/// `ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only)`.
 pub fn ZSTD_decompress_usingDDict(
     dctx: &mut ZSTD_DCtx,
     dst: &mut [u8],
     src: &[u8],
     ddict: &crate::decompress::zstd_ddict::ZSTD_DDict,
 ) -> usize {
+    ZSTD_DCtx_resetSession(dctx);
     let mut rep = crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep::default();
     let mut xxh = crate::common::xxhash::XXH64_state_t::default();
     ZSTD_decompressMultiFrame_internal(dctx, &mut rep, &mut xxh, dst, src, &[], Some(ddict), false)
@@ -7908,8 +7953,14 @@ pub fn ZSTD_findDecompressedSize(src: &[u8]) -> u64 {
 /// state (input/output buffers + drain cursor) and clears any
 /// configured dictionary reference.
 pub fn ZSTD_initDStream(zds: &mut ZSTD_DCtx) -> usize {
-    ZSTD_DCtx_resetSession(zds);
-    ZSTD_clearDict(zds);
+    let rc = ZSTD_DCtx_reset(zds, ZSTD_DResetDirective::ZSTD_reset_session_only);
+    if crate::common::error::ERR_isError(rc) {
+        return rc;
+    }
+    let rc = ZSTD_DCtx_refDDict_internal(zds, None);
+    if crate::common::error::ERR_isError(rc) {
+        return rc;
+    }
     // Upstream (zstd_decompress.c:1755) returns
     // `ZSTD_startingInputLength(dctx->format)`. Same contract as
     // `ZSTD_resetDStream` — callers use the hint to size the first
@@ -8929,7 +8980,10 @@ pub fn ZSTD_nextSrcSizeToDecompress(dctx: &ZSTD_DCtx) -> usize {
 /// buffers) but preserves the configured dict for subsequent frames.
 /// Returns a hint for the suggested next input size.
 pub fn ZSTD_resetDStream(zds: &mut ZSTD_DCtx) -> usize {
-    ZSTD_DCtx_resetSession(zds);
+    let rc = ZSTD_DCtx_reset(zds, ZSTD_DResetDirective::ZSTD_reset_session_only);
+    if crate::common::error::ERR_isError(rc) {
+        return rc;
+    }
     // Upstream (zstd_decompress.c:1772) returns
     // `ZSTD_startingInputLength(dctx->format)` — the number of bytes
     // needed to query the next frame header. Magicless-mode (`ZSTD_f_zstd1_magicless`)
@@ -9069,6 +9123,14 @@ fn ZSTD_decompressContinue_skipFrame(dctx: &mut ZSTD_DCtx, srcSize: usize) -> us
 
 /// Port of `ZSTD_decompressStream` (`zstd_decompress.c`), with
 /// `ZSTD_inBuffer`/`ZSTD_outBuffer` unpacked into slices plus positions.
+///
+/// After an error the session must be reset before it is reused, either
+/// explicitly (`ZSTD_DCtx_reset(zds, ZSTD_reset_session_only)`) or by an
+/// operation starting a new decompression job (`ZSTD_initDStream`,
+/// `ZSTD_decompressDCtx`, `ZSTD_decompress_usingDict`,
+/// `ZSTD_decompress_usingDDict`). The single-shot functions also leave the
+/// session clean: streaming can start a new frame afterwards without an
+/// explicit reset.
 ///
 /// Rust divergence: no legacy-format support.
 pub fn ZSTD_decompressStream(

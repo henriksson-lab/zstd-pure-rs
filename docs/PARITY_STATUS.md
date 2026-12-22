@@ -95,8 +95,8 @@ where upstream would keep referencing caller memory after a call:
 - a CDict keeps its dictionary twice (`dictContent` and its match state's
   window memory);
 - decoder: a DDict digests its entropy tables once, as upstream, and each
-  frame copies them and the dictionary content into the context
-  (`ZSTD_copyDDictParameters`, where upstream points at the DDict). The
+  frame copies them and the dictionary content after the header into the
+  context (`ZSTD_copyDDictParameters`, where upstream points at the DDict). The
   context references its dictionary through a shared DDict handle
   (`ZSTD_DCtx_loadDictionary` / `refPrefix` create one, `refDDict` shares
   the caller's), so every frame starts from `ZSTD_decompressBegin` state
@@ -167,9 +167,11 @@ memory, the copies make Rust's output differ (it stays decodable):
     (`ParameterOutOfBound`);
   - on 32-bit targets, CCtx and LDM table size estimates whose sum
     overflows `size_t` (upstream wraps; `MemoryAllocation`);
-  - on 32-bit targets, external sequences whose length sums overflow
-    `size_t` (`ExternalSequencesInvalid`; upstream wraps and can then read
-    past the source);
+  - on 32-bit targets, `ZSTD_compressSequencesAndLiterals` sequences whose
+    length sums overflow `size_t` (`ZSTD_get1BlockSummary`;
+    `ExternalSequencesInvalid`; upstream wraps and can then read past the
+    source). `ZSTD_compressSequences` sums in 64 bits upstream too since
+    S87;
   - bufferless decoding calls after a failed block, and bufferless calls
     mixed into a stream in progress (`SrcSizeWrong` / `StageWrong`);
   - a bufferless frame-header chunk longer than the header of the
@@ -235,10 +237,12 @@ memory, the copies make Rust's output differ (it stays decodable):
   progress); there Rust's frames
   can differ from upstream's (they stay valid; `tools/parity` `mtfuzz`
   checks such cases only for validity).
-- `ZSTD_decompressBegin` (so also a one-shot or bufferless call) drops the
-  output a stream in progress still holds (upstream's `outBuff` is separate
-  from the bufferless history); such a stream then fails with `StageWrong`
-  or `SrcSizeWrong` instead of resuming from stale state.
+- `ZSTD_decompressBegin` (so also a bufferless or block-level call) drops
+  the output a stream in progress still holds (upstream's `outBuff` is
+  separate from the bufferless history); such a stream then fails with
+  `StageWrong` or `SrcSizeWrong` instead of resuming from stale state.
+  One-shot calls abandon the stream in upstream too (they reset the
+  streaming session first, since S82).
 - `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
   (upstream relies on the noise guard band and reads past it when the
   samples repeat that noise).
@@ -256,8 +260,9 @@ memory, the copies make Rust's output differ (it stays decodable):
   - Found by `zstd-parity dapiseq` in misuse mode (`DAPISEQ_MISUSE=1`):
     `ZSTD_decompressStream` resumed without a reset after a call that runs
     `ZSTD_decompressBegin` on the same context (bufferless
-    `ZSTD_decompressBegin*` / `ZSTD_decompressContinue`, block-level, or
-    one-shot), while the stream was in the middle of a skippable frame.
+    `ZSTD_decompressBegin*` / `ZSTD_decompressContinue` or block-level; a
+    one-shot call resets the stream first since S82), while the stream was
+    in the middle of a skippable frame.
     Loading a skippable frame counts the skipped bytes in `zds->inPos`
     without copying them, so `inPos` can exceed `inBuffSize` (4 bytes when
     no ordinary frame was streamed before). `ZSTD_decompressBegin` sets
@@ -271,19 +276,6 @@ memory, the copies make Rust's output differ (it stays decodable):
     Rust drops the stream's state on `ZSTD_decompressBegin` (see above) and
     returns an error. dapiseq skips that C call (soft class `UpstreamUb`,
     the sequence ends; see tools/parity/README.md).
-- Upstream reads uninitialized memory when an accepted dictionary's
-  match-length (or literal-length / offset) table does not cover every
-  symbol and the optimal parser seeds its prices from the dictionary
-  (`ZSTD_rescaleFreqs` reads `symbolTT` past the table's
-  `maxSymbolValue`; found with a corrupted trained dictionary and
-  MemorySanitizer). Upstream's output then depends on heap contents; Rust's
-  matches upstream with zeroed memory. `zstd-parity capiseq` hits this
-  through its damaged dictionary (scenario dictionary 5) in a CDict used
-  with btopt..btultra2 (e.g. seeds 906156, 909617, 915854: a size
-  mismatch that showed up only in multi-threaded runs, where the C CDict's
-  workspace reused freed heap). capiseq therefore zeroes upstream's
-  allocations; `CAPISEQ_DIRTY_HEAP=1 MALLOC_PERTURB_=170 zstd-parity
-  capiseq one <seed>` shows the divergence.
 
 ## Block-level decoding
 

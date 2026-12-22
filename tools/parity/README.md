@@ -140,11 +140,13 @@ by the generator or executor (see the comments in `src/capiseq.rs`).
 `CAPISEQ_TRACE=1` prints seed start/end on stderr (to find the seed that
 crashed upstream).
 
-Upstream's optimal parser reads uninitialized CDict memory with a damaged
-dictionary (see `docs/PARITY_STATUS.md`), so its output would depend on
-earlier heap use. capiseq makes upstream's `ZSTD_malloc` zero its memory
-(`csrc/parity_alloc.c`, the state Rust reproduces); `CAPISEQ_DIRTY_HEAP=1`
-keeps plain `malloc` (with e.g. `MALLOC_PERTURB_=170` to expose it).
+Before upstream S86 its optimal parser read uninitialized CDict memory with
+a damaged dictionary, so capiseq made upstream's `ZSTD_malloc` zero its
+memory. Since S86 (W9) upstream's output no longer depends on heap
+contents there (`capiseq 970000 500 4` and the seeds that showed it,
+906156, 909617 and 915854, match with `MALLOC_PERTURB_=170`), so upstream
+uses plain `malloc` again. `CAPISEQ_ZERO_HEAP=1` zeroes its allocations
+(`csrc/parity_alloc.c`), to tell a heap dependence from a port bug.
 
 
 ## dapiseq
@@ -176,10 +178,12 @@ reported as soft `Window` and ends the sequence.
 ```
 
 `DAPISEQ_MISUSE=1` also keeps using a stream after an error or after a
-one-shot / bufferless call without a reset, and counts only Rust panics.
-Upstream's state is undefined there. One case corrupts upstream's heap: a
-stream stopped inside a skippable frame, then `ZSTD_decompressBegin` (from
-a bufferless, block-level or one-shot call), then more streaming input;
+bufferless call without a reset, and counts only Rust panics. (One-shot
+calls reset the streaming session first since upstream S82, so the stream
+starts over after them in either mode.) Upstream's state is undefined
+there. One case corrupts upstream's heap: a stream stopped inside a
+skippable frame, then `ZSTD_decompressBegin` (from a bufferless or
+block-level call), then more streaming input;
 the stale `inPos` overflows the input buffer (`docs/PARITY_STATUS.md`,
 upstream memory errors on API misuse). Before each C `ZSTD_decompressStream`
 the harness checks for that state (`csrc/parity_dctx.c` reads the

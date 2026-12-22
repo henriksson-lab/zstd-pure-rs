@@ -340,3 +340,159 @@ fn S63_source_identity_is_verified_after_opening() {
     assert_eq!(out.stdout, b"same inode\n");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Upstream's `source-rm-parent-race.c` interposer (tests/cli-tests/common),
+/// adapted to the port: Rust opens with `open64`/`open` and closes with
+/// `close`, not `fopen`/`fclose`. When the descriptor of
+/// `$ZSTD_TEST_RM_RACE_TARGET` is closed, it renames the source's parent
+/// `$ZSTD_TEST_RM_RACE_PARENT` to `$ZSTD_TEST_RM_RACE_SAVED` and puts a
+/// symlink to `$ZSTD_TEST_RM_RACE_REPLACEMENT` in its place.
+const SOURCE_RM_PARENT_RACE_C: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef int (*open_fn)(const char*, int, ...);
+typedef int (*close_fn)(int);
+
+static int watched = -1;
+static int done = 0;
+
+static int openSource(const char* symbol, const char* path, int flags, mode_t mode)
+{
+    open_fn const realOpen = (open_fn)dlsym(RTLD_NEXT, symbol);
+    int fd;
+    if (realOpen == NULL) {
+        fputs("source-rm-parent-race: cannot find real open\n", stderr);
+        _exit(90);
+    }
+    fd = realOpen(path, flags, mode);
+    if (fd >= 0 && !done && watched < 0) {
+        const char* const target = getenv("ZSTD_TEST_RM_RACE_TARGET");
+        if (target != NULL && !strcmp(path, target) && (flags & O_ACCMODE) == O_RDONLY)
+            watched = fd;
+    }
+    return fd;
+}
+
+static mode_t openMode(int flags, va_list ap)
+{
+    return (flags & (O_CREAT | O_TMPFILE)) ? (mode_t)va_arg(ap, int) : 0;
+}
+
+int open(const char* path, int flags, ...)
+{
+    va_list ap; mode_t mode;
+    va_start(ap, flags); mode = openMode(flags, ap); va_end(ap);
+    return openSource("open", path, flags, mode);
+}
+
+int open64(const char* path, int flags, ...)
+{
+    va_list ap; mode_t mode;
+    va_start(ap, flags); mode = openMode(flags, ap); va_end(ap);
+    return openSource("open64", path, flags, mode);
+}
+
+int close(int fd)
+{
+    static close_fn realClose = NULL;
+    if (realClose == NULL)
+        realClose = (close_fn)dlsym(RTLD_NEXT, "close");
+    if (!done && watched >= 0 && fd == watched) {
+        const char* const parent = getenv("ZSTD_TEST_RM_RACE_PARENT");
+        const char* const saved = getenv("ZSTD_TEST_RM_RACE_SAVED");
+        const char* const replacement = getenv("ZSTD_TEST_RM_RACE_REPLACEMENT");
+        done = 1;
+        watched = -1;
+        if (parent == NULL || saved == NULL || replacement == NULL
+         || rename(parent, saved) != 0 || symlink(replacement, parent) != 0) {
+            perror("source-rm-parent-race");
+            _exit(91);
+        }
+        fputs("source-rm-parent-race: changed source parent\n", stderr);
+    }
+    return realClose(fd);
+}
+"#;
+
+/// S89 (upstream `41e64e53a`, cli-tests `file-handling/source-rm-parent-race.sh`):
+/// `--rm` removes the source only if its path still resolves to the file
+/// that was opened. Here the source's parent directory is swapped for a
+/// symlink to another directory when the source is closed; the file the
+/// path now names is left alone. Needs native Linux and `cc`, as upstream's
+/// test.
+#[test]
+#[allow(non_snake_case)]
+#[cfg(target_os = "linux")]
+fn S89_rm_removes_only_the_processed_source() {
+    let dir = temp_dir("source_rm_race");
+    fs::write(dir.join("source-rm-parent-race.c"), SOURCE_RM_PARENT_RACE_C).unwrap();
+    let built = Command::new("cc")
+        .args(["-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "source-rm-parent-race.c", "-ldl"])
+        .args(["-o", "source-rm-parent-race.so"])
+        .current_dir(&dir)
+        .status();
+    if !built.is_ok_and(|s| s.success()) {
+        eprintln!("S89: cannot build the interposer, skipped");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    for decompress in [false, true] {
+        for d in ["work", "protected", "held"] {
+            let p = dir.join(d);
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_dir_all(&p);
+        }
+        fs::create_dir(dir.join("work")).unwrap();
+        fs::create_dir(dir.join("protected")).unwrap();
+        let input = b"attacker content\n";
+        let (args, victim): (&[&str], Vec<u8>) = if decompress {
+            let frame = run(&["-q", "-c"], &dir, input).stdout;
+            fs::write(dir.join("protected/victim"), &frame).unwrap();
+            (&["-q", "-d", "-f", "--rm", "-o", "out", "work/victim"], frame)
+        } else {
+            fs::write(dir.join("protected/victim"), b"protected content\n").unwrap();
+            (&["-q", "-f", "--rm", "-o", "out.zst", "work/victim"], input.to_vec())
+        };
+        let sentinel = fs::read(dir.join("protected/victim")).unwrap();
+        fs::write(dir.join("work/victim"), &victim).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zstd"))
+            .args(args)
+            .current_dir(&dir)
+            .env("LD_PRELOAD", dir.join("source-rm-parent-race.so"))
+            .env("ZSTD_TEST_RM_RACE_TARGET", "work/victim")
+            .env("ZSTD_TEST_RM_RACE_PARENT", "work")
+            .env("ZSTD_TEST_RM_RACE_SAVED", "held")
+            .env("ZSTD_TEST_RM_RACE_REPLACEMENT", dir.join("protected"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let what = if decompress { "decompress" } else { "compress" };
+        assert!(stderr.lines().any(|l| l == "source-rm-parent-race: changed source parent"), "{what}: {stderr}");
+        assert!(
+            stderr.lines().any(|l| l == "zstd: work/victim changed while processing -- ignored for removal"),
+            "{what}: {stderr}"
+        );
+        assert_ok(&out, what);
+        assert!(fs::symlink_metadata(dir.join("work")).unwrap().file_type().is_symlink());
+        // The old code deleted the protected file here.
+        assert_eq!(fs::read(dir.join("protected/victim")).unwrap(), sentinel, "{what}");
+        // The processed content was the original input, not the protected file.
+        assert_eq!(fs::read(dir.join("held/victim")).unwrap(), victim, "{what}");
+        if decompress {
+            assert_eq!(fs::read(dir.join("out")).unwrap(), input);
+        } else {
+            let out = run(&["-dcq", "out.zst"], &dir, b"");
+            assert_ok(&out, "verify");
+            assert_eq!(out.stdout, input);
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

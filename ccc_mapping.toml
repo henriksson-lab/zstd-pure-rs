@@ -1241,6 +1241,11 @@ other = "ZSTD_DCtx_reset"
 other_path = "zstd/lib/decompress/zstd_decompress.c"
 
 [[entries]]
+rust  = "ZSTD_DCtx_resetSession"
+other = "ZSTD_DCtx_resetSession"
+other_path = "zstd/lib/decompress/zstd_decompress.c"
+
+[[entries]]
 rust  = "ZSTD_DCtx_setFormat"
 other = "ZSTD_DCtx_setFormat"
 other_path = "zstd/lib/decompress/zstd_decompress.c"
@@ -1994,6 +1999,11 @@ other_path = "zstd/lib/decompress/zstd_decompress.c"
 rust  = "ZSTD_flushStream"
 other = "ZSTD_flushStream"
 other_path = "zstd/lib/compress/zstd_compress.c"
+
+[[entries]]
+rust  = "ZSTD_freqFromBitCost"
+other = "ZSTD_freqFromBitCost"
+other_path = "zstd/lib/compress/zstd_opt.c"
 
 [[entries]]
 rust  = "ZSTD_fracWeight"

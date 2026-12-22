@@ -5155,10 +5155,12 @@ pub fn ZSTD_loadCEntropy(
     if ERR_isError(mlHeaderSize) || mlLog > MLFSELog {
         return ERROR(ErrorCode::DictionaryCorrupted);
     }
+    // The optimal parser reads every symbol's cost, including absent ones.
+    // FSE_readNCount() zero-fills the omitted normalized counts.
     let rc = FSE_buildCTable_wksp(
         &mut entropy.fse.matchlengthCTable,
         &mlNCount,
-        mlMaxValue,
+        MaxML,
         mlLog,
         &mut workspace,
     );
@@ -5181,10 +5183,11 @@ pub fn ZSTD_loadCEntropy(
     if ERR_isError(llHeaderSize) || llLog > LLFSELog {
         return ERROR(ErrorCode::DictionaryCorrupted);
     }
+    // As above, initialize costs for the full symbol range.
     let rc = FSE_buildCTable_wksp(
         &mut entropy.fse.litlengthCTable,
         &llNCount,
-        llMaxValue,
+        MaxLL,
         llLog,
         &mut workspace,
     );
@@ -6575,8 +6578,8 @@ pub struct ZSTD_SequencePosition {
     pub idx: u32,
     /// Byte position within sequence `idx` — nonzero when a sequence
     /// straddles a block boundary and was partly consumed by the
-    /// previous block.
-    pub posInSequence: u32,
+    /// previous block. The sum of its lengths may exceed `u32`.
+    pub posInSequence: u64,
     /// Running count of source bytes consumed by sequences so far.
     pub posInSrc: usize,
 }
@@ -6593,18 +6596,16 @@ pub fn blockSize_explicitDelimiter(
 ) -> usize {
     use crate::common::error::{ErrorCode, ERROR};
     let mut spos = seqPos.idx as usize;
-    let mut blockSize: usize = 0;
+    let mut blockSize: u64 = 0;
     let mut end = false;
     while spos < inSeqs.len() {
         let seq = inSeqs[spos];
         end = seq.offset == 0;
-        let Some(size) = blockSize
-            .checked_add(seq.litLength as usize)
-            .and_then(|size| size.checked_add(seq.matchLength as usize))
-        else {
+        blockSize += u64::from(seq.litLength) + u64::from(seq.matchLength);
+        // sequences incorrectly define a too large block
+        if blockSize > ZSTD_BLOCKSIZE_MAX as u64 {
             return ERROR(ErrorCode::ExternalSequencesInvalid);
-        };
-        blockSize = size;
+        }
         if end {
             if seq.matchLength != 0 {
                 return ERROR(ErrorCode::ExternalSequencesInvalid);
@@ -6616,7 +6617,7 @@ pub fn blockSize_explicitDelimiter(
     if !end {
         return ERROR(ErrorCode::ExternalSequencesInvalid);
     }
-    blockSize
+    blockSize as usize
 }
 
 /// Port of `determine_blockSize` (`zstd_compress.c:6942`). Dispatches
@@ -9737,7 +9738,7 @@ fn ZSTD_transferSequences_noDelim(
 
     let mut idx = seqPos.idx as usize;
     let mut startPosInSequence = seqPos.posInSequence;
-    let mut endPosInSequence = seqPos.posInSequence.wrapping_add(blockSize as u32);
+    let mut endPosInSequence = seqPos.posInSequence + blockSize as u64;
     let mut ip = 0usize;
     let mut iend = blockSize;
     let mut updatedRepcodes = Repcodes_t { rep: cctx.prev_rep };
@@ -9759,55 +9760,53 @@ fn ZSTD_transferSequences_noDelim(
         let currSeq = inSeqs[idx];
         let mut litLength = currSeq.litLength;
         let mut matchLength = currSeq.matchLength;
+        let sequenceLength = u64::from(litLength) + u64::from(matchLength);
         let rawOffset = currSeq.offset;
 
-        if endPosInSequence >= currSeq.litLength.wrapping_add(currSeq.matchLength) {
-            if startPosInSequence >= litLength {
-                startPosInSequence = startPosInSequence.wrapping_sub(litLength);
+        if endPosInSequence >= sequenceLength {
+            if startPosInSequence >= u64::from(litLength) {
+                startPosInSequence -= u64::from(litLength);
                 litLength = 0;
-                matchLength = matchLength.wrapping_sub(startPosInSequence);
+                matchLength = matchLength.wrapping_sub(startPosInSequence as u32);
             } else {
-                litLength = litLength.wrapping_sub(startPosInSequence);
+                litLength = litLength.wrapping_sub(startPosInSequence as u32);
             }
-            endPosInSequence =
-                endPosInSequence.wrapping_sub(currSeq.litLength.wrapping_add(currSeq.matchLength));
+            endPosInSequence -= sequenceLength;
             startPosInSequence = 0;
-        } else if endPosInSequence > litLength {
-            litLength = if startPosInSequence >= litLength {
+        } else if endPosInSequence > u64::from(litLength) {
+            litLength = if startPosInSequence >= u64::from(litLength) {
                 0
             } else {
-                litLength.wrapping_sub(startPosInSequence)
+                litLength.wrapping_sub(startPosInSequence as u32)
             };
-            let mut firstHalfMatchLength = endPosInSequence
-                .wrapping_sub(startPosInSequence)
-                .wrapping_sub(litLength);
+            let mut firstHalfMatchLength =
+                ((endPosInSequence - startPosInSequence) as u32).wrapping_sub(litLength);
             if matchLength as usize > blockSize
                 && firstHalfMatchLength >= cctx.appliedParams.cParams.minMatch
             {
-                let secondHalfMatchLength = currSeq
-                    .matchLength
-                    .wrapping_add(currSeq.litLength)
-                    .wrapping_sub(endPosInSequence);
+                let secondHalfMatchLength = (sequenceLength - endPosInSequence) as u32;
                 if secondHalfMatchLength < cctx.appliedParams.cParams.minMatch {
                     let adjust = cctx
                         .appliedParams
                         .cParams
                         .minMatch
                         .wrapping_sub(secondHalfMatchLength);
-                    endPosInSequence = endPosInSequence.wrapping_sub(adjust);
+                    endPosInSequence = endPosInSequence.wrapping_sub(u64::from(adjust));
                     bytesAdjustment = adjust;
                     firstHalfMatchLength = firstHalfMatchLength.wrapping_sub(adjust);
                 }
                 matchLength = firstHalfMatchLength;
                 finalMatchSplit = true;
             } else {
-                bytesAdjustment = endPosInSequence.wrapping_sub(currSeq.litLength);
-                endPosInSequence = currSeq.litLength;
+                bytesAdjustment = endPosInSequence.wrapping_sub(u64::from(currSeq.litLength)) as u32;
+                endPosInSequence = u64::from(currSeq.litLength);
                 break;
             }
         } else {
             break;
         }
+        // The sequence now fits in this block, so its lengths can be added in u32.
+        debug_assert!(u64::from(litLength) + u64::from(matchLength) <= blockSize as u64);
 
         if matchLength != 0 && rawOffset == 0 {
             return ERROR(ErrorCode::ExternalSequencesInvalid);

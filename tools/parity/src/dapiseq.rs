@@ -11,8 +11,10 @@
 //! DDicts, the bufferless history arena, the stable output buffer) alive and
 //! unmodified for the whole sequence, and avoids the call orders whose
 //! divergence is documented in `docs/PARITY_STATUS.md` (a stream resumed
-//! after a one-shot / bufferless call, bufferless calls after a session
-//! reset or a format switch without `ZSTD_decompressBegin`).
+//! after a bufferless call, bufferless calls after a session reset or a
+//! format switch without `ZSTD_decompressBegin`). One-shot calls on a
+//! context reset its streaming session first (upstream S82), so the
+//! stream starts over after them on both sides.
 //!
 //! `dapiseq [first_seed] [count] [threads]` runs sequences in parallel;
 //! `dapiseq -v <seed>` prints the call log of one sequence, `-min <seed>`
@@ -724,8 +726,9 @@ impl<'a> Pair<'a> {
     /// Whether running `op` on the C side is upstream memory corruption
     /// rather than a result to compare: a `ZSTD_decompressStream` whose
     /// stream was left loading a skippable frame and whose context then went
-    /// through `ZSTD_decompressBegin` (bufferless, block-level or one-shot
-    /// call) without a reset. Its stale `inPos` exceeds the input buffer and
+    /// through `ZSTD_decompressBegin` (bufferless or block-level call; a
+    /// one-shot call resets the stream first since upstream S82) without a
+    /// reset. Its stale `inPos` exceeds the input buffer and
     /// the bound check underflows (docs/PARITY_STATUS.md). Unreachable in
     /// valid usage. `DAPISEQ_C_UB=1` makes the C call anyway (to reproduce
     /// the overflow, e.g. under AddressSanitizer).
@@ -1530,8 +1533,16 @@ impl<'a> Driver<'a> {
                 self.note(format!("   one-shot input: {desc} (len {})", input.len()));
                 self.set_oin(input);
                 if kind != 0 {
-                    self.begin_side_effects(i);
-                    self.st[i].bl_live = false;
+                    // ZSTD_decompressDCtx / _usingDict / _usingDDict reset
+                    // the streaming session first (upstream S82), as
+                    // ZSTD_DCtx_reset(session_only) does, then run
+                    // ZSTD_decompressBegin per frame.
+                    let s = &mut self.st[i];
+                    s.stream_active = false;
+                    s.stream_touched = false;
+                    s.poisoned = false;
+                    s.sin_done = true;
+                    s.bl_live = false;
                 }
                 if self.run(Op::OneShot { i, kind, arg, cap }, corrupt).is_none() {
                     return false;
@@ -1562,9 +1573,9 @@ impl<'a> Driver<'a> {
 
     fn stream_burst(&mut self, i: usize) -> bool {
         if self.st[i].poisoned && !misuse() {
-            // documented: a stream does not resume after a one-shot /
-            // bufferless call on the same context; zstd.h: a stream must be
-            // reset after an error
+            // documented: a stream does not resume after a bufferless call
+            // on the same context; zstd.h: a stream must be reset after an
+            // error
             if self.run(Op::Reset { i, r: 1 }, false).is_none() {
                 return false;
             }
@@ -2085,9 +2096,9 @@ fn hex_head(v: &[u8]) -> String {
     v.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
 }
 
-/// `DAPISEQ_MISUSE=1`: also continue streams after errors and after one-shot
-/// / bufferless calls without a reset (upstream: undefined state); only
-/// Rust panics count then.
+/// `DAPISEQ_MISUSE=1`: also continue streams after errors and after
+/// bufferless calls without a reset (upstream: undefined state); only Rust
+/// panics count then.
 fn misuse() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var_os("DAPISEQ_MISUSE").is_some())

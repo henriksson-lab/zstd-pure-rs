@@ -881,6 +881,21 @@ pub fn ZSTD_fWeight(rawStat: u32) -> f64 {
     ZSTD_fracWeight(rawStat) as f64 / BITCOST_MULTIPLIER as f64
 }
 
+/// Port of `ZSTD_freqFromBitCost`. Dictionary tables can assign costs at
+/// or above the frequency scale: absent FSE symbols cost tableLog+1, and
+/// the Huffman reader accepts tables deeper than LitHufLog. Keep a minimum
+/// frequency of 1 without underflowing the shift. A zero cost also retains
+/// its historical minimum frequency.
+#[inline]
+fn ZSTD_freqFromBitCost(bitCost: u32, scaleLog: u32) -> u32 {
+    debug_assert!(scaleLog < 31);
+    if bitCost > 0 && bitCost < scaleLog {
+        1u32 << (scaleLog - bitCost)
+    } else {
+        1
+    }
+}
+
 /// Port of `ZSTD_rescaleFreqs`. Initializes the
 /// per-block frequency tables:
 ///   * First block (`litLengthSum == 0`):
@@ -921,15 +936,7 @@ pub fn ZSTD_rescaleFreqs(
                 for lit in 0..=MaxLit as usize {
                     let scaleLog = 11u32;
                     let bitCost = HUF_getNbBitsFromCTable(&symbolCosts.huf.CTable, lit as u32);
-                    // Upstream asserts `bitCost < scaleLog` in these loops, but
-                    // dictionary tables can reach it (FSE zero-frequency
-                    // symbols) or exceed it (12-bit Huffman codes); the shifts
-                    // and sums wrap as C's do on x86.
-                                        optPtr.litFreq[lit] = if bitCost != 0 {
-                        1u32.wrapping_shl(scaleLog.wrapping_sub(bitCost))
-                    } else {
-                        1
-                    };
+                    optPtr.litFreq[lit] = ZSTD_freqFromBitCost(bitCost, scaleLog);
                     optPtr.litSum = optPtr.litSum.wrapping_add(optPtr.litFreq[lit]);
                 }
             }
@@ -946,11 +953,7 @@ pub fn ZSTD_rescaleFreqs(
                 let scaleLog = 10u32;
                 let lltt = symbolTT_read(&symbolCosts.fse.litlengthCTable, llstate.stateLog, ll);
                 let bitCost = lltt.deltaNbBits.wrapping_add((1 << 16) - 1) >> 16;
-                optPtr.litLengthFreq[ll] = if bitCost != 0 {
-                    1u32.wrapping_shl(scaleLog.wrapping_sub(bitCost))
-                } else {
-                    1
-                };
+                optPtr.litLengthFreq[ll] = ZSTD_freqFromBitCost(bitCost, scaleLog);
                 optPtr.litLengthSum = optPtr.litLengthSum.wrapping_add(optPtr.litLengthFreq[ll]);
             }
 
@@ -966,11 +969,7 @@ pub fn ZSTD_rescaleFreqs(
                 let scaleLog = 10u32;
                 let mltt = symbolTT_read(&symbolCosts.fse.matchlengthCTable, mlstate.stateLog, ml);
                 let bitCost = mltt.deltaNbBits.wrapping_add((1 << 16) - 1) >> 16;
-                optPtr.matchLengthFreq[ml] = if bitCost != 0 {
-                    1u32.wrapping_shl(scaleLog.wrapping_sub(bitCost))
-                } else {
-                    1
-                };
+                optPtr.matchLengthFreq[ml] = ZSTD_freqFromBitCost(bitCost, scaleLog);
                 optPtr.matchLengthSum = optPtr.matchLengthSum.wrapping_add(optPtr.matchLengthFreq[ml]);
             }
 
@@ -986,11 +985,7 @@ pub fn ZSTD_rescaleFreqs(
                 let scaleLog = 10u32;
                 let oftt = symbolTT_read(&symbolCosts.fse.offcodeCTable, ofstate.stateLog, of);
                 let bitCost = oftt.deltaNbBits.wrapping_add((1 << 16) - 1) >> 16;
-                optPtr.offCodeFreq[of] = if bitCost != 0 {
-                    1u32.wrapping_shl(scaleLog.wrapping_sub(bitCost))
-                } else {
-                    1
-                };
+                optPtr.offCodeFreq[of] = ZSTD_freqFromBitCost(bitCost, scaleLog);
                 optPtr.offCodeSum = optPtr.offCodeSum.wrapping_add(optPtr.offCodeFreq[of]);
             }
         } else {

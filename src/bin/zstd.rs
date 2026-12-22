@@ -1170,6 +1170,19 @@ fn metadata_is_same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
     false
 }
 
+/// `UTIL_isSameFileStat` for two stats of the same path: dev/ino on unix.
+/// Windows' `stat_t` carries no file identity, so upstream compares the
+/// names there (`UTIL_isSameFileWin32(path, path)`), which always matches.
+#[cfg(unix)]
+fn stat_is_same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    metadata_is_same_file(left, right)
+}
+
+#[cfg(not(unix))]
+fn stat_is_same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    true
+}
+
 fn existing_files_are_same(left: &Path, right: &Path) -> io::Result<bool> {
     if path_is_stdout_mark(left) || path_is_stdout_mark(right) {
         return Ok(false);
@@ -1797,7 +1810,7 @@ impl Drop for OutFile {
             if let Some(tmp) = &self.tmp_path {
                 let _ = fs::remove_file(tmp);
             } else if self.in_place {
-                let _ = fio_remove_file(&self.final_path);
+                let _ = fio_remove_file(&self.final_path, None);
             }
         }
     }
@@ -2029,7 +2042,7 @@ fn open_src_file(
     // a different file or copy the old file's permissions to its output.
     // (`UTIL_isSameFileStat` compares names on Windows, so the check always
     // passes there.)
-    if cfg!(unix) && !metadata_is_same_file(&meta, &opened_meta) {
+    if !stat_is_same_file(&meta, &opened_meta) {
         displaylevel!(1, "zstd: {} changed while opening -- ignored\n", src.display());
         return None;
     }
@@ -2180,8 +2193,14 @@ fn open_dst_file(
     }))))
 }
 
-/// `FIO_removeFile`.
-fn fio_remove_file(path: &Path) -> io::Result<()> {
+/// `FIO_removeFile`: unlink `path`, even if it's read-only. When
+/// `expected` is given, only unlink if `path` still resolves to the file
+/// it describes (same device and inode, the source file that was opened
+/// and processed): if a parent directory was swapped in between, `path`
+/// now names a different file, which is left alone. `None` when there is
+/// no identity to bind to (destination artefacts). Ok on success or safe
+/// refusal.
+fn fio_remove_file(path: &Path, expected: Option<&fs::Metadata>) -> io::Result<()> {
     match fs::metadata(path) {
         Err(_) => {
             displaylevel!(2, "zstd: Failed to stat {} while trying to remove it\n", path.display());
@@ -2189,6 +2208,10 @@ fn fio_remove_file(path: &Path) -> io::Result<()> {
         }
         Ok(meta) if !meta.is_file() => {
             displaylevel!(2, "zstd: Refusing to remove non-regular file {}\n", path.display());
+            Ok(())
+        }
+        Ok(meta) if expected.is_some_and(|expected| !stat_is_same_file(&meta, expected)) => {
+            displaylevel!(1, "zstd: {} changed while processing -- ignored for removal\n", path.display());
             Ok(())
         }
         Ok(_) => fs::remove_file(path),
@@ -2513,6 +2536,8 @@ fn compress_src_file(
             (sizes, out.name())
         }
     };
+    // The source is closed before `--rm` removes it (upstream's `fclose`).
+    drop(input);
     let (read, written) = result;
     prefs.total_in += read;
     prefs.total_out += written;
@@ -2547,7 +2572,7 @@ fn compress_src_file(
         }
     }
     if prefs.remove_src && !is_stdin {
-        if let Err(err) = fio_remove_file(src) {
+        if let Err(err) = fio_remove_file(src, src_meta.as_ref()) {
             return Err(exm_throw(1, &format!("zstd: {}: {}", src.display(), strerror(&err))));
         }
     }
@@ -2917,8 +2942,10 @@ fn decompress_src_file(
             result
         }
     };
+    // The source is closed before `--rm` removes it (upstream's `fclose`).
+    drop(input);
     if prefs.remove_src && result == 0 && !is_stdin {
-        if let Err(err) = fio_remove_file(src) {
+        if let Err(err) = fio_remove_file(src, src_meta.as_ref()) {
             displaylevel!(1, "zstd: {}: {} \n", src.display(), strerror(&err));
             result = 1;
         }

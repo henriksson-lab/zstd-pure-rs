@@ -2547,3 +2547,555 @@ fn S80_targetCBlockSize_dst_capacity() {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// S82 (upstream `ae0791674`, fuzzer.c `test_sessionReset`): the prefix
+// lifetime and one-shot calls on a dirty streaming session. `FUZ_pfx`:
+// formatted dictionary "A" (its last 16 bytes are the raw content) and a
+// frame that decodes to "AAAAAAAA" only when dictionary A is available.
+// ---------------------------------------------------------------------
+
+struct Pfx {
+    dctx: Box<ZSTD_DCtx>,
+    dict: [u8; 44],
+    frame: Vec<u8>,
+    asFullDict: bool,
+}
+
+impl Pfx {
+    fn new(asFullDict: bool) -> Self {
+        Pfx {
+            dctx: ZSTD_createDCtx(),
+            dict: mdict_make_dict(1111, b'A'),
+            frame: mdict_make_frame(0, 0),
+            asFullDict,
+        }
+    }
+
+    fn reference(&mut self) {
+        let r = if self.asFullDict {
+            ZSTD_DCtx_refPrefix_advanced(&mut self.dctx, &self.dict, ZSTD_dictContentType_e::ZSTD_dct_fullDict)
+        } else {
+            ZSTD_DCtx_refPrefix(&mut self.dctx, &self.dict[28..])
+        };
+        assert_eq!(r, 0);
+    }
+
+    /// Is the prefix still referenced? Probes with `ZSTD_decompressDCtx`,
+    /// which consumes it.
+    fn is_set(&mut self) -> bool {
+        let mut out = [0u8; 8];
+        let r = ZSTD_decompressDCtx(&mut self.dctx, &mut out, &self.frame);
+        r == 8 && &out == b"AAAAAAAA"
+    }
+}
+
+/// Begin streaming a frame, but stop after `size` bytes of input.
+fn pfx_start_stream(dctx: &mut ZSTD_DCtx, src: &[u8], size: usize) {
+    let mut out = [0u8; 32];
+    let (mut op, mut ip) = (0, 0);
+    let r = ZSTD_decompressStream(dctx, &mut out, &mut op, &src[..size], &mut ip);
+    assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+    assert!(r != 0, "frame not finished");
+}
+
+/// `ZSTD_decompressDCtx` uses the prefix for exactly one call, whatever the
+/// input; the explicit-dictionary functions don't consume it.
+fn pfx_test_one_shot(mode: bool) {
+    let mut p = Pfx::new(mode);
+    let b = mdict_create_dict(0, b'B');
+    let rawB = [b'B'; 16];
+    let mut out = [0u8; 32];
+
+    // Every frame of a single call, including after a skippable frame, uses the prefix.
+    let mut input = mdict_make_skip(0);
+    input.extend_from_slice(&p.frame);
+    input.extend_from_slice(&p.frame);
+    p.reference();
+    let r = ZSTD_decompressDCtx(&mut p.dctx, &mut out, &input);
+    mdict_check_output(r, &out, "AAAAAAAAAAAAAAAA");
+    assert!(!p.is_set());
+
+    // Consumed even when there is no frame to decode, or the call fails.
+    for i in 0..3 {
+        let input = match i {
+            0 => Vec::new(),
+            1 => mdict_make_skip(0),
+            _ => vec![0xff; 8],
+        };
+        p.reference();
+        let r = ZSTD_decompressDCtx(&mut p.dctx, &mut out, &input);
+        assert_eq!(ZSTD_isError(r), i == 2);
+        assert!(!p.is_set());
+    }
+
+    // Explicit dictionaries take precedence and do not consume the prefix.
+    p.reference();
+    let r = ZSTD_decompress_usingDict(&mut p.dctx, &mut out, &p.frame, &rawB);
+    mdict_check_output(r, &out, "BBBBBBBB");
+    let r = ZSTD_decompress_usingDDict(&mut p.dctx, &mut out, &p.frame, &b);
+    mdict_check_output(r, &out, "BBBBBBBB");
+    assert!(p.is_set());
+}
+
+/// `ZSTD_decompressStream` uses the prefix until the first frame is complete.
+fn pfx_test_streaming(mode: bool) {
+    let skipEmpty: &[u8] = &[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+    let skipData: &[u8] = &[0x5f, 0x2a, 0x4d, 0x18, 5, 0, 0, 0, 1, 2, 3, 4, 5];
+    let emptyFrame: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0]; // no content
+    let mut p = Pfx::new(mode);
+    let mut out = [0u8; 32];
+
+    // Frames with and without a known size, which can be decoded in one pass.
+    for flags in [0, MDICT_KNOWN_SIZE] {
+        let frame = mdict_make_frame(0, flags);
+        for chunk in 1..=frame.len() {
+            p.reference();
+            let r = mdict_decompress_stream(&mut p.dctx, &mut out, &frame, chunk);
+            mdict_check_output(r, &out, "AAAAAAAA");
+            assert!(!p.is_set());
+        }
+    }
+
+    // Frames that produce no output also consume the prefix.
+    for src in [skipEmpty, skipData, emptyFrame] {
+        for chunk in 1..=src.len() {
+            p.reference();
+            assert_eq!(mdict_decompress_stream(&mut p.dctx, &mut out, src, chunk), 0);
+            assert!(!p.is_set());
+        }
+    }
+}
+
+/// Interaction with `ZSTD_DCtx_reset` and with one-shot calls after a
+/// stream is abandoned.
+fn pfx_test_reset(mode: bool) {
+    let mut p = Pfx::new(mode);
+    let b = mdict_create_dict(0, b'B');
+    let rawB = [b'B'; 16];
+    let mut out = [0u8; 32];
+
+    // A session reset keeps a prefix that streaming has not touched yet.
+    p.reference();
+    session_reset(&mut p.dctx);
+    assert!(p.is_set());
+
+    // Once streaming has started, even with an incomplete header,
+    // abandoning the frame discards the prefix.
+    for how in 0..5 {
+        for size in [1, p.frame.len() - 1] {
+            p.reference();
+            let frame = p.frame.clone();
+            pfx_start_stream(&mut p.dctx, &frame, size);
+            match how {
+                0 => session_reset(&mut p.dctx),
+                1 => assert_eq!(
+                    ZSTD_DCtx_reset(&mut p.dctx, ZSTD_DResetDirective::ZSTD_reset_session_and_parameters),
+                    0
+                ),
+                2 => {} // is_set() is itself a one-shot call
+                3 => {
+                    let r = ZSTD_decompress_usingDict(&mut p.dctx, &mut out, &frame, &rawB);
+                    mdict_check_output(r, &out, "BBBBBBBB");
+                }
+                _ => {
+                    let r = ZSTD_decompress_usingDDict(&mut p.dctx, &mut out, &frame, &b);
+                    mdict_check_output(r, &out, "BBBBBBBB");
+                }
+            }
+            assert!(!p.is_set(), "how {how} size {size}");
+        }
+    }
+
+    // Resetting the parameters discards the prefix when no frame is active ...
+    p.reference();
+    assert_eq!(ZSTD_DCtx_reset(&mut p.dctx, ZSTD_DResetDirective::ZSTD_reset_parameters), 0);
+    assert!(!p.is_set());
+
+    // ... and is rejected, with no effect, while a frame is being decompressed.
+    p.reference();
+    let frame = p.frame.clone();
+    pfx_start_stream(&mut p.dctx, &frame, 1);
+    mdict_check_error(
+        ZSTD_DCtx_reset(&mut p.dctx, ZSTD_DResetDirective::ZSTD_reset_parameters),
+        ErrorCode::StageWrong,
+    );
+    let r = mdict_decompress_stream(&mut p.dctx, &mut out, &frame[1..], frame.len());
+    mdict_check_output(r, &out, "AAAAAAAA");
+}
+
+/// Referencing any prefix or dictionary (including an empty one) replaces
+/// the prefix. Upstream's `ZSTD_DCtx_refDDict(dctx, NULL)` case has no
+/// public counterpart (the reference is a `&ZSTD_DDict`).
+fn pfx_test_replacement(mode: bool) {
+    let mut p = Pfx::new(mode);
+    let b = mdict_create_dict(0, b'B');
+    let rawB = [b'B'; 16];
+    let mut out = [0u8; 32];
+
+    // Replaced by something else: only the new dictionary is used.
+    for i in 0..3 {
+        p.reference();
+        let r = match i {
+            0 => ZSTD_DCtx_refPrefix(&mut p.dctx, &rawB),
+            1 => ZSTD_DCtx_loadDictionary(&mut p.dctx, &rawB),
+            _ => ZSTD_DCtx_refDDict(&mut p.dctx, &b),
+        };
+        assert_eq!(r, 0);
+        let r = ZSTD_decompressDCtx(&mut p.dctx, &mut out, &p.frame);
+        mdict_check_output(r, &out, "BBBBBBBB");
+    }
+
+    // Replaced by nothing.
+    for i in 0..3 {
+        p.reference();
+        let r = match i {
+            0 => ZSTD_DCtx_refPrefix(&mut p.dctx, &[]),
+            1 => ZSTD_DCtx_loadDictionary(&mut p.dctx, &[]),
+            _ => ZSTD_initDStream(&mut p.dctx),
+        };
+        assert!(!ZSTD_isError(r));
+        assert!(!p.is_set(), "case {i}");
+    }
+}
+
+/// One-shot functions reset the streaming session first: they work on a
+/// DCtx left in any dirty streaming state, and leave it clean for streaming.
+fn reset_test_dirty_stream(api: u32) {
+    let ddict = mdict_create_dict(1111, b'A');
+    let mut dctx = if api == 3 { mdict_create_context(Some(&ddict), None) } else { ZSTD_createDCtx() };
+    if api != 3 {
+        assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &ddict), 0);
+    }
+    let dict = mdict_make_dict(1111, b'A');
+    let frame = mdict_make_frame(1111, 0);
+    let mut bad = frame.clone();
+    let n = bad.len();
+    bad[n - 10] = 0x3f; // block header (last 10 bytes): reserved block type
+    let mut out = [0u8; 32];
+
+    for dirty in 0..3 {
+        // 0: incomplete frame header, 1: inside the block, 2: streaming error
+        let src: &[u8] = if dirty == 2 { &bad } else { &frame };
+        let size = match dirty {
+            0 => 3,
+            1 => frame.len() - 1,
+            _ => frame.len(),
+        };
+        let (mut op, mut ip) = (0, 0);
+        let r = ZSTD_decompressStream(&mut dctx, &mut out, &mut op, &src[..size], &mut ip);
+        assert_eq!(ZSTD_isError(r), dirty == 2, "api {api} dirty {dirty}");
+
+        let r = match api {
+            1 => ZSTD_decompress_usingDict(&mut dctx, &mut out, &frame, &dict),
+            2 => ZSTD_decompress_usingDDict(&mut dctx, &mut out, &frame, &ddict),
+            _ => ZSTD_decompressDCtx(&mut dctx, &mut out, &frame),
+        };
+        mdict_check_output(r, &out, "AAAAAAAA");
+
+        let r = mdict_decompress_stream(&mut dctx, &mut out, &frame, frame.len());
+        mdict_check_output(r, &out, "AAAAAAAA");
+    }
+}
+
+#[test]
+fn S82_prefix_lifetime_one_shot_calls() {
+    for mode in [false, true] {
+        pfx_test_one_shot(mode);
+    }
+}
+
+#[test]
+fn S82_prefix_lifetime_streaming() {
+    for mode in [false, true] {
+        pfx_test_streaming(mode);
+    }
+}
+
+#[test]
+fn S82_prefix_lifetime_reset_and_abandoned_streams() {
+    for mode in [false, true] {
+        pfx_test_reset(mode);
+    }
+}
+
+#[test]
+fn S82_prefix_lifetime_replacement() {
+    for mode in [false, true] {
+        pfx_test_replacement(mode);
+    }
+}
+
+#[test]
+fn S82_one_shot_decompression_resets_the_streaming_session() {
+    for api in 0..4 {
+        reset_test_dirty_stream(api);
+    }
+}
+
+/// `ZSTD_resetDStream` is a session reset (upstream routes it through
+/// `ZSTD_DCtx_reset`), so it also drops a prefix abandoned by a started
+/// stream; the port's version skipped that step before S82.
+#[test]
+fn S82_resetDStream_drops_an_abandoned_prefix() {
+    let mut p = Pfx::new(false);
+    p.reference();
+    let frame = p.frame.clone();
+    pfx_start_stream(&mut p.dctx, &frame, 1);
+    assert!(!ZSTD_isError(ZSTD_resetDStream(&mut p.dctx)));
+    let mut out = [0u8; 32];
+    // The prefix is gone, so streaming the frame now fails.
+    let r = mdict_decompress_stream(&mut p.dctx, &mut out, &frame, frame.len());
+    assert!(ZSTD_isError(r));
+}
+
+/// S86 (upstream `35f14d320`, fuzzer.c `test_optimalParserDictEntropy`):
+/// the optimal parser seeds its statistics from a dictionary with a skewed
+/// 12-bit Huffman table and FSE tables at the maximum table log with an
+/// absent symbol (offsets: symbols 0..=MaxOff; ML and LL: symbols 0..=2
+/// only). Upstream builds the dictionary with its entropy writers, which
+/// are crate-internal here, so the header bytes were generated by the same
+/// code against upstream C at S90 (`w9_check.c`). Upstream checks the round
+/// trip; the frames are also compared with upstream's (size, XXH64), with a
+/// second source that does not match the dictionary content.
+#[test]
+fn S86_optimal_parser_dictionary_entropy() {
+    const HEADER: &str = "37a430ec010000001d10c00a92a4d00133300333300333300333300333307d22fadf36b2\
+        650a331e10428888888888888888489224e9e47f0ce47f0c010000000200000003000000";
+    let mut dict: Vec<u8> =
+        (0..HEADER.len() / 2).map(|i| u8::from_str_radix(&HEADER[2 * i..2 * i + 2], 16).unwrap()).collect();
+    assert_eq!(dict.len(), 72);
+    dict.extend(0..=255u8);
+
+    let src: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+    let mut src2 = vec![0u8; 4096];
+    let mut x: u32 = 12345;
+    for i in 0..src2.len() {
+        x = x.wrapping_mul(1103515245).wrapping_add(12345);
+        src2[i] = if i >= 64 && (x >> 16) & 7 == 0 {
+            src2[i - 1 - ((x >> 20) & 31) as usize]
+        } else {
+            b'a' + ((x >> 16) % 20) as u8
+        };
+    }
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut dctx = ZSTD_createDCtx();
+    let cases = [(&src, (23usize, 0xc656fbe63a24cea8u64), false), (&src2, (2273, 0xb9df5383d93cf380), true)];
+    for (src, expected, reset) in cases {
+        let mut compressed = vec![0u8; ZSTD_compressBound(src.len())];
+        let mut decoded = vec![0u8; src.len()];
+        for strategy in [ZSTD_btopt, ZSTD_btultra, ZSTD_btultra2] {
+            if reset {
+                let r = ZSTD_CCtx_reset(&mut cctx, ZSTD_ResetDirective::ZSTD_reset_session_and_parameters);
+                assert_eq!(r, 0);
+            }
+            let r = ZSTD_CCtx_setParameter(&mut cctx, ZSTD_cParameter::ZSTD_c_strategy, strategy as i32);
+            assert!(!ZSTD_isError(r));
+            assert_eq!(ZSTD_CCtx_loadDictionary(&mut cctx, &dict), 0);
+            let cSize = ZSTD_compress2(&mut cctx, &mut compressed, src);
+            assert!(!ZSTD_isError(cSize), "{}", ZSTD_getErrorName(cSize));
+            assert_eq!((cSize, XXH64(&compressed[..cSize], 0)), expected, "strategy {strategy}");
+            let dSize = ZSTD_decompress_usingDict(&mut dctx, &mut decoded, &compressed[..cSize], &dict);
+            assert_eq!(dSize, src.len(), "{}", ZSTD_getErrorName(dSize));
+            assert!(decoded == *src);
+        }
+    }
+}
+
+/// S86, a case the upstream test does not distinguish: ML/LL tables at log
+/// 6 that list symbols 0..=2 only, as trained dictionaries usually do
+/// (`FSE_writeNCount` stops at the last nonzero count). The omitted symbols
+/// now cost tableLog+1 bits where the port read 0 (frequency 8, not 1), so
+/// the first block's prices change. Frames compared with upstream at S90
+/// (`w9_check.c`); this fails on the pre-S86 port.
+#[test]
+fn S86_omitted_ml_ll_symbols_are_priced() {
+    const HEADER: &str = "37a430ec030000001710d049920c07ffffffffffffffffffff27f8d636b2650a310684\
+        1022222222222222229224493ae18f01e18f01010000000200000003000000";
+    let mut dict: Vec<u8> =
+        (0..HEADER.len() / 2).map(|i| u8::from_str_radix(&HEADER[2 * i..2 * i + 2], 16).unwrap()).collect();
+    dict.extend((0..=255u8).rev());
+    assert_eq!(dict.len(), 322);
+    let mut src = vec![0u8; 4096];
+    let mut x: u32 = 777;
+    for i in 0..src.len() {
+        x = x.wrapping_mul(1103515245).wrapping_add(12345);
+        src[i] = if i >= 64 && (x >> 16) & 3 != 0 {
+            src[i - 1 - ((x >> 20) & 63) as usize]
+        } else {
+            b'a' + ((x >> 16) % 26) as u8
+        };
+    }
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut dctx = ZSTD_createDCtx();
+    let mut compressed = vec![0u8; ZSTD_compressBound(src.len())];
+    let mut decoded = vec![0u8; src.len()];
+    for (strategy, expected) in [
+        (ZSTD_btopt, (2172usize, 0x01246b0578ad62fau64)),
+        (ZSTD_btultra, (2168, 0x77815234c810e5f1)),
+        (ZSTD_btultra2, (2168, 0x77815234c810e5f1)),
+    ] {
+        for level in [16, 19, 22] {
+            let reset = ZSTD_ResetDirective::ZSTD_reset_session_and_parameters;
+            assert_eq!(ZSTD_CCtx_reset(&mut cctx, reset), 0);
+            for (p, v) in [
+                (ZSTD_cParameter::ZSTD_c_compressionLevel, level),
+                (ZSTD_cParameter::ZSTD_c_strategy, strategy as i32),
+            ] {
+                assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, p, v)));
+            }
+            assert_eq!(ZSTD_CCtx_loadDictionary(&mut cctx, &dict), 0);
+            let cSize = ZSTD_compress2(&mut cctx, &mut compressed, &src);
+            assert!(!ZSTD_isError(cSize), "{}", ZSTD_getErrorName(cSize));
+            assert_eq!((cSize, XXH64(&compressed[..cSize], 0)), expected, "strategy {strategy} level {level}");
+            let dSize = ZSTD_decompress_usingDict(&mut dctx, &mut decoded, &compressed[..cSize], &dict);
+            assert_eq!(dSize, src.len(), "{}", ZSTD_getErrorName(dSize));
+            assert!(decoded == src);
+        }
+    }
+}
+
+/// S87 (upstream `47dc19bfd`, zstreamtest.c "Sequence length overflow"): a
+/// sequence whose lengths sum past `u32` (offset 1, ll 0x80000000,
+/// ml 0x80000008) over a 16-byte source. With block delimiters the explicit
+/// block is too large (`externalSequences_invalid`); without, the block is
+/// split and emitted as literals (the port rejected it before). Frames
+/// compared with upstream at S90.
+#[test]
+fn S87_sequence_length_overflow() {
+    let sequences = [
+        ZSTD_Sequence { offset: 1, litLength: 0x8000_0000, matchLength: 0x8000_0008, rep: 0 },
+        ZSTD_Sequence { offset: 0, litLength: 0, matchLength: 0, rep: 0 },
+    ];
+    let src: Vec<u8> = (0..16u32).map(|i| (i * 37 + 1) as u8).collect();
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    let mut compressed = vec![0u8; ZSTD_compressBound(src.len()) + 64];
+    let mut decoded = [0u8; 16];
+    for validate in 0..=1 {
+        for delimiters in 0..=1 {
+            let reset = ZSTD_ResetDirective::ZSTD_reset_session_and_parameters;
+            assert_eq!(ZSTD_CCtx_reset(&mut cctx, reset), 0);
+            assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_c_validateSequences, validate)));
+            assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, ZSTD_c_blockDelimiters, delimiters)));
+            let n = if delimiters != 0 { 2 } else { 1 };
+            let cSize = ZSTD_compressSequences(&mut cctx, &mut compressed, &sequences[..n], &src);
+            if delimiters != 0 {
+                mdict_check_error(cSize, ErrorCode::ExternalSequencesInvalid);
+            } else {
+                assert!(!ZSTD_isError(cSize), "{}", ZSTD_getErrorName(cSize));
+                assert_eq!((cSize, XXH64(&compressed[..cSize], 0)), (25, 0xc988f3a1f2d48935));
+                assert_eq!(ZSTD_decompress(&mut decoded, &compressed[..cSize]), src.len());
+                assert!(decoded[..] == src[..]);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// S88 (upstream `56b0b168b`, fuzzer.c `test_decompressDDictHeader`): a
+// formatted DDict's header (magic, entropy tables, repeat offsets) is not
+// match history. Layout of `mdict_make_dict`: 28-byte header, then 16
+// bytes of content.
+// ---------------------------------------------------------------------
+
+const DH_HEADER: usize = 28;
+const DH_CONTENT: usize = 16;
+const DH_DICT: usize = DH_HEADER + DH_CONTENT;
+
+fn highbit32(v: u32) -> u32 {
+    31 - v.leading_zeros()
+}
+
+/// A frame whose only sequence is a four-byte match at `offset`.
+fn ddict_header_make_frame(dictID: u32, offset: u32) -> Vec<u8> {
+    let ofCode = highbit32(offset + 3); // ZSTD_REP_NUM
+    let mut f = ZSTD_MAGICNUMBER.to_le_bytes().to_vec();
+    f.extend_from_slice(&[0x83, 0x38]); // 4-byte dictID and size, 128 KiB window
+    f.extend_from_slice(&dictID.to_le_bytes());
+    f.extend_from_slice(&4u32.to_le_bytes());
+    let block = [
+        0, // no literals
+        1,
+        0x54, // one sequence, three RLE tables
+        0,
+        ofCode as u8,
+        1, // LL=0, ML=4
+        ((1u32 << ofCode) | (offset + 3 - (1u32 << ofCode))) as u8,
+    ];
+    let header = ((block.len() as u32) << 3) | (2 << 1) | 1; // last compressed block
+    f.extend_from_slice(&header.to_le_bytes()[..3]);
+    f.extend_from_slice(&block);
+    f
+}
+
+/// Matches into the header must be rejected; all others must decode.
+#[track_caller]
+fn ddict_header_check(r: usize, out: &[u8], dict: &[u8], offset: usize, raw: bool) {
+    if !raw && offset > DH_CONTENT {
+        mdict_check_error(r, ErrorCode::CorruptionDetected);
+    } else {
+        assert_eq!(r, 4, "{}", ZSTD_getErrorName(r));
+        assert_eq!(&out[..4], &dict[DH_DICT - offset..DH_DICT - offset + 4]);
+    }
+}
+
+fn ddict_header_test_offset(dctx: &mut ZSTD_DCtx, ddict: &ZSTD_DDict, dict: &[u8], offset: u32, raw: bool) {
+    let ty = if raw {
+        ZSTD_dictContentType_e::ZSTD_dct_rawContent
+    } else {
+        ZSTD_dictContentType_e::ZSTD_dct_fullDict
+    };
+    let frame = ddict_header_make_frame(ZSTD_getDictID_fromDDict(ddict), offset);
+    let mut out = [0u8; 4];
+    // Every way of installing a dictionary reaches the same decoder state.
+    for mode in 0..(if raw { 5 } else { 6 }) {
+        assert_eq!(ZSTD_DCtx_reset(dctx, ZSTD_DResetDirective::ZSTD_reset_session_and_parameters), 0);
+        let r = match mode {
+            0 => ZSTD_decompress_usingDDict(dctx, &mut out, &frame, ddict),
+            1 | 2 => {
+                assert_eq!(ZSTD_DCtx_refDDict(dctx, ddict), 0);
+                mdict_decompress_stream(dctx, &mut out, &frame, if mode == 1 { 1 } else { frame.len() })
+            }
+            3 => {
+                let r = ZSTD_DCtx_loadDictionary_advanced(dctx, dict, ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy, ty);
+                assert_eq!(r, 0);
+                ZSTD_decompressDCtx(dctx, &mut out, &frame)
+            }
+            4 => {
+                assert_eq!(ZSTD_DCtx_refPrefix_advanced(dctx, dict, ty), 0);
+                ZSTD_decompressDCtx(dctx, &mut out, &frame)
+            }
+            // Control: the non-DDict API, which already rejected these.
+            _ => ZSTD_decompress_usingDict(dctx, &mut out, &frame, dict),
+        };
+        ddict_header_check(r, &out, dict, offset as usize, raw);
+    }
+}
+
+#[test]
+fn S88_ddict_header_is_not_match_history() {
+    // The last valid offset, the first header byte, and the dictionary magic.
+    let offsets = [DH_CONTENT as u32, DH_CONTENT as u32 + 1, DH_DICT as u32];
+    let mut dict = mdict_make_dict(1, 0);
+    for i in 0..DH_CONTENT {
+        dict[DH_HEADER + i] = 0x80 + i as u8;
+    }
+    let ddicts = [
+        ZSTD_createDDict(&dict).unwrap(),
+        ZSTD_createDDict_advanced(
+            &dict,
+            ZSTD_dictLoadMethod_e::ZSTD_dlm_byCopy,
+            ZSTD_dictContentType_e::ZSTD_dct_rawContent,
+        )
+        .unwrap(),
+    ];
+    let mut dctx = ZSTD_createDCtx();
+    for (raw, ddict) in [false, true].into_iter().zip(ddicts.iter()) {
+        // The DDict keeps the complete dictionary, header included.
+        assert_eq!(ZSTD_DDict_dictSize(ddict), dict.len());
+        assert_eq!(ZSTD_DDict_dictContent(ddict), &dict[..]);
+        for &offset in &offsets {
+            ddict_header_test_offset(&mut dctx, ddict, &dict, offset, raw);
+        }
+    }
+}

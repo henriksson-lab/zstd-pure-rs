@@ -61,10 +61,12 @@ impl core::ops::DerefMut for ZSTD_DDict {
 /// Upstream `struct ZSTD_DDict_s`: the data behind a [`ZSTD_DDict`] handle.
 #[derive(Clone)]
 pub struct ZSTD_DDict_s {
+    /// Complete dictionary, including any header (upstream `dictContent`).
     dictBuffer: Vec<u8>,
-    /// Offset of the raw content (after the serialized entropy header)
-    /// within `dictBuffer`. Upstream `dictContent + entropySize`.
-    rawOffset: usize,
+    /// Upstream `dictHeaderSize`: the size of the serialized entropy
+    /// header at the start of `dictBuffer`, excluded from matchable
+    /// history (0 for raw content).
+    dictHeaderSize: usize,
     dictID: u32,
     entropyPresent: u32,
     dictLoadedByRef: bool,
@@ -95,7 +97,7 @@ impl ZSTD_DDict {
     pub(crate) fn empty() -> Self {
         Self::from_s(ZSTD_DDict_s {
             dictBuffer: Vec::new(),
-            rawOffset: 0,
+            dictHeaderSize: 0,
             dictID: 0,
             entropyPresent: 0,
             dictLoadedByRef: false,
@@ -107,7 +109,7 @@ impl ZSTD_DDict {
     pub(crate) fn raw_with_dict_id(dictID: u32, content: &[u8]) -> Self {
         Self::from_s(ZSTD_DDict_s {
             dictBuffer: content.to_vec(),
-            rawOffset: 0,
+            dictHeaderSize: 0,
             dictID,
             entropyPresent: 0,
             dictLoadedByRef: false,
@@ -124,7 +126,7 @@ pub fn ZSTD_DDict_dictContent(ddict: &ZSTD_DDict) -> &[u8] {
 
 #[inline]
 pub(crate) fn ZSTD_DDict_rawContent(ddict: &ZSTD_DDict) -> &[u8] {
-    &ddict.dictBuffer[ddict.rawOffset..]
+    &ddict.dictBuffer[ddict.dictHeaderSize..]
 }
 
 /// Port of `ZSTD_DDict_dictSize`.
@@ -228,7 +230,7 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
 
     ddict.dictID = 0;
     ddict.entropyPresent = 0;
-    ddict.rawOffset = 0;
+    ddict.dictHeaderSize = 0;
     ddict.entropy = None;
     if dictContentType == ZSTD_dictContentType_e::ZSTD_dct_rawContent {
         return 0;
@@ -272,8 +274,9 @@ pub(crate) fn ZSTD_loadEntropy_intoDDict(
     }) else {
         return ERROR(ErrorCode::MemoryAllocation);
     };
+    debug_assert!(entropy_size <= ddict.dictBuffer.len());
+    ddict.dictHeaderSize = entropy_size;
     ddict.entropyPresent = 1;
-    ddict.rawOffset = entropy_size;
     ddict.entropy = Some(entropy);
     0
 }
@@ -294,7 +297,7 @@ pub(crate) fn ZSTD_initDDict_internal(
     ddict.dictBuffer.extend_from_slice(dict);
     ddict.dictLoadedByRef =
         dictLoadMethod == ZSTD_dictLoadMethod_e::ZSTD_dlm_byRef || dict.is_empty();
-    ddict.rawOffset = 0;
+    ddict.dictHeaderSize = 0;
     ddict.dictID = 0;
     ddict.entropyPresent = 0;
     ddict.entropy = None;
@@ -377,17 +380,19 @@ pub fn ZSTD_freeDDict(_ddict: Option<Box<ZSTD_DDict>>) -> usize {
 }
 
 /// Port of `ZSTD_copyDDictParameters` (zstd_ddict.c:58). Seeds a DCtx
-/// with a DDict's parameters: the whole dictionary buffer becomes the
-/// history in front of the frame (upstream points `prefixStart` /
-/// `dictEnd` at `ddict->dictContent`), and a digested entropy header
-/// installs its prebuilt tables and repeat offsets. Rust: the content is
-/// copied into `stream_dict` and the tables into the DCtx, where upstream
-/// points at the DDict's own copies.
+/// with a DDict's parameters: the dictionary content after its header
+/// becomes the history in front of the frame (upstream points
+/// `prefixStart` at `dictContent + dictHeaderSize` and `dictEnd` at the
+/// end of the blob), and a digested entropy header installs its prebuilt
+/// tables and repeat offsets. Rust: the content is copied into
+/// `stream_dict` and the tables into the DCtx, where upstream points at
+/// the DDict's own copies.
 pub fn ZSTD_copyDDictParameters(
     dctx: &mut crate::decompress::zstd_decompress_block::ZSTD_DCtx,
     ddict: &ZSTD_DDict,
 ) -> usize {
-    let content = ZSTD_DDict_dictContent(ddict);
+    // The header is excluded from match history.
+    let content = ZSTD_DDict_rawContent(ddict);
     let additional = content.len().saturating_sub(dctx.stream_dict.len());
     if dctx.stream_dict.try_reserve_exact(additional).is_err() {
         return ERROR(ErrorCode::MemoryAllocation);
@@ -402,8 +407,9 @@ pub fn ZSTD_copyDDictParameters(
     } else {
         Some(ddict.dictBuffer.as_ptr() as usize)
     };
-    dctx.prefixStart = dict_start;
-    dctx.virtualStart = dict_start;
+    let content_start = dict_start.map(|start| start + ddict.dictHeaderSize);
+    dctx.prefixStart = content_start;
+    dctx.virtualStart = content_start;
     dctx.dictEnd = dict_start.map(|start| start + ddict.dictBuffer.len());
     dctx.previousDstEnd = dctx.dictEnd;
     match (ddict.entropyPresent != 0, ddict.entropy.as_deref()) {
@@ -728,12 +734,14 @@ mod tests {
         ZSTD_copyDDictParameters(&mut dctx, &ddict);
         let dict_start = ZSTD_DDict_dictContent(&ddict).as_ptr() as usize;
         let dict_end = dict_start + ZSTD_DDict_dictSize(&ddict);
-        assert_eq!(dctx.prefixStart, Some(dict_start));
-        assert_eq!(dctx.virtualStart, Some(dict_start));
+        // S88: the header is excluded from match history.
+        let content_start = dict_end - content.len();
+        assert_eq!(dctx.prefixStart, Some(content_start));
+        assert_eq!(dctx.virtualStart, Some(content_start));
         assert_eq!(dctx.dictEnd, Some(dict_end));
         assert_eq!(dctx.previousDstEnd, Some(dict_end));
         assert_eq!(dctx.dictID, 0xA5A5_1234);
-        assert_eq!(dctx.stream_dict, dict);
+        assert_eq!(dctx.stream_dict, content);
         assert_eq!(dctx.litEntropy, 1);
         assert_eq!(dctx.fseEntropy, 1);
         assert_eq!(dctx.ddict_rep, [8, 7, 1]);
@@ -764,7 +772,8 @@ mod tests {
         assert_eq!(dctx.litEntropy, 1);
         assert_eq!(dctx.fseEntropy, 1);
         assert_eq!(dctx.ddict_rep, [8, 7, 1]);
-        assert_eq!(dctx.stream_dict, original);
+        // S88: the history is the content after the header.
+        assert_eq!(dctx.stream_dict, original[entropy_size..]);
     }
 
     #[test]

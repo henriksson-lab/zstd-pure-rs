@@ -1651,13 +1651,14 @@ pub fn main(args: &[String]) -> i32 {
         };
         PANIC_MSG.with(|p| *p.borrow_mut() = format!("{} at {}", msg, loc));
     }));
-    // Upstream's optimal parser reads uninitialized CDict workspace with the
-    // damaged dictionary (dictionary 5; ZSTD_rescaleFreqs, see
-    // docs/PARITY_STATUS.md), so its output would depend on what earlier
-    // sequences left in the heap. Compare against upstream with zeroed
-    // allocations, the state Rust reproduces. CAPISEQ_DIRTY_HEAP=1 keeps
-    // upstream's plain malloc.
-    if std::env::var("CAPISEQ_DIRTY_HEAP").is_err() {
+    // Before upstream S86, its optimal parser read uninitialized CDict
+    // workspace with the damaged dictionary (dictionary 5; ML/LL symbols
+    // past the table in ZSTD_rescaleFreqs), so capiseq zeroed upstream's
+    // allocations. S86 builds those tables over the full symbol range, and
+    // plain malloc (with MALLOC_PERTURB_) matches again, so that is the
+    // default. CAPISEQ_ZERO_HEAP=1 still zeroes them (to tell a heap
+    // dependence from a port bug).
+    if std::env::var("CAPISEQ_ZERO_HEAP").is_ok() {
         unsafe { c::zstd_parity_zero_alloc = 1 };
     }
     if args.first().map(|s| s.as_str()) == Some("one") {

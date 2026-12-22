@@ -109,8 +109,8 @@ fn mt_first_job_with_cdict_keeps_force_max_window() {
     use ZSTD_cParameter::*;
     let Some(src) = source_corpus() else { return };
     let dict = &src[..32768];
-    // Upstream at `98e7b6ac7` (upstream sync W8; the corpus is upstream source).
-    for (level, want) in [(1, (161221, 0xe45b2ae7b2bf4171)), (3, (150715, 0x75401c070455ad71))] {
+    // Upstream at `7141f247e` (upstream sync W9; the corpus is upstream source).
+    for (level, want) in [(1, (160308, 0x67b769a1aba75a14)), (3, (151593, 0x82175895f0de38ce))] {
         let mut c = ZSTD_createCCtx().unwrap();
         ZSTD_CCtx_setParameter(&mut c, ZSTD_c_compressionLevel, level);
         ZSTD_CCtx_setParameter(&mut c, ZSTD_c_nbWorkers, 2);
@@ -133,8 +133,9 @@ fn mt_first_job_with_cdict_keeps_force_max_window() {
 }
 
 // A dictionary with 12-bit Huffman codes: the optimal parser's literal cost
-// exceeds its scale (upstream asserts; release C shifts by the wrapped
-// amount, which the Rust code now does too instead of panicking in debug).
+// exceeds its scale. Upstream asserted and release C shifted by the wrapped
+// amount; since upstream S86 (`ZSTD_freqFromBitCost`) such a cost gives the
+// minimum frequency 1. Expected frame regenerated with upstream at S90.
 #[test]
 fn optimal_parser_with_long_huffman_codes_in_dictionary() {
     let dict = include_bytes!("fixtures/r5_optassert.dict");

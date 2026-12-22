@@ -343,7 +343,9 @@ fn fastcover_on_long_runs_of_one_dmer() {
 
 /// Row matcher with hashLog above 24 + rowLog through the advanced APIs,
 /// which skip `ZSTD_adjustCParams` (upstream shifts by more than 32 bits).
+/// 64-bit only: since S185 hashLog 30 is above `ZSTD_HASHLOG_MAX` on 32-bit.
 #[test]
+#[cfg(target_pointer_width = "64")]
 fn row_matcher_with_oversized_hash_log() {
     // Each case allocates hashLog-28 tables (clamped from 30), so keep it to
     // the two hash paths that used to assert (hash4, salted hash5/6).

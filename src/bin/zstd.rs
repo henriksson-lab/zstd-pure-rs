@@ -1680,20 +1680,32 @@ impl Prefs {
 // Input buffer (upstream read pool) and output sink (write pool).
 // ---------------------------------------------------------------------
 
+/// `ReadPoolCtx_t` in synchronous mode: input arrives in whole jobs of
+/// `job_size` bytes, each filled completely (`fread`) unless the input
+/// ends, and is coalesced into a buffer of twice that size. Reading
+/// whole jobs matters for pipes: an input shorter than one job is read
+/// completely before anything is written, so a caller that writes all
+/// of stdin before reading stdout cannot deadlock with us however small
+/// the pipe buffers are (upstream behaves the same way).
 struct InBuf {
     src: Box<dyn Read>,
     buf: Vec<u8>,
+    job_size: usize,
     start: usize,
     end: usize,
+    reached_eof: bool,
 }
 
 impl InBuf {
-    fn new(src: Box<dyn Read>, capacity: usize) -> Self {
+    fn new(src: Box<dyn Read>, job_size: usize) -> Self {
+        let job_size = job_size.max(1);
         Self {
             src,
-            buf: vec![0; capacity.max(1)],
+            buf: vec![0; 2 * job_size],
+            job_size,
             start: 0,
             end: 0,
+            reached_eof: false,
         }
     }
 
@@ -1722,36 +1734,42 @@ impl InBuf {
         }
     }
 
-    fn read_more(&mut self) -> Result<usize, Fatal> {
-        loop {
-            match self.src.read(&mut self.buf[self.end..]) {
+    /// `AIO_ReadPool_executeReadJob`: reads one job at `end`, looping
+    /// like `fread` until the job is full or the input ends.
+    fn read_job(&mut self) -> Result<usize, Fatal> {
+        if self.reached_eof {
+            return Ok(0);
+        }
+        let job_end = self.end + self.job_size;
+        debug_assert!(job_end <= self.buf.len());
+        let mut read = 0;
+        while self.end < job_end {
+            match self.src.read(&mut self.buf[self.end..job_end]) {
+                Ok(0) => {
+                    self.reached_eof = true;
+                    break;
+                }
                 Ok(n) => {
                     self.end += n;
-                    return Ok(n);
+                    read += n;
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Err(exm_throw(37, "Read error")),
             }
         }
+        Ok(read)
     }
 
-    /// `AIO_ReadPool_fillBuffer`: loads at least `n` bytes (bounded by the
-    /// buffer capacity) unless the input ends; returns the bytes read.
+    /// `AIO_ReadPool_fillBuffer`: unless at least `n` bytes (bounded by
+    /// the job size) are loaded, appends the next job; returns the bytes
+    /// read (0 at the end of the input).
     fn fill(&mut self, n: usize) -> Result<usize, Fatal> {
-        let n = n.min(self.buf.len());
+        let n = n.min(self.job_size);
         if self.loaded() >= n {
             return Ok(0);
         }
         self.compact();
-        let mut added = 0;
-        while self.end < n {
-            let read = self.read_more()?;
-            if read == 0 {
-                break;
-            }
-            added += read;
-        }
-        Ok(added)
+        self.read_job()
     }
 }
 

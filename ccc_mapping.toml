@@ -1056,6 +1056,11 @@ other = "ZSTDMT_isFrameEnded"
 other_path = "zstd/lib/compress/zstdmt_compress.c"
 
 [[entries]]
+rust  = "ZSTDMT_getJobInputRange"
+other = "ZSTDMT_getJobInputRange"
+other_path = "zstd/lib/compress/zstdmt_compress.h"
+
+[[entries]]
 rust  = "ZSTDMT_sizeof_CCtx"
 other = "ZSTDMT_sizeof_CCtx"
 other_path = "zstd/lib/compress/zstdmt_compress.c"

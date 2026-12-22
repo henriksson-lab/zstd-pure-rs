@@ -2,8 +2,10 @@
 
 Measured with `tools/parity` (see its README) against the vendored upstream
 library, plus `fuzz/` (cargo-fuzz, AddressSanitizer, differential against
-upstream). Status as of 2026-11-24, branch `soundness-0.3`, after the 1-1
-port of the compression orchestration (`docs/COMPRESS_PORT_PLAN.md`).
+upstream). The vendored library (`zstd/`) is upstream **v1.6.0**
+(`916e8e70b`); the port follows it after phase 1 of the upstream sync
+(`docs/UPSTREAM_SYNC.md`, S1–S111). Status as of 2026-12-22, branch
+`soundness-0.3`.
 
 ## Summary
 
@@ -196,11 +198,6 @@ memory, the copies make Rust's output differ (it stays decodable):
 - A panic in a multi-threaded job is caught on the worker (native pool
   and rayon), so the pool keeps its thread and the frame fails with an
   error instead of hanging or aborting.
-- Multi-threaded compression with a raw prefix (`ZSTD_CCtx_refPrefix`)
-  keeps the first job's source protected in the round buffer (upstream
-  protects that job's prefix, which here is the separate dictionary copy,
-  so the round buffer could be overwritten while the job read it). Output
-  is unchanged; the main thread may wait longer.
 - A multi-threaded job dispatched from a thread of the same rayon pool
   runs on that thread (upstream has no rayon pool; blocking there could
   leave no thread to run the job).
@@ -326,9 +323,13 @@ values (error codes included) and output.
   reads whatever its history holds (all output so far for one-shot and
   bufferless decoding, its ring buffer or the caller's buffer when
   streaming). Streaming and bufferless decoding here keep `windowSize`
-  bytes of history, so such a frame fails with `corruption_detected` where
-  upstream can decode it (or, with a dictionary in front of that history,
-  decodes other bytes). One-shot decoding matches upstream.
+  bytes of history, so where upstream's history is a contiguous prefix
+  longer than the window (bufferless decoding into one buffer, stable
+  output), such a frame fails with `corruption_detected` where upstream can
+  decode it. A dictionary in front of the history matches upstream since
+  S110: once `windowSize` bytes of the frame have been decoded, both keep
+  only the part of it that fits in the window with the history and the
+  prefix (none, in practice). One-shot decoding matches upstream.
 - The prefetching sequence decoder is chosen after a dictionary change
   (`ddictIsCold`), which upstream decides by comparing the context's
   dictionary end with the DDict's address; Rust's copies live elsewhere, so

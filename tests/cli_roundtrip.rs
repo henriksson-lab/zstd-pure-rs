@@ -3153,6 +3153,9 @@ fn cli_rejects_separated_format_and_malformed_adapt_values() {
         vec!["-q", "--adapt=min=1,garbage", "-c"],
         vec!["-q", "--adapt=max=-3Gx", "-c"],
         vec!["-q", "--adapt=", "-c"],
+        // S106: beyond int (3G = 3221225472) is rejected, no longer wrapped.
+        vec!["-q", "--adapt=max=-3G", "-c"],
+        vec!["-q", "--adapt=max=3000000000", "-c"],
     ] {
         let out = Command::new(bin_path())
             .args(&args)
@@ -3172,7 +3175,8 @@ fn cli_rejects_separated_format_and_malformed_adapt_values() {
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("Incorrect parameter")
                 || String::from_utf8_lossy(&out.stderr).contains("unexpected argument")
-                || String::from_utf8_lossy(&out.stderr).contains("a value is required"),
+                || String::from_utf8_lossy(&out.stderr).contains("a value is required")
+                || String::from_utf8_lossy(&out.stderr).contains("numeric value overflows 32-bit int"),
             "{args:?} emitted unexpected diagnostic: {}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -3186,7 +3190,6 @@ fn cli_rejects_separated_format_and_malformed_adapt_values() {
         vec!["-q", "--adapt=min=-2,max=3", "-c"],
         vec!["-q", "--adapt=min=-2,max=-1", "-c"],
         vec!["-q", "--adapt=min=-1,max=1", "-c"],
-        vec!["-q", "--adapt=max=-3G", "-c"],
         vec!["-q", "--adapt=min=", "-c"],
         vec!["-q", "--adapt=max=", "-c"],
     ] {
@@ -3394,6 +3397,85 @@ fn S10_memory_limit_applies_to_xz_and_lzma() {
     }
     let out = run(&["-t", "--memory=5MB", "tmp3.xz", "tmp3.lzma"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Upstream S102 (`2f5bb3951`), cli-tests `basic/memlimit_alias.sh`: the
+/// three spellings of the memory limit, in both argument forms.
+#[test]
+#[allow(non_snake_case)]
+fn S102_memlimit_aliases() {
+    let tmp = temp_path("memlimit_alias", "dir");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    // 500 KB of compressible, non-trivial data (stands in for datagen -g500K).
+    let mut payload = Vec::with_capacity(500 * 1024);
+    let mut state = 0x2545_F491u32;
+    while payload.len() < 500 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let word = b"zstd memory limit alias payload ";
+        let start = (state % 16) as usize;
+        payload.extend_from_slice(&word[start..]);
+        payload.push(b'a' + (state >> 24) as u8 % 26);
+    }
+    payload.truncate(500 * 1024);
+    fs::write(tmp.join("input"), &payload).unwrap();
+    let run = |args: &[&str]| Command::new(bin_path()).args(args).current_dir(&tmp).output().unwrap();
+    let out = run(&["-q", "input"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for option in ["--memlimit", "--memory", "--memlimit-decompress"] {
+        let eq = format!("{option}=8M");
+        let out = run(&["-dc", &eq, "input.zst"]);
+        assert!(out.status.success(), "{eq}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, payload, "{eq}");
+        let out = run(&["-dc", option, "8M", "input.zst"]);
+        assert!(out.status.success(), "{option} 8M: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, payload, "{option} 8M");
+        let small = format!("{option}=1K");
+        let out = run(&["-qdc", &small, "input.zst"]);
+        assert!(!out.status.success(), "{small}: decompression exceeded the memory limit");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Window size larger than maximum"),
+            "{small}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Upstream S104–S106 (`d1b607918`, `2b72723ac`, `b4875c86e`), cli-tests
+/// `compression/adapt.sh`: out-of-range `--adapt` bounds are clamped to the
+/// supported levels (one bound alone too), values beyond int are rejected.
+#[test]
+#[allow(non_snake_case)]
+fn S104_S106_adapt_bounds() {
+    let tmp = temp_path("adapt_bounds", "dir");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let payload = b"adapt bounds payload ".repeat(2048);
+    fs::write(tmp.join("file"), &payload).unwrap();
+    let run = |args: &[&str]| Command::new(bin_path()).args(args).current_dir(&tmp).output().unwrap();
+    for adapt in [
+        "--adapt",
+        "--adapt=min=-200000",
+        "--adapt=max=-200000",
+        "--adapt=min=200000",
+        "--adapt=min=-200000,max=-200000",
+        "--adapt=min=1,max=200000",
+        "--adapt=min=200000,max=200000",
+    ] {
+        let out = run(&["-q", "-f", "file", adapt, "-c"]);
+        assert!(out.status.success(), "{adapt}: {}", String::from_utf8_lossy(&out.stderr));
+        let frame = out.stdout;
+        let out = run_with_stdin(&bin_path(), &["-qdc"], &frame);
+        assert!(out.status.success(), "{adapt}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, payload, "{adapt}");
+    }
+    let out = run(&["-q", "-f", "file", "--adapt=max=3000000000", "-c"]);
+    assert!(!out.status.success(), "--adapt=max=3000000000 should be rejected");
+    assert!(out.stdout.is_empty());
     let _ = fs::remove_dir_all(&tmp);
 }
 

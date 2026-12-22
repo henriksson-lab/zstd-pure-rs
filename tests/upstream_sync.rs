@@ -3120,3 +3120,155 @@ fn S94_sequence_apis_forward_the_frame_header_error() {
         assert_eq!(ZSTD_getErrorCode(r), ErrorCode::DstSizeTooSmall, "compressSequencesAndLiterals cap {cap}");
     }
 }
+
+/// S108 (upstream `2b9c78315`, fuzzer.c "MT input ring keeps source alive
+/// behind an external prefix"): the first job's raw prefix is not in the
+/// input ring, so the job's own source is what must stay protected. Only the
+/// first job is compressible, so later jobs finish quickly and the ring wraps
+/// while the first job runs. The port protected the source already (Rust-only
+/// guard, now upstream's `ZSTDMT_getJobInputRange`). Sizes divided by 4
+/// (jobSize 1 MB, 8 MB of input) to keep the debug-build run short.
+#[cfg(feature = "mt")]
+#[test]
+fn S108_mt_input_ring_keeps_source_behind_external_prefix() {
+    let prefixSize = 1 << 20;
+    let jobSize = 1 << 20;
+    let srcSize = 8 << 20;
+    let mut prefix = RDG_genBuffer(prefixSize, 0.5, 0.5, 108);
+    prefix[..4].fill(0); // not a dictionary: no ZSTD_MAGIC_NUMBER
+    let mut src = vec![0u8; srcSize];
+    src[..jobSize].copy_from_slice(&RDG_genBuffer(jobSize, 0.5, 0.5, 109));
+    let mut cctx = ZSTD_createCCtx().unwrap();
+    for (p, v) in [
+        (ZSTD_cParameter::ZSTD_c_nbWorkers, 2),
+        (ZSTD_cParameter::ZSTD_c_compressionLevel, 19),
+        (ZSTD_cParameter::ZSTD_c_windowLog, 17),
+        (ZSTD_cParameter::ZSTD_c_jobSize, jobSize as i32),
+        (ZSTD_cParameter::ZSTD_c_checksumFlag, 1),
+    ] {
+        let r = ZSTD_CCtx_setParameter(&mut cctx, p, v);
+        assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+    }
+    assert_eq!(ZSTD_CCtx_refPrefix(&mut cctx, &prefix), 0);
+    let mut dst = vec![0u8; ZSTD_compressBound(srcSize)];
+    let cSize = ZSTD_compress2(&mut cctx, &mut dst, &src);
+    assert!(!ZSTD_isError(cSize), "{}", ZSTD_getErrorName(cSize));
+    let mut dctx = ZSTD_createDCtx();
+    assert!(!ZSTD_isError(ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_windowLogMax, 17)));
+    assert_eq!(ZSTD_DCtx_refPrefix(&mut dctx, &prefix), 0);
+    let mut out = vec![0u8; srcSize];
+    let dSize = ZSTD_decompressDCtx(&mut dctx, &mut out, &dst[..cSize]);
+    assert_eq!(dSize, srcSize, "{}", ZSTD_getErrorName(dSize));
+    assert!(out == src);
+}
+
+// ---------------------------------------------------------------------
+// S110 (upstream `0c9d29753`): once `windowSize` bytes of a frame have been
+// decoded, the dictionary, the earlier output and the prefix share the
+// window, so the dictionary is no longer reachable from streaming and
+// bufferless decoding (one-shot decoding checks no window). Upstream added
+// no test; the expectations come from upstream at v1.6.0 (`w10b_check.c`;
+// the four dictionary cases decoded before S110).
+// ---------------------------------------------------------------------
+
+const S110_DICT_SIZE: usize = 2048;
+
+fn s110_dict() -> Vec<u8> {
+    let mut dict: Vec<u8> = (0..S110_DICT_SIZE).map(|c| (c * 151 + 89 + (c >> 7)) as u8).collect();
+    dict[0] = 0; // not ZSTD_MAGIC_DICTIONARY
+    dict
+}
+
+/// windowLog 10 (1 KiB window), no content size: `pre` bytes in raw blocks
+/// of up to 512 bytes, then a last compressed block with one sequence,
+/// LL=0 ML=4 at `offset`.
+fn s110_make_frame(pre: usize, offset: u32) -> Vec<u8> {
+    let offBase = offset + 3; // ZSTD_REP_NUM
+    let ofCode = highbit32(offBase);
+    let mut f = ZSTD_MAGICNUMBER.to_le_bytes().to_vec();
+    f.extend_from_slice(&[0x00, 0x00]); // FHD, window descriptor
+    for i in (0..pre).step_by(512) {
+        let bs = (pre - i).min(512);
+        f.extend_from_slice(&((bs as u32) << 3).to_le_bytes()[..3]); // raw, not last
+        f.extend((i..i + bs).map(|j| (j * 13 + 7) as u8));
+    }
+    // raw literals of size 0, one sequence, RLE tables (LL 0, OF, ML 1)
+    let mut block = vec![0, 1, 0x54, 0, ofCode as u8, 1];
+    // bitstream: offBase (end mark + ofCode extra bits), little endian
+    block.extend_from_slice(&offBase.to_le_bytes()[..ofCode as usize / 8 + 1]);
+    let header = ((block.len() as u32) << 3) | (2 << 1) | 1; // last compressed block
+    f.extend_from_slice(&header.to_le_bytes()[..3]);
+    f.extend_from_slice(&block);
+    f
+}
+
+#[test]
+fn S110_dictionary_leaves_the_window_after_window_size_bytes() {
+    // (pre, offset, frame XXH64, one-shot result, streaming/bufferless result);
+    // results are (size, XXH64 of the output) or None for corruption_detected.
+    type R = Option<(usize, u64)>;
+    let cases: [(usize, u32, u64, R, R); 9] = [
+        // first block: the whole dictionary is reachable
+        (0, 2048, 0xa522d69412dbe9f2, Some((4, 0xa7964d59b6a97762)), Some((4, 0xa7964d59b6a97762))),
+        // 512 bytes decoded: still the whole dictionary
+        (512, 2560, 0xdfcd37cb197dff44, Some((516, 0xbdab17c75d3960d6)), Some((516, 0xbdab17c75d3960d6))),
+        // window decoded: last byte of the prefix
+        (1024, 1024, 0xd7d94c5c2852b07d, Some((1028, 0x78f6f8f145219848)), Some((1028, 0x78f6f8f145219848))),
+        // last and first byte of the dictionary
+        (1024, 1025, 0x28c8083a563141b2, Some((1028, 0xc9e3e597bfc7071e)), None),
+        (1024, 3072, 0x51431ef3fafa373b, Some((1028, 0x0265d7c325761e76)), None),
+        // before the dictionary
+        (1024, 3073, 0x64e2021682552af7, None, None),
+        // beyond the window: in the window, then the dictionary
+        (1536, 1024, 0xe9c6e2adb0c242da, Some((1540, 0x0e75c0c50eacc0a3)), Some((1540, 0x0e75c0c50eacc0a3))),
+        (1536, 1537, 0xe51357854f5104f2, Some((1540, 0xd49cd183b8677e4d)), None),
+        (1536, 3584, 0xed5d652b12eafc30, Some((1540, 0xc987f712593ae4d0)), None),
+    ];
+    let dict = s110_dict();
+    let mut dctx = ZSTD_createDCtx();
+    let mut out = vec![0u8; 4096];
+    for (pre, offset, frameHash, oneShot, windowed) in cases {
+        let frame = s110_make_frame(pre, offset);
+        assert_eq!(XXH64(&frame, 0), frameHash, "frame pre {pre} offset {offset}");
+        for mode in 0..5 {
+            assert_eq!(ZSTD_DCtx_reset(&mut dctx, ZSTD_DResetDirective::ZSTD_reset_session_and_parameters), 0);
+            out.fill(0);
+            let r = match mode {
+                0 => ZSTD_decompress_usingDict(&mut dctx, &mut out, &frame, &dict),
+                1 => {
+                    assert_eq!(ZSTD_DCtx_loadDictionary(&mut dctx, &dict), 0);
+                    mdict_decompress_stream(&mut dctx, &mut out, &frame, frame.len())
+                }
+                2 => {
+                    assert_eq!(ZSTD_DCtx_refPrefix(&mut dctx, &dict), 0);
+                    mdict_decompress_stream(&mut dctx, &mut out, &frame, frame.len())
+                }
+                3 => {
+                    let r = ZSTD_DCtx_setParameter(&mut dctx, ZSTD_dParameter::ZSTD_d_stableOutBuffer, 1);
+                    assert_eq!(r, 0);
+                    assert_eq!(ZSTD_DCtx_loadDictionary(&mut dctx, &dict), 0);
+                    mdict_decompress_stream(&mut dctx, &mut out, &frame, frame.len())
+                }
+                _ => {
+                    assert_eq!(ZSTD_decompressBegin_usingDict(&mut dctx, &dict), 0);
+                    mdict_decompress_continue(&mut dctx, &mut out, &frame)
+                }
+            };
+            let expected = if mode == 0 { oneShot } else { windowed };
+            match expected {
+                Some((size, hash)) => {
+                    assert_eq!(r, size, "pre {pre} offset {offset} mode {mode}: {}", ZSTD_getErrorName(r));
+                    assert_eq!(XXH64(&out[..size], 0), hash, "pre {pre} offset {offset} mode {mode}");
+                }
+                None => {
+                    assert!(ZSTD_isError(r), "pre {pre} offset {offset} mode {mode}: decoded {r}");
+                    assert_eq!(
+                        ZSTD_getErrorCode(r),
+                        ErrorCode::CorruptionDetected,
+                        "pre {pre} offset {offset} mode {mode}"
+                    );
+                }
+            }
+        }
+    }
+}

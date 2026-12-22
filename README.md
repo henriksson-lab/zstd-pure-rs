@@ -62,7 +62,9 @@ Test suite status as of the latest local audit run: `cargo test --features cli` 
 
 Original benchmark baseline: the installed comparator
 `/home/mahogny/miniconda3/bin/zstd` reports `v1.5.7`, while the vendored source
-tree is commit `48c0ed736252` (`git describe`: `v1.4.7-3018-g48c0ed73-dirty`).
+tree was then commit `48c0ed736252` (`git describe`: `v1.4.7-3018-g48c0ed73-dirty`).
+Since phase 1 of the upstream sync (`docs/UPSTREAM_SYNC.md`), the vendored
+source tree and the port follow upstream `v1.6.0` (`916e8e70b`).
 
 Latest rustification roll-up rerun: 2026-07-14 at Rust repo commit
 `0f163d5c3a0e966ae5225c9d13a8526fe0bb7c50`, against the installed original

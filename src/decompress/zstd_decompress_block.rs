@@ -95,6 +95,32 @@ pub fn ZSTD_checkContinuity(dctx: &mut ZSTD_DCtx, dst: &[u8], dstSize: usize) {
         dctx.prefixStart = Some(dst_start);
         dctx.previousDstEnd = Some(dst_start);
     }
+    // The external dictionary and current prefix share the frame window.
+    // As the prefix grows after a wrap, retaining a full external window
+    // could let corrupt offsets alias the destination and expose stale literals.
+    // decodedSize > 0 ensures the frame header has initialized windowSize.
+    // Only kicks in after decoding windowSize bytes because the entire dictionary is
+    // valid as long as a single byte of the dictionary is in the window.
+    // (Rust: these are bookkeeping addresses; the history the decoder reads
+    // is cut the same way in `ZSTD_decompressBlock_internal_with_ext_history`.)
+    if dctx.isFrameDecompression != 0
+        && dctx.decodedSize > 0
+        && dctx.decodedSize >= dctx.fParams.windowSize
+    {
+        if let (Some(prefixStart), Some(previousDstEnd), Some(virtualStart)) =
+            (dctx.prefixStart, dctx.previousDstEnd, dctx.virtualStart)
+        {
+            let prefixSize = previousDstEnd.wrapping_sub(prefixStart);
+            let extDictSize = prefixStart.wrapping_sub(virtualStart);
+            let maxExtDictSize = if (prefixSize as u64) < dctx.fParams.windowSize {
+                dctx.fParams.windowSize - prefixSize as u64
+            } else {
+                0
+            };
+            dctx.virtualStart =
+                Some(prefixStart.wrapping_sub((extDictSize as u64).min(maxExtDictSize) as usize));
+        }
+    }
 }
 
 /// Port of `ZSTD_DCtx_get_bmi2` (`zstd_decompress_internal.h:213`).
@@ -3736,7 +3762,29 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
 
     let blockSizeMax = dstCapacity.min(ZSTD_blockSizeMax(dctx));
     let override_history_len = ext_history_override.map_or(0, |h| h.len());
-    let totalHistorySize = dctx.stream_dict.len()
+    // Upstream S110 (`ZSTD_checkContinuity`): the dictionary, the earlier
+    // output and the current prefix share the frame window. Once
+    // `windowSize` bytes of the frame have been decoded (before this block;
+    // `decodedSize > 0` means the frame header set `windowSize`), only the
+    // part of the dictionary that still fits in front of the history and
+    // the prefix stays reachable. Only invalid frames reference more. The
+    // block-level API (`isFrameDecompression == 0`) and one-shot decoding
+    // (`decodedSize` stays 0) are not affected.
+    let stream_dict_len = if dctx.isFrameDecompression != 0
+        && dctx.decodedSize > 0
+        && dctx.decodedSize >= dctx.fParams.windowSize
+    {
+        // the history the frame decoder exposes below (capped at the window)
+        let history_len = ext_history_override
+            .map_or(dctx.historyBuffer.len(), |h| h.len())
+            .min(dctx.history_window_size());
+        let prefixSize = (history_len as u64).saturating_add(op_start as u64);
+        let maxExtDictSize = dctx.fParams.windowSize.saturating_sub(prefixSize);
+        (dctx.stream_dict.len() as u64).min(maxExtDictSize) as usize
+    } else {
+        dctx.stream_dict.len()
+    };
+    let totalHistorySize = stream_dict_len
         + override_history_len.max(dctx.historyBuffer.len())
         + op_start
         + blockSizeMax;
@@ -3790,11 +3838,12 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
     let history = ext_history_override.unwrap_or_else(|| {
         &dctx.historyBuffer[dctx.historyBuffer.len().saturating_sub(cap)..]
     });
+    let stream_dict = &dctx.stream_dict[dctx.stream_dict.len() - stream_dict_len..];
     let mut ext_history_joined = Vec::new();
-    let ext_history = if dctx.stream_dict.is_empty() {
+    let ext_history = if stream_dict.is_empty() {
         history
     } else if history.is_empty() {
-        &dctx.stream_dict
+        stream_dict
     } else {
         // The block-level API has no window: all history counts.
         let history = if dctx.isFrameDecompression != 0 {
@@ -3802,13 +3851,13 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         } else {
             history
         };
-        let Some(capacity) = dctx.stream_dict.len().checked_add(history.len()) else {
+        let Some(capacity) = stream_dict.len().checked_add(history.len()) else {
             return ERROR(ErrorCode::MemoryAllocation);
         };
         if ext_history_joined.try_reserve_exact(capacity).is_err() {
             return ERROR(ErrorCode::MemoryAllocation);
         }
-        ext_history_joined.extend_from_slice(&dctx.stream_dict);
+        ext_history_joined.extend_from_slice(stream_dict);
         ext_history_joined.extend_from_slice(history);
         ext_history_joined.as_slice()
     };

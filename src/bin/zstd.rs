@@ -799,6 +799,10 @@ fn read_adapt_int_field(input: &str) -> Result<(i32, &str), String> {
     };
     let (parsed, rest) = read_unsigned_prefix_checked(input)
         .map_err(|_| "error: numeric value overflows 32-bit int".to_string())?;
+    // S106: values beyond int are rejected instead of wrapping into negative levels.
+    if parsed > i32::MAX as u32 {
+        return Err("error: numeric value overflows 32-bit int".to_string());
+    }
     let parsed = parsed as i32;
     if negative {
         Ok((parsed.wrapping_neg(), rest))
@@ -829,7 +833,26 @@ fn parse_adapt_parameters(input: &str) -> Result<(i32, i32), String> {
         }
         break;
     }
-    if !rest.is_empty() || min > max {
+    if !rest.is_empty() {
+        return Err(format!("Incorrect parameter: --adapt={input}"));
+    }
+    // S104/S105: clamp to the supported range of levels, as `-#` and
+    // `--fast=#` do, before comparing the bounds, so that one bound alone is
+    // clamped too.
+    let (min_c_level, max_c_level) = (ZSTD_minCLevel(), ZSTD_maxCLevel());
+    if min < min_c_level {
+        min = min_c_level;
+    }
+    if min > max_c_level {
+        min = max_c_level;
+    }
+    if max < min_c_level {
+        max = min_c_level;
+    }
+    if max > max_c_level {
+        max = max_c_level;
+    }
+    if min > max {
         return Err(format!("Incorrect parameter: --adapt={input}"));
     }
     Ok((min, max))
@@ -4503,11 +4526,32 @@ mod tests {
             (ZSTD_minCLevel(), -1)
         );
         assert_eq!(parse_adapt_parameters("min=-5,max=-1").unwrap(), (-5, -1));
+        // S106: beyond int is rejected (was -1073741824).
         assert_eq!(
-            parse_adapt_parameters("min=3G").unwrap(),
-            (-1073741824, ZSTD_maxCLevel())
+            parse_adapt_parameters("min=3G").unwrap_err(),
+            "error: numeric value overflows 32-bit int"
         );
-        assert!(parse_adapt_parameters("max=-3M").is_err());
+        assert_eq!(
+            parse_adapt_parameters("max=3000000000").unwrap_err(),
+            "error: numeric value overflows 32-bit int"
+        );
+        // S104/S105: clamped to the supported levels before the comparison
+        // (max=-3M alone was rejected).
+        let (min_c, max_c) = (ZSTD_minCLevel(), ZSTD_maxCLevel());
+        assert_eq!(parse_adapt_parameters("max=-3M").unwrap(), (min_c, min_c));
+        assert_eq!(parse_adapt_parameters("min=-200000").unwrap(), (min_c, max_c));
+        assert_eq!(parse_adapt_parameters("max=-200000").unwrap(), (min_c, min_c));
+        assert_eq!(parse_adapt_parameters("min=200000").unwrap(), (max_c, max_c));
+        assert_eq!(
+            parse_adapt_parameters("min=-200000,max=-200000").unwrap(),
+            (min_c, min_c)
+        );
+        assert_eq!(parse_adapt_parameters("min=1,max=200000").unwrap(), (1, max_c));
+        assert_eq!(
+            parse_adapt_parameters("min=200000,max=200000").unwrap(),
+            (max_c, max_c)
+        );
+        assert_eq!(parse_adapt_parameters("max=2147483647").unwrap(), (min_c, max_c));
         assert!(parse_adapt_parameters("bad").is_err());
         assert!(parse_adapt_parameters("min=6,max=2").is_err());
 

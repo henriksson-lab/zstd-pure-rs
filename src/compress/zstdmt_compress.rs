@@ -1330,7 +1330,23 @@ pub fn ZSTDMT_isOverlapped(buffer: &Buffer, range: Range) -> i32 {
     ((bufferStart < range.end()) && (range.start < bufferEnd)) as i32
 }
 
-/// Port of `ZSTDMT_getInputDataInUse`.
+/// Port of `ZSTDMT_getJobInputRange` (zstdmt_compress.h, upstream S108):
+/// selects the oldest input-ring range used by an unfinished job. The first
+/// job's prefix may be an external raw dictionary (`ZSTD_CCtx_refPrefix`),
+/// which does not protect its source in the ring. Later prefixes are in the
+/// ring, immediately before the source, so protecting them also protects it.
+#[inline]
+pub fn ZSTDMT_getJobInputRange(prefix: Range, src: Range, firstJob: u32) -> Range {
+    if firstJob != 0 || prefix.size == 0 {
+        src
+    } else {
+        prefix
+    }
+}
+
+/// Port of `ZSTDMT_getInputDataInUse`: returns the oldest input-ring range
+/// used by a job that is not yet complete. Protecting this range prevents
+/// ring reuse from reaching the job's source.
 pub fn ZSTDMT_getInputDataInUse(mtctx: &ZSTDMT_CCtx) -> Range {
     let roundBuffCapacity = mtctx.roundBuff.capacity;
     let nbJobs1stRoundMin = if mtctx.targetSectionSize == 0 {
@@ -1346,17 +1362,18 @@ pub fn ZSTDMT_getInputDataInUse(mtctx: &ZSTDMT_CCtx) -> Range {
         let wJobID = (jobID & mtctx.jobIDMask) as usize;
         if let Some(job) = mtctx.jobs.get(wJobID) {
             if job.consumed < job.src.size {
-                // Upstream returns the prefix whenever it is non-empty and
-                // asserts it precedes `src` in the round buffer. A raw
-                // prefix dictionary (`ZSTD_CCtx_refPrefix`) is the first
-                // job's prefix but lives in `prefixDict`, so returning it
-                // would leave the job's `src` unprotected and the round
-                // buffer could be overwritten while a worker reads it.
-                return if job.prefix.size != 0 && job.has_contiguous_prefix() {
-                    job.prefix
-                } else {
-                    job.src
-                };
+                let range = ZSTDMT_getJobInputRange(job.prefix, job.src, job.firstJob);
+                // Job source in multiple segments not supported yet
+                debug_assert!(range.start <= job.src.start);
+                // Rust-only guard: a later job's prefix is always the part
+                // of the round buffer right before its source (both set by
+                // `ZSTDMT_createCompressionJob`). Should that ever not hold,
+                // protect the source itself, as workers read it in place.
+                if range != job.src && !job.has_contiguous_prefix() {
+                    debug_assert!(false, "later job's prefix is not in the round buffer");
+                    return job.src;
+                }
+                return range;
             }
         }
     }
@@ -3387,15 +3404,40 @@ mod tests {
         mt.jobIDMask = 1;
         let src = Range { start: 100, size: 10 };
         let prefix = Range { start: 96, size: 4 };
+        // first job: its prefix is an external raw dictionary
         mt.jobs = vec![ZSTDMT_jobDescription {
             src,
-            prefix,
+            prefix: Range { start: 7, size: 3 },
+            firstJob: 1,
             ..ZSTDMT_jobDescription::default()
         }];
-
         assert_eq!(ZSTDMT_getInputDataInUse(&mt), src);
+        // later job: its prefix is in the round buffer, right before src
+        mt.jobs[0].firstJob = 0;
+        mt.jobs[0].prefix = prefix;
         mt.jobs[0].prefixInRoundBuffer = true;
         assert_eq!(ZSTDMT_getInputDataInUse(&mt), prefix);
+    }
+
+    /// Upstream S108 (`2b9c78315`, fuzzer.c "MT input ring protects source
+    /// behind an external prefix").
+    #[test]
+    fn S108_job_input_range_protects_source_behind_external_prefix() {
+        let ring = [0u8; 8];
+        let externalPrefix = [0u8; 3];
+        let ringStart = ring.as_ptr() as usize;
+        let src = Range { start: ringStart + 4, size: 4 };
+        let mut prefix = Range { start: externalPrefix.as_ptr() as usize, size: externalPrefix.len() };
+        assert_eq!(ZSTDMT_getJobInputRange(prefix, src, 1), src);
+
+        // Later jobs retain their preceding input-ring prefix.
+        prefix.start = ringStart;
+        prefix.size = 4;
+        assert_eq!(ZSTDMT_getJobInputRange(prefix, src, 0), prefix);
+
+        // With no prefix, the source itself must remain protected.
+        prefix.size = 0;
+        assert_eq!(ZSTDMT_getJobInputRange(prefix, src, 0), src);
     }
 
     #[test]

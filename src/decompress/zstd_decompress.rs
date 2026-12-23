@@ -8007,15 +8007,12 @@ pub fn ZSTD_initDStream(zds: &mut ZSTD_DCtx) -> usize {
 /// decompression with a raw-content dictionary — every frame decoded
 /// in this session will be passed the dict as history.
 pub fn ZSTD_initDStream_usingDict(zds: &mut ZSTD_DCtx, dict: &[u8]) -> usize {
-    let rc = ZSTD_initDStream(zds);
+    // Upstream (`zstd_decompress.c`): `reset(session_only)` +
+    // `loadDictionary`.
+    let rc = ZSTD_DCtx_reset(zds, ZSTD_DResetDirective::ZSTD_reset_session_only);
     if crate::common::error::ERR_isError(rc) {
         return rc;
     }
-    // Route through `ZSTD_DCtx_loadDictionary` (not a direct
-    // `stream_dict = dict` write) so magic-prefix dicts get their
-    // entropy tables parsed onto the dctx. Matches upstream
-    // (`zstd_decompress.c:1744`): `reset(session_only)` +
-    // `loadDictionary` chain.
     let rc = ZSTD_DCtx_loadDictionary(zds, dict);
     if crate::common::error::ERR_isError(rc) {
         return rc;
@@ -8974,31 +8971,23 @@ pub fn ZSTD_decompressContinue_into_prefix(
 }
 
 
-/// Port of `ZSTD_initDStream_usingDDict`. Like `ZSTD_initDStream` but
-/// attaches a pre-built `ZSTD_DDict` and copies its exposed dictionary
-/// content onto `dctx.stream_dict`.
+/// Port of `ZSTD_initDStream_usingDDict`: reset the session and reference
+/// `ddict` (with `ZSTD_d_refMultipleDDicts`, add it to the set).
 pub fn ZSTD_initDStream_usingDDict(
     zds: &mut ZSTD_DCtx,
     ddict: &crate::decompress::zstd_ddict::ZSTD_DDict,
 ) -> usize {
-    let rc = ZSTD_initDStream(zds);
+    // Upstream: `reset(session_only)` + `refDDict(ddict)`. Not through
+    // `ZSTD_initDStream`, whose `refDDict(NULL)` would free the
+    // `ZSTD_d_refMultipleDDicts` set this DDict is added to.
+    let rc = ZSTD_DCtx_reset(zds, ZSTD_DResetDirective::ZSTD_reset_session_only);
     if crate::common::error::ERR_isError(rc) {
         return rc;
     }
-    // Route through `ZSTD_DCtx_refDDict` (which calls
-    // `insertDictionary` under the hood) so a DDict built from a
-    // magic-prefix zstd-format dict surfaces its dictID + entropy
-    // tables on the dctx. Previously we wrote stream_dict directly,
-    // bypassing the magic probe — sibling fix to the
-    // `initDStream_usingDict` parity fix. Matches upstream's
-    // `initDStream_usingDDict` → `refDDict` chain
-    // (zstd_decompress.c:1753).
     let rc = ZSTD_DCtx_refDDict(zds, ddict);
     if crate::common::error::ERR_isError(rc) {
         return rc;
     }
-    // Same `dctx.format`-aware hint as initDStream / resetDStream —
-    // magicless-mode callers get 1, zstd1 callers get 5.
     ZSTD_startingInputLength(zds.format)
 }
 

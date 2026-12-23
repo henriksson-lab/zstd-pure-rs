@@ -24,7 +24,7 @@ use crate::compress::seq_store::{
     REPCODE_TO_OFFBASE, ZSTD_REP_NUM,
 };
 use crate::compress::zstd_compress::ZSTD_LAZY_DDSS_BUCKET_LOG;
-use crate::compress::zstd_fast::{kSearchStrength, ZSTD_getLowestMatchIndex};
+use crate::compress::zstd_fast::{kSearchStrength, ZSTD_getLowestMatchIndex, ZSTD_getLowestPrefixIndex};
 use crate::compress::zstd_hashes::{
     ZSTD_count, ZSTD_count_2segments, ZSTD_hash4, ZSTD_hash5, ZSTD_hash6, ZSTD_hash7, ZSTD_hash8,
     ZSTD_hashPtr, ZSTD_hashPtrSalted,
@@ -1994,7 +1994,7 @@ pub fn ZSTD_compressBlock_lazy_generic(
 
     if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
         let curr = base_off.wrapping_add(ip as u32);
-        let windowLow = ZSTD_getLowestMatchIndex(ms, curr, ms.cParams.windowLog);
+        let windowLow = ZSTD_getLowestPrefixIndex(ms, curr, ms.cParams.windowLog);
         let maxRep = curr.wrapping_sub(windowLow);
         if offset_2 > maxRep {
             offsetSaved2 = offset_2;

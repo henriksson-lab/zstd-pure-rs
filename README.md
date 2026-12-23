@@ -4,6 +4,7 @@ A pure-Rust port of the [Zstandard (`zstd`)](https://github.com/facebook/zstd) c
 
 **Beware that translation is immature technology. Check that this crate works on your data to avoid data loss**
 
+* 2026-12-23: 0.4.0. Synced with upstream zstd v1.6.0 plus later security fixes. Breaking: `ZSTD_copyCCtx`/`ZSTD_copyDCtx` removed, `ZSTD_initStaticCDict`/`ZSTD_initStaticDDict` take upstream's arguments
 * 2026-11-29: 0.3.0. Breaking: smaller public API (the `prelude`). Many soundness, panic and parity fixes. Remaining gaps in `docs/PARITY_STATUS.md`
 * 2026-10-07: Fixes for streaming. New 0.2.0 version due to API change
 * 2026-08-01: CI added
@@ -211,7 +212,7 @@ assert!(!ERR_isError(d_size));
 assert_eq!(&decoded[..d_size], &src[..]);
 ```
 
-### Public API and divergences from upstream (0.3.0)
+### Public API and divergences from upstream (since 0.3.0)
 
 Everything users need is in `zstd_pure_rs::prelude`: the `zstd.h` stable and
 experimental API, `zdict.h`, error helpers and a few Rust-only extensions

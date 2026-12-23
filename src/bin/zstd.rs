@@ -3031,10 +3031,26 @@ fn load_dictionary(path: &Path) -> Result<(Vec<u8>, fs::Metadata), Fatal> {
             &format!("Dictionary file {name} is too large (> {DICTSIZE_MAX} bytes)"),
         ));
     }
-    let mut dict = Vec::new();
-    file.read_to_end(&mut dict).map_err(|err| {
-        exm_throw(35, &format!("Error reading dictionary file {name} : {}", strerror(&err)))
-    })?;
+    // Upstream reads exactly the size the stat gave (`fread` of
+    // `fileSize` bytes), whatever the file holds by now: a file that
+    // reports a smaller size (e.g. in /proc) or grows is not read further.
+    let file_size = meta.len();
+    let mut dict = Vec::with_capacity(file_size as usize);
+    let read = (&mut file).take(file_size).read_to_end(&mut dict);
+    match read {
+        Ok(n) if n as u64 == file_size => {}
+        Ok(_) => {
+            // A short `fread` without an error: upstream prints the
+            // unchanged errno.
+            return Err(exm_throw(35, &format!("Error reading dictionary file {name} : Success")));
+        }
+        Err(err) => {
+            return Err(exm_throw(
+                35,
+                &format!("Error reading dictionary file {name} : {}", strerror(&err)),
+            ))
+        }
+    }
     Ok((dict, meta))
 }
 

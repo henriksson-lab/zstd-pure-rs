@@ -176,6 +176,29 @@ fn xz_stream_and_lz4_frame_are_followed_by_further_frames() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `FIO_setDictBufferMalloc` reads exactly the size `stat` reported. A
+/// file whose stat size is 0 but which has content (procfs) is an empty
+/// dictionary upstream; the port read the content (`read_to_end`), which
+/// also had no bound for a file that grows after the stat.
+#[test]
+fn dictionary_is_read_up_to_its_stat_size() {
+    let proc_file = Path::new("/proc/version");
+    let Ok(content) = fs::read(proc_file) else {
+        eprintln!("no /proc/version; skipping");
+        return;
+    };
+    if content.is_empty() || fs::metadata(proc_file).map(|m| m.len()).unwrap_or(1) != 0 {
+        eprintln!("/proc/version has a stat size; skipping");
+        return;
+    }
+    let dir = temp_dir("procdict");
+    fs::write(dir.join("src"), content.repeat(3)).unwrap();
+    let plain = compressed(&dir, &[]);
+    let with_dict = compressed(&dir, &["-D", "/proc/version"]);
+    assert_eq!(with_dict, plain);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn compressed(dir: &Path, args: &[&str]) -> Vec<u8> {
     let mut all = vec!["-q", "-c"];
     all.extend_from_slice(args);

@@ -199,6 +199,35 @@ fn dictionary_is_read_up_to_its_stat_size() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `UTIL_requireUserConfirmation` reads one character and flushes the
+/// rest of the line only when that character did not end it. The port
+/// always read one more line, so an empty answer (Enter) also swallowed
+/// the answer to the next prompt.
+#[test]
+fn overwrite_prompt_reads_one_line_per_answer() {
+    let dir = temp_dir("prompt");
+    fs::write(dir.join("a"), b"first file\n".repeat(20)).unwrap();
+    fs::write(dir.join("b"), b"second file\n".repeat(20)).unwrap();
+    fs::write(dir.join("a.zst"), b"old").unwrap();
+    fs::write(dir.join("b.zst"), b"old").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zstd"))
+        .args(["a", "b"])
+        .current_dir(&dir)
+        .env_remove("ZSTD_CLEVEL")
+        .env_remove("ZSTD_NBTHREADS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"\ny\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read(dir.join("a.zst")).unwrap(), b"old");
+    assert_ne!(fs::read(dir.join("b.zst")).unwrap(), b"old", "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn compressed(dir: &Path, args: &[&str]) -> Vec<u8> {
     let mut all = vec!["-q", "-c"];
     all.extend_from_slice(args);

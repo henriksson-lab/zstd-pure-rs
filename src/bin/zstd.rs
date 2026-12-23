@@ -9,7 +9,7 @@ use clap::{
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -1127,13 +1127,24 @@ fn require_user_confirmation(
     io::stderr().flush().map_err(|e| e.to_string())?;
     let stdin = io::stdin();
     let mut stdin = stdin.lock();
-    let mut answer = [0u8; 1];
-    let accepted = stdin.read(&mut answer).map_err(|e| e.to_string())? == 1
-        && acceptable_letters.contains(&answer[0]);
-    let mut flush = Vec::new();
-    stdin
-        .read_until(b'\n', &mut flush)
-        .map_err(|e| e.to_string())?;
+    // `getchar()`: `None` is EOF (or a read error).
+    let mut getchar = || -> Option<u8> {
+        let mut byte = [0u8; 1];
+        loop {
+            match stdin.read(&mut byte) {
+                Ok(1) => return Some(byte[0]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                _ => return None,
+            }
+        }
+    };
+    let mut ch = getchar();
+    // `strchr(acceptableLetters, ch)`, which also finds the terminating NUL.
+    let accepted = ch.is_some_and(|c| c == 0 || acceptable_letters.contains(&c));
+    // Flush the rest of the line, unless the answer already ended it.
+    while ch.is_some_and(|c| c != b'\n') {
+        ch = getchar();
+    }
     if !accepted {
         eprintln!("{abort_msg} ");
         return Err(String::new());

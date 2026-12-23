@@ -1520,6 +1520,12 @@ pub struct ZSTD_DCtx {
     /// `ZSTD_BLOCKSIZE_MAX` before a frame header has been parsed).
     /// Reset on frame boundaries and on `ZSTD_decompressBegin`.
     pub(crate) historyBuffer: Vec<u8>,
+    /// Rust-only: the first `historyDictLen` bytes of `historyBuffer` are a
+    /// copy of the end of `stream_dict`, directly followed by the frame's
+    /// output (see `ZSTD_historyEmbedDict`), so the block decoder can read
+    /// `[dictionary][history]` as one slice, as upstream reads its extDict
+    /// segment in place. Zero when `historyBuffer` holds output only.
+    pub(crate) historyDictLen: usize,
     /// `ZSTD_d_windowLogMax`: public log-form upper bound on the
     /// window size the decoder will accept. Set via
     /// `ZSTD_DCtx_setParameter`.
@@ -1730,6 +1736,7 @@ impl ZSTD_DCtx {
             ddict: None,
             ddictLocal: false,
             historyBuffer: Vec::new(),
+            historyDictLen: 0,
             d_windowLogMax: crate::decompress::zstd_decompress::ZSTD_WINDOWLOG_LIMIT_DEFAULT,
             d_maxWindowSize: (1u64
                 << crate::decompress::zstd_decompress::ZSTD_WINDOWLOG_LIMIT_DEFAULT)
@@ -3776,7 +3783,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
     {
         // the history the frame decoder exposes below (capped at the window)
         let history_len = ext_history_override
-            .map_or(dctx.historyBuffer.len(), |h| h.len())
+            .map_or(dctx.historyBuffer.len() - dctx.historyDictLen, |h| h.len())
             .min(dctx.history_window_size());
         let prefixSize = (history_len as u64).saturating_add(op_start as u64);
         let maxExtDictSize = dctx.fParams.windowSize.saturating_sub(prefixSize);
@@ -3785,7 +3792,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         dctx.stream_dict.len()
     };
     let totalHistorySize = stream_dict_len
-        + override_history_len.max(dctx.historyBuffer.len())
+        + override_history_len.max(dctx.historyBuffer.len() - dctx.historyDictLen)
         + op_start
         + blockSizeMax;
     let mut isLongOffset =
@@ -3834,16 +3841,28 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
     //   (e.g. the dict concatenated by `ZSTD_decompress_usingDict`,
     //   or earlier blocks of the same frame for `ZSTD_decompressFrame`).
     //
+    // - A copy of the dictionary can sit in front of the output in
+    //   `historyBuffer` (`historyDictLen`, see `ZSTD_historyEmbedDict`).
+    //
     let cap = dctx.history_window_size();
-    let history = ext_history_override.unwrap_or_else(|| {
-        &dctx.historyBuffer[dctx.historyBuffer.len().saturating_sub(cap)..]
-    });
+    let own_history = &dctx.historyBuffer[dctx.historyDictLen..];
+    let history = ext_history_override
+        .unwrap_or_else(|| &own_history[own_history.len().saturating_sub(cap)..]);
     let stream_dict = &dctx.stream_dict[dctx.stream_dict.len() - stream_dict_len..];
     let mut ext_history_joined = Vec::new();
     let ext_history = if stream_dict.is_empty() {
         history
     } else if history.is_empty() {
         stream_dict
+    } else if ext_history_override.is_none()
+        && history.len() == own_history.len()
+        && stream_dict_len <= dctx.historyDictLen
+    {
+        // The dictionary copy directly precedes the whole history: read
+        // both in place.
+        let ext = &dctx.historyBuffer[dctx.historyDictLen - stream_dict_len..];
+        debug_assert_eq!(&ext[..stream_dict_len], stream_dict);
+        ext
     } else {
         // The block-level API has no window: all history counts.
         let history = if dctx.isFrameDecompression != 0 {

@@ -257,6 +257,15 @@ memory, the copies make Rust's output differ (it stays decodable):
   `StageWrong` or `SrcSizeWrong` instead of resuming from stale state.
   One-shot calls abandon the stream in upstream too (they reset the
   streaming session first, since S82).
+- CLI (`src/bin/zstd.rs`): .xz, .lzma and .lz4 input is decoded by the
+  system `xz` / `lz4` tools. An .xz stream or LZ4 frame is delimited from
+  its block and chunk sizes (`FrameWalker`, audit round 9), so frames after
+  it decode as upstream's do; a .lzma stream carries no size that could
+  delimit it without decoding, so a frame concatenated after it reaches
+  `xz` and fails (upstream decodes it). Error messages of these tools
+  differ from upstream's library messages. `-T0` uses the default worker
+  count where upstream counts physical cores (the compressed bytes do not
+  depend on the worker count once it is at least 1).
 - `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
   (upstream relies on the noise guard band and reads past it when the
   samples repeat that noise).

@@ -114,6 +114,68 @@ fn closed_output_pipe_terminates_by_sigpipe_like_upstream() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Runs a system compressor over `data`; `None` when it is not installed.
+fn system_tool(tool: &str, args: &[&str], data: &[u8]) -> Option<Vec<u8>> {
+    let mut child = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let data = data.to_vec();
+    let feeder = std::thread::spawn(move || {
+        let _ = stdin.write_all(&data);
+    });
+    let out = child.wait_with_output().ok()?;
+    feeder.join().unwrap();
+    out.status.success().then_some(out.stdout)
+}
+
+/// Upstream decodes one .xz stream (liblzma without LZMA_CONCATENATED) or
+/// one LZ4 frame and goes on with the next frame of the input. The port
+/// handed the whole rest of the input to the system tool, so a zstd frame
+/// after an .xz stream or LZ4 frame failed to decode.
+#[test]
+fn xz_stream_and_lz4_frame_are_followed_by_further_frames() {
+    let dir = temp_dir("walk");
+    let text: Vec<u8> = (1..30_000u32).flat_map(|i| format!("{i}\n").into_bytes()).collect();
+    let mut noise = payload(70_000);
+    let mut state = 7u32;
+    for byte in noise.iter_mut() {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        *byte ^= (state >> 16) as u8;
+    }
+    let mixed: Vec<u8> = [&text[..], &noise[..], &text[..]].concat();
+    fs::write(dir.join("text"), &text).unwrap();
+    let out = run(&["-q", "-c", "text"], &dir);
+    assert_ok(&out, "compress");
+    let zst = out.stdout;
+    let cases: [(&str, &[&str]); 8] = [
+        ("xz", &["-c"]),
+        ("xz", &["-c", "-T2", "--block-size=20000"]),
+        ("xz", &["-c", "--block-size=20000", "--check=sha256"]),
+        ("xz", &["-c", "--check=none", "--x86", "--lzma2"]),
+        ("xz", &["-c", "-0"]),
+        ("lz4", &["-c"]),
+        ("lz4", &["-c", "-BX", "--content-size", "-B4"]),
+        ("lz4", &["-c", "--no-frame-crc", "-BD"]),
+    ];
+    for (tool, args) in cases {
+        let Some(frame) = system_tool(tool, args, &mixed) else {
+            eprintln!("{tool} not available; skipping {args:?}");
+            continue;
+        };
+        let input = [&frame[..], &zst[..], &frame[..]].concat();
+        fs::write(dir.join("in"), &input).unwrap();
+        let out = run(&["-q", "-d", "-c", "in"], &dir);
+        assert_ok(&out, &format!("{tool} {args:?}"));
+        assert!(out.stdout == [&mixed[..], &text[..], &mixed[..]].concat(), "{tool} {args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn compressed(dir: &Path, args: &[&str]) -> Vec<u8> {
     let mut all = vec!["-q", "-c"];
     all.extend_from_slice(args);

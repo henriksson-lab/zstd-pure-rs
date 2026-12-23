@@ -1595,17 +1595,299 @@ fn xz_memory_needed_mb(message: &str) -> Option<u64> {
         .and_then(|(mib, _)| mib.trim().replace(',', "").parse::<u64>().ok())
 }
 
-/// Runs an external (de)compressor over the rest of `input`, streaming
-/// its output into `sink` as it is produced (upstream links the codec
-/// library and streams too), so neither side is held in memory. Returns
-/// the bytes read and written, or the tool's failure message; a failure
-/// to read the input or write the output is a `Fatal` (already printed).
+/// Which structure a `FrameWalker` follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkFormat {
+    /// One .xz stream (liblzma's `lzma_stream_decoder` without
+    /// `LZMA_CONCATENATED`).
+    Xz,
+    /// One LZ4 frame (`LZ4F_decompress` until it returns 0).
+    Lz4,
+}
+
+/// The part of the structure a `FrameWalker` is reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkState {
+    Lz4Header,
+    Lz4HeaderRest,
+    Lz4Block,
+    XzStreamHeader,
+    XzBlockStart,
+    XzBlockHeader,
+    XzLzma2Control,
+    XzLzma2Uncompressed,
+    XzLzma2Compressed,
+    XzIndexCount,
+    XzIndexRecords,
+    XzFooter,
+    /// The end of the frame (after the pending skip).
+    End,
+}
+
+/// Rust-only: finds where one .xz stream or LZ4 frame ends without
+/// decoding it, from its block and chunk sizes. Upstream decodes one
+/// stream or frame with liblzma / liblz4 and goes on with the next frame
+/// in the input (zstd, gzip, ...); the system tool that decodes it here
+/// would read the whole rest of the input, so it gets only these bytes.
+/// A structure that cannot be followed (malformed, or an .xz block whose
+/// size is not given and whose last filter is not LZMA2) gives the tool
+/// the rest of the input, which then reports the error as before.
+struct FrameWalker {
+    state: WalkState,
+    /// Bytes still to pass before collecting `need` bytes for `state`.
+    skip: u64,
+    need: usize,
+    header: Vec<u8>,
+    /// Rest of the input goes to the tool.
+    unbounded: bool,
+    lz4_block_checksum: bool,
+    lz4_content_checksum: bool,
+    xz_check_size: u64,
+    /// Size of the current LZMA2 data, or of the index so far.
+    xz_count: u64,
+    xz_varint: u64,
+    xz_varint_len: u32,
+    xz_varints_left: u64,
+}
+
+impl FrameWalker {
+    fn new(format: WalkFormat) -> Self {
+        let (state, need) = match format {
+            WalkFormat::Lz4 => (WalkState::Lz4Header, 6),
+            WalkFormat::Xz => (WalkState::XzStreamHeader, 12),
+        };
+        FrameWalker {
+            state,
+            skip: 0,
+            need,
+            header: Vec::new(),
+            unbounded: false,
+            lz4_block_checksum: false,
+            lz4_content_checksum: false,
+            xz_check_size: 0,
+            xz_count: 0,
+            xz_varint: 0,
+            xz_varint_len: 0,
+            xz_varints_left: 0,
+        }
+    }
+
+    fn done(&self) -> bool {
+        !self.unbounded && self.state == WalkState::End && self.skip == 0
+    }
+
+    /// How many bytes of `data` (the input following the bytes already
+    /// walked) belong to the frame; all of them while it does not end.
+    fn advance(&mut self, data: &[u8]) -> usize {
+        let mut pos = 0usize;
+        while pos < data.len() && !self.unbounded && !self.done() {
+            if self.skip > 0 {
+                let n = self.skip.min((data.len() - pos) as u64);
+                pos += n as usize;
+                self.skip -= n;
+                continue;
+            }
+            let n = (self.need - self.header.len()).min(data.len() - pos);
+            self.header.extend_from_slice(&data[pos..pos + n]);
+            pos += n;
+            if self.header.len() == self.need {
+                let header = std::mem::take(&mut self.header);
+                if !self.step(&header) {
+                    self.unbounded = true;
+                }
+            }
+        }
+        if self.unbounded {
+            data.len()
+        } else {
+            pos
+        }
+    }
+
+    fn next(&mut self, skip: u64, state: WalkState, need: usize) -> bool {
+        self.skip = skip;
+        self.state = state;
+        self.need = need;
+        true
+    }
+
+    /// Reads an .xz variable-length integer (at most 9 bytes).
+    fn xz_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        for i in 0..9 {
+            let byte = *buf.get(*pos)?;
+            *pos += 1;
+            value |= u64::from(byte & 0x7F) << (7 * i);
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Consumes the collected `header` for the current state; false when
+    /// the structure cannot be followed.
+    fn step(&mut self, h: &[u8]) -> bool {
+        let pad4 = |n: u64| (4 - n % 4) % 4;
+        match self.state {
+            WalkState::Lz4Header => {
+                let flg = h[4];
+                if u32::from_le_bytes([h[0], h[1], h[2], h[3]]) != 0x184D_2204 || flg >> 6 != 1 {
+                    return false;
+                }
+                self.lz4_block_checksum = flg & 0x10 != 0;
+                self.lz4_content_checksum = flg & 0x04 != 0;
+                let rest = 1 + if flg & 0x08 != 0 { 8 } else { 0 } + if flg & 0x01 != 0 { 4 } else { 0 };
+                self.next(0, WalkState::Lz4HeaderRest, rest)
+            }
+            WalkState::Lz4HeaderRest => self.next(0, WalkState::Lz4Block, 4),
+            WalkState::Lz4Block => {
+                let word = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+                if word == 0 {
+                    let checksum = if self.lz4_content_checksum { 4 } else { 0 };
+                    return self.next(checksum, WalkState::End, 0);
+                }
+                let size = u64::from(word & 0x7FFF_FFFF);
+                let checksum = if self.lz4_block_checksum { 4 } else { 0 };
+                self.next(size + checksum, WalkState::Lz4Block, 4)
+            }
+            WalkState::XzStreamHeader => {
+                if h[..6] != [0xFD, b'7', b'z', b'X', b'Z', 0] || h[6] != 0 || h[7] & 0xF0 != 0 {
+                    return false;
+                }
+                const CHECK_SIZES: [u64; 16] = [0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64];
+                self.xz_check_size = CHECK_SIZES[usize::from(h[7] & 0x0F)];
+                self.next(0, WalkState::XzBlockStart, 1)
+            }
+            WalkState::XzBlockStart => {
+                if h[0] == 0 {
+                    // Index indicator.
+                    self.xz_count = 1;
+                    self.xz_varint = 0;
+                    self.xz_varint_len = 0;
+                    return self.next(0, WalkState::XzIndexCount, 1);
+                }
+                self.next(0, WalkState::XzBlockHeader, usize::from(h[0]) * 4 + 3)
+            }
+            WalkState::XzBlockHeader => {
+                let flags = h[0];
+                if flags & 0x3C != 0 {
+                    return false;
+                }
+                let mut pos = 1usize;
+                let compressed = if flags & 0x40 != 0 {
+                    let Some(size) = Self::xz_varint(h, &mut pos) else {
+                        return false;
+                    };
+                    Some(size)
+                } else {
+                    None
+                };
+                if flags & 0x80 != 0 && Self::xz_varint(h, &mut pos).is_none() {
+                    return false;
+                }
+                let mut last_filter = 0u64;
+                for _ in 0..=(flags & 3) {
+                    let (Some(id), Some(props)) =
+                        (Self::xz_varint(h, &mut pos), Self::xz_varint(h, &mut pos))
+                    else {
+                        return false;
+                    };
+                    last_filter = id;
+                    pos = match usize::try_from(props).ok().and_then(|p| pos.checked_add(p)) {
+                        Some(end) if end <= h.len() => end,
+                        _ => return false,
+                    };
+                }
+                match compressed {
+                    Some(size) => {
+                        let Some(skip) = size
+                            .checked_add(pad4(size))
+                            .and_then(|s| s.checked_add(self.xz_check_size))
+                        else {
+                            return false;
+                        };
+                        self.next(skip, WalkState::XzBlockStart, 1)
+                    }
+                    None if last_filter == 0x21 => {
+                        self.xz_count = 0;
+                        self.next(0, WalkState::XzLzma2Control, 1)
+                    }
+                    None => false,
+                }
+            }
+            WalkState::XzLzma2Control => {
+                let control = h[0];
+                self.xz_count += 1;
+                match control {
+                    0 => self.next(pad4(self.xz_count) + self.xz_check_size, WalkState::XzBlockStart, 1),
+                    1 | 2 => self.next(0, WalkState::XzLzma2Uncompressed, 2),
+                    0x80.. => {
+                        let props = if (control >> 5) & 3 >= 2 { 1 } else { 0 };
+                        self.next(0, WalkState::XzLzma2Compressed, 4 + props)
+                    }
+                    _ => false,
+                }
+            }
+            WalkState::XzLzma2Uncompressed => {
+                let size = u64::from(u16::from_be_bytes([h[0], h[1]])) + 1;
+                self.xz_count += 2 + size;
+                self.next(size, WalkState::XzLzma2Control, 1)
+            }
+            WalkState::XzLzma2Compressed => {
+                let packed = u64::from(u16::from_be_bytes([h[2], h[3]])) + 1;
+                self.xz_count += h.len() as u64 + packed;
+                self.next(packed, WalkState::XzLzma2Control, 1)
+            }
+            WalkState::XzIndexCount | WalkState::XzIndexRecords => {
+                let byte = h[0];
+                self.xz_count += 1;
+                if self.state == WalkState::XzIndexCount {
+                    if self.xz_varint_len == 9 {
+                        return false;
+                    }
+                    self.xz_varint |= u64::from(byte & 0x7F) << (7 * self.xz_varint_len);
+                    self.xz_varint_len += 1;
+                    if byte & 0x80 != 0 {
+                        return self.next(0, WalkState::XzIndexCount, 1);
+                    }
+                    let Some(varints) = self.xz_varint.checked_mul(2) else {
+                        return false;
+                    };
+                    self.xz_varints_left = varints;
+                } else if byte & 0x80 == 0 {
+                    self.xz_varints_left -= 1;
+                }
+                if self.xz_varints_left > 0 {
+                    return self.next(0, WalkState::XzIndexRecords, 1);
+                }
+                // Index padding and CRC32, then the stream footer.
+                self.next(pad4(self.xz_count) + 4, WalkState::XzFooter, 12)
+            }
+            WalkState::XzFooter => {
+                if h[10..12] != *b"YZ" {
+                    return false;
+                }
+                self.next(0, WalkState::End, 0)
+            }
+            WalkState::End => false,
+        }
+    }
+}
+
+/// Runs an external (de)compressor over the rest of `input` (with a
+/// `walker`: over the frame it delimits), streaming its output into
+/// `sink` as it is produced (upstream links the codec library and streams
+/// too), so neither side is held in memory. Returns the bytes read and
+/// written, or the tool's failure message; a failure to read the input or
+/// write the output is a `Fatal` (already printed).
 fn run_filter(
     command: &str,
     args: &[&str],
     input: &mut InBuf,
     sink: &mut Sink,
     format: &str,
+    mut walker: Option<FrameWalker>,
 ) -> Result<Result<(u64, u64), String>, Fatal> {
     let mut child = match ProcessCommand::new(command)
         .args(args)
@@ -1654,19 +1936,25 @@ fn run_filter(
             .map_err(spawn_failed);
         // Feed the input on this thread; a closed pipe (the tool stopped
         // reading, or the output side failed) ends the feeding.
-        let mut fed = Ok(0u64);
+        let mut fed = Ok((0u64, false));
         if reader.is_ok() && errors.is_ok() {
             let mut total = 0u64;
             fed = loop {
+                if walker.as_ref().is_some_and(FrameWalker::done) {
+                    break Ok((total, false));
+                }
                 if let Err(fatal) = input.fill(block) {
                     break Err(fatal);
                 }
                 if input.loaded() == 0 {
-                    break Ok(total);
+                    break Ok((total, false));
                 }
-                let n = input.loaded();
+                let n = match walker.as_mut() {
+                    Some(walker) => walker.advance(input.data()),
+                    None => input.loaded(),
+                };
                 if stdin.write_all(&input.data()[..n]).is_err() {
-                    break Ok(total);
+                    break Ok((total, true));
                 }
                 input.consume(n);
                 total += n as u64;
@@ -1687,7 +1975,7 @@ fn run_filter(
         (fed, written, stderr_text)
     });
     let status = child.wait();
-    let fed = fed?;
+    let (fed, write_failed) = fed?;
     let written = match written? {
         Ok(written) => written,
         Err(msg) => return Ok(Err(msg)),
@@ -1708,7 +1996,8 @@ fn run_filter(
         }
         Err(e) => return Ok(Err(format!("{format} encoder/decoder failed: {e}"))),
     }
-    if input.loaded() != 0 {
+    // The tool stopped reading before the end of its input.
+    if write_failed {
         return Ok(Err(format!("{format} encoder/decoder input failed: Broken pipe")));
     }
     Ok(Ok((fed, written)))
@@ -2923,6 +3212,7 @@ fn compress_filename_internal(
                 input,
                 sink,
                 format,
+                None,
             )?
             .map_err(|err| exm_throw(84, &format!("zstd: {}: {err}", src_name(src))))
         }
@@ -3320,20 +3610,23 @@ fn decompress_frames(
                 Err(InflateError::Io(code)) => return Err(Fatal(code)),
             }
         } else if (b0 == 0xFD && b1 == 0x37) || (b0 == 0x5D && b1 == 0x00) || magic == 0x184D2204 {
-            // xz / lzma / lz4: decoded by the system tool, which consumes
-            // the rest of the input.
+            // xz / lzma / lz4: decoded by the system tool. An .xz stream
+            // or LZ4 frame is delimited (`FrameWalker`), so the frame loop
+            // goes on after it as upstream's does; a .lzma stream has no
+            // size to delimit it without decoding, so its tool consumes the
+            // rest of the input.
             // --memory also limits xz/lzma decoding (upstream passes it to
             // liblzma, which refuses to allocate more).
             debug_assert!(prefs.mem_limit > 0);
             let memlimit = format!("--memlimit-decompress={}", prefs.mem_limit);
-            let (tool, args, format): (&str, &[&str], &str) = if b0 == 0xFD {
-                ("xz", &["-dc", "--format=xz", &memlimit], "xz")
+            let (tool, args, format, walker): (&str, &[&str], &str, _) = if b0 == 0xFD {
+                ("xz", &["-dc", "--format=xz", &memlimit], "xz", Some(FrameWalker::new(WalkFormat::Xz)))
             } else if b0 == 0x5D {
-                ("xz", &["-dc", "--format=lzma", &memlimit], "lzma")
+                ("xz", &["-dc", "--format=lzma", &memlimit], "lzma", None)
             } else {
-                ("lz4", &["-dc"], "lz4")
+                ("lz4", &["-dc"], "lz4", Some(FrameWalker::new(WalkFormat::Lz4)))
             };
-            let result = run_filter(tool, args, input, sink, format)?;
+            let result = run_filter(tool, args, input, sink, format, walker)?;
             sink.sparse_end()?;
             match result {
                 Ok((_, written)) => file_size += written,
@@ -5023,7 +5316,7 @@ mod tests {
         let mut sink = open_dst_file(&prefs, ParentDir::default(), None, None, &Out::File(path.clone()), None, false)
             .unwrap()
             .unwrap();
-        let sizes = run_filter("cat", &[], &mut input, &mut sink, "cat").unwrap().unwrap();
+        let sizes = run_filter("cat", &[], &mut input, &mut sink, "cat", None).unwrap().unwrap();
         assert!(sink.close(true).unwrap());
         assert_eq!(sizes, (payload.len() as u64, payload.len() as u64));
         assert_eq!(fs::read(&path).unwrap(), payload);
@@ -5031,7 +5324,7 @@ mod tests {
         // A failing tool reports its message; the output side stays usable.
         let mut input = InBuf::new(Box::new(io::Cursor::new(payload.clone())), 1000);
         let mut sink = Sink::Null;
-        let err = run_filter("false", &[], &mut input, &mut sink, "false").unwrap().unwrap_err();
+        let err = run_filter("false", &[], &mut input, &mut sink, "false", None).unwrap().unwrap_err();
         assert!(err.starts_with("false encoder/decoder"), "{err}");
     }
 

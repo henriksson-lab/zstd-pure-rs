@@ -4965,14 +4965,20 @@ pub fn ZSTD_optimalBlockSize(
 
 
 
+// Debug trace switches, read once per process (they were read on every
+// block, taking the environment lock).
 fn ZSTD_traceBlocksEnabled() -> bool {
-    std::env::var_os("ZSTD_TRACE_BLOCKS").is_some()
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZSTD_TRACE_BLOCKS").is_some())
 }
 
 fn ZSTD_traceSeqBlock() -> Option<usize> {
-    std::env::var("ZSTD_TRACE_SEQ_BLOCK")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
+    static BLOCK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BLOCK.get_or_init(|| {
+        std::env::var("ZSTD_TRACE_SEQ_BLOCK")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+    })
 }
 
 fn ZSTD_seqStoreTraceHash(seqStore: &SeqStore_t) -> u64 {

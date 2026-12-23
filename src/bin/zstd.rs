@@ -201,7 +201,7 @@ struct Cli {
 
     /// Spawn worker threads for compression. `-T0` selects the upstream-style automatic default.
     #[arg(short = 'T', long = "threads", value_name = "THREADS", hide = true)]
-    threads: Option<u32>,
+    threads: Option<String>,
 
     /// Disable worker threads and run compression in the caller thread.
     #[arg(long = "single-thread", hide = true)]
@@ -1187,12 +1187,98 @@ fn upstream_default_nb_workers() -> u32 {
     ((cores / 4).clamp(1, 4)) as u32
 }
 
-fn parse_job_size_value(value: &str) -> Result<usize, String> {
-    let (job_size, rest) = read_unsigned_prefix_checked(value)?;
-    if !rest.is_empty() {
-        return Err(format!("Incorrect parameter: --jobsize={value}"));
+/// `readSizeTFromCharChecked` + `readSizeTFromChar`'s overflow error.
+fn read_size_t_prefix_checked(input: &str) -> Result<(usize, &str), String> {
+    const OVERFLOW: &str = "error: numeric value overflows size_t";
+    let digits_len = input.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let mut value = 0usize;
+    for digit in input[..digits_len].bytes() {
+        value = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(usize::from(digit - b'0')))
+            .ok_or_else(|| OVERFLOW.to_string())?;
     }
-    Ok(job_size as usize)
+    let mut rest = &input[digits_len..];
+    let shift = match rest.as_bytes().first().copied() {
+        Some(b'K') => Some(10),
+        Some(b'M') => Some(20),
+        Some(b'G') => Some(30),
+        _ => None,
+    };
+    if let Some(shift) = shift {
+        if value > usize::MAX >> shift {
+            return Err(OVERFLOW.to_string());
+        }
+        value <<= shift;
+        rest = &rest[1..];
+        if let Some(after) = rest.strip_prefix('i') {
+            rest = after;
+        }
+        if let Some(after) = rest.strip_prefix('B') {
+            rest = after;
+        }
+    }
+    Ok((value, rest))
+}
+
+/// Upstream's `NEXT_UINT32` / `NEXT_TSIZE` error for trailing characters.
+const NUMERIC_SUFFIX_ERROR: &str =
+    "error: only numeric values with optional suffixes K, KB, KiB, M, MB, MiB, G, GB, GiB are allowed";
+
+/// `--jobsize=#` (`NEXT_TSIZE(chunkSize)`): a `size_t`, which upstream
+/// passes on as `(int)chunkSize`.
+fn parse_job_size_value(value: &str) -> Result<usize, String> {
+    let (job_size, rest) = read_size_t_prefix_checked(value)?;
+    if !rest.is_empty() {
+        return Err(NUMERIC_SUFFIX_ERROR.into());
+    }
+    Ok(job_size)
+}
+
+/// zstdcli.c's `NBWORKERS_UNSET`.
+const NBWORKERS_UNSET: u32 = u32::MAX;
+
+/// `-T#`, `--threads=#` and `--single-thread`, replayed in command-line
+/// order as upstream parses them (arguments already normalized, `-T#` into
+/// `--threads=#`): the last `nbWorkers` set (`None`: not set), whether
+/// `--single-thread` appeared (`singleThread`, which only stops `-T0` from
+/// counting cores) and `setThreads_non1`.
+fn threads_directives(args: &[OsString]) -> Result<(Option<u32>, bool, bool), String> {
+    let mut nb_workers = None;
+    let mut single_thread = false;
+    let mut set_threads_non1 = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let Some(arg) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if arg == "--" {
+            break;
+        }
+        let value = if arg == "--single-thread" {
+            nb_workers = Some(0);
+            single_thread = true;
+            None
+        } else if let Some(value) = arg.strip_prefix("--threads=") {
+            Some(value)
+        } else if arg == "--threads" {
+            i += 1;
+            args.get(i).and_then(|value| value.to_str())
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            let (workers, rest) = read_unsigned_prefix_checked(value)?;
+            if !rest.is_empty() {
+                return Err(NUMERIC_SUFFIX_ERROR.into());
+            }
+            nb_workers = Some(workers);
+            set_threads_non1 = workers != 1;
+        }
+        i += 1;
+    }
+    Ok((nb_workers, single_thread, set_threads_non1))
 }
 fn path_is_stdout_mark(path: &Path) -> bool {
     path == Path::new("-")
@@ -1668,6 +1754,33 @@ fn strerror(err: &io::Error) -> String {
     }
 }
 
+/// Upstream leaves SIGPIPE at its default action, so a write to a pipe
+/// whose reader has gone (`zstd -dc f | head`) kills it silently. The Rust
+/// runtime ignores SIGPIPE, which `run_filter` relies on to see EPIPE from
+/// its tools; for the CLI's own output (stdout, a FIFO named as output),
+/// the failed write ends the process by the signal, as upstream's would.
+fn exit_on_broken_pipe(err: &io::Error) {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(rustix::io::Errno::PIPE.raw_os_error()) {
+        use std::os::raw::c_int;
+        const SIGPIPE: c_int = 13;
+        const SIG_DFL: usize = 0;
+        extern "C" {
+            fn signal(signum: c_int, handler: usize) -> usize;
+            fn raise(sig: c_int) -> c_int;
+        }
+        // SAFETY: plain libc calls with constant arguments; resetting a
+        // disposition to SIG_DFL installs no handler. SIGPIPE is 13 on all
+        // supported unix targets.
+        unsafe {
+            signal(SIGPIPE, SIG_DFL);
+            raise(SIGPIPE);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = err;
+}
+
 const STDIN_MARK: &str = "/*stdin*\\";
 const STDOUT_MARK: &str = "/*stdout*\\";
 
@@ -2075,8 +2188,9 @@ impl InBuf {
 /// An output file being written. Regular files are written to a
 /// temporary sibling that is renamed over the destination on success
 /// (and removed otherwise); devices and pipes are written directly.
-/// An existing regular file whose directory takes no new entries is
-/// written in place, as upstream always does (`in_place`), and removed
+/// When no temporary sibling can be created (a directory that takes no
+/// new entries, or a name too long for the suffix), the destination is
+/// opened directly, as upstream always does (`in_place`), and removed
 /// when processing fails (upstream's `FIO_removeFile` on error).
 /// All of it happens in the destination's parent `dir` (S101), and a
 /// failed output is only removed while its name still resolves to the
@@ -2126,9 +2240,10 @@ impl OutFile {
     }
 
     fn write_raw(&mut self, data: &[u8], code: i32, msg: &str) -> Result<(), Fatal> {
-        self.writer
-            .write_all(data)
-            .map_err(|err| exm_throw(code, &format!("{msg} : {}", strerror(&err))))
+        self.writer.write_all(data).map_err(|err| {
+            exit_on_broken_pipe(&err);
+            exm_throw(code, &format!("{msg} : {}", strerror(&err)))
+        })
     }
 
     /// `FIO_sparseWrite`.
@@ -2193,6 +2308,7 @@ impl OutFile {
             self.sparse_end()?;
         }
         if let Err(err) = self.writer.flush() {
+            exit_on_broken_pipe(&err);
             displaylevel!(1, "zstd: {}: {} \n", self.display, strerror(&err));
             return Ok(false);
         }
@@ -2234,6 +2350,7 @@ impl Sink {
         }
         match self {
             Sink::Stdout(writer) => writer.write_all(data).map_err(|err| {
+                exit_on_broken_pipe(&err);
                 exm_throw(70, &format!("Write error : cannot write block : {}", strerror(&err)))
             }),
             Sink::File(file) => file.write(data),
@@ -2265,6 +2382,7 @@ impl Sink {
             Sink::Stdout(mut writer) => match writer.flush() {
                 Ok(()) => Ok(true),
                 Err(err) => {
+                    exit_on_broken_pipe(&err);
                     displaylevel!(1, "zstd: {STDOUT_MARK}: {} \n", strerror(&err));
                     Ok(false)
                 }
@@ -2477,17 +2595,19 @@ fn open_dst_file(
     let (file, tmp_path) = match util_open_in_dir(&dir, &tmp_path, OpenMode::CreateNew(perms)) {
         Ok(file) => (file, Some(tmp_path)),
         Err(err) => {
-            // No sibling can be created (e.g. a directory without write
-            // permission). Upstream opens the destination itself with
-            // O_WRONLY|O_CREAT|O_TRUNC, which still works for an existing
-            // writable file: do the same.
-            let in_place = util_stat_in_dir(&dir, path)
-                .is_ok_and(|meta| meta.is_file())
-                .then(|| util_open_in_dir(&dir, path, OpenMode::Truncate).ok())
-                .flatten();
-            match in_place {
-                Some(file) => (file, None),
-                None => {
+            // No sibling can be created (a directory without write
+            // permission, or a name with no room for the temporary
+            // suffix). Open the destination itself as upstream does:
+            // O_WRONLY|O_TRUNC for an existing regular file (it could not
+            // be removed), O_WRONLY|O_CREAT|O_EXCL with `mode` otherwise.
+            let opened = match util_stat_in_dir(&dir, path) {
+                Ok(meta) if meta.is_file() => util_open_in_dir(&dir, path, OpenMode::Truncate),
+                Ok(_) => Err(err),
+                Err(_) => util_open_in_dir(&dir, path, OpenMode::CreateNew(perms)),
+            };
+            match opened {
+                Ok(file) => (file, None),
+                Err(err) => {
                     displaylevel!(1, "zstd: {display}: {}\n", strerror(&err));
                     return Ok(None);
                 }
@@ -3883,6 +4003,7 @@ fn run() -> Result<i32, String> {
     let sparse_directive = last_long_directive(&raw_args, "--sparse", "--no-sparse");
     let progress_directive = last_long_directive(&raw_args, "--progress", "--no-progress");
     let adv = advanced_params_from_args(&raw_args)?;
+    let (threads_directive, single_thread, set_threads_non1) = threads_directives(&raw_args)?;
     let normalized_args = normalize_fast_args(normalize_level_short_args(raw_args.clone())?)?;
     let cli = match Cli::try_parse_from(normalized_args) {
         Ok(cli) => cli,
@@ -3973,7 +4094,19 @@ fn run() -> Result<i32, String> {
     // Welcome message (if verbose).
     displaylevel!(3, "{UPSTREAM_ZSTD_VERSION_BANNER}\n");
 
-    if operation == OperationDirective::Decompress && cli.threads.is_some_and(|t| t != 1) {
+    // `nbWorkers` starts from ZSTD_NBTHREADS (or unset), then follows the
+    // command line; `-T0` counts cores unless --single-thread was given.
+    // (Upstream counts physical cores; the worker count does not change
+    // the output once it is at least 1.)
+    let mut nb_workers = env_nb_workers.unwrap_or(NBWORKERS_UNSET);
+    if let Some(workers) = threads_directive {
+        nb_workers = workers;
+    }
+    if nb_workers == 0 && !single_thread {
+        nb_workers = upstream_default_nb_workers();
+    }
+
+    if operation == OperationDirective::Decompress && set_threads_non1 {
         displaylevel!(2, "Warning : decompression does not support multi-threading\n");
     }
 
@@ -4093,25 +4226,21 @@ fn run() -> Result<i32, String> {
     };
 
     let result = if operation == OperationDirective::Compress {
-        let nb_workers = if cli.single_thread {
-            0
-        } else {
-            match cli.threads.or(env_nb_workers) {
-                Some(0) => upstream_default_nb_workers(),
-                Some(workers) => workers,
-                None => init_nb_workers(Some(upstream_default_nb_workers()), g_dl())
-                    .map(|w| if w == 0 { upstream_default_nb_workers() } else { w })
-                    .unwrap_or_else(upstream_default_nb_workers),
-            }
-        };
-        prefs.nb_workers = nb_workers.min(i32::MAX as u32) as i32;
+        if nb_workers == NBWORKERS_UNSET {
+            nb_workers = init_nb_workers(Some(upstream_default_nb_workers()), g_dl())
+                .unwrap_or_else(upstream_default_nb_workers);
+        }
+        // `FIO_setNbWorkers(prefs, (int)nbWorkers)` and
+        // `FIO_setJobSize(prefs, (int)chunkSize)`: values beyond INT_MAX
+        // wrap (a negative worker count then means single-threaded).
+        prefs.nb_workers = nb_workers as i32;
         let job_size = cli
             .jobsize
             .as_deref()
             .map(parse_job_size_value)
             .transpose()?
             .unwrap_or(0);
-        prefs.job_size = job_size.min(i32::MAX as usize) as i32;
+        prefs.job_size = job_size as i32;
         if prefs.job_size != 0 && prefs.nb_workers == 0 {
             displaylevel!(2, "Setting block size is useless in single-thread mode \n");
         }
@@ -4351,7 +4480,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(cli.threads, Some(1));
+        assert_eq!(cli.threads.as_deref(), Some("1"));
         assert_eq!(cli.level, None);
         let cli = Cli::try_parse_from(
             normalize_level_short_args(
@@ -4386,10 +4515,8 @@ mod tests {
     fn mt_advanced_parameters_parse_like_upstream_cli_surface() {
         assert_eq!(parse_job_size_value("1M").unwrap(), 1 << 20);
         assert_eq!(parse_job_size_value("512KiB").unwrap(), 512 << 10);
-        assert_eq!(
-            parse_job_size_value("1MBx").unwrap_err(),
-            "Incorrect parameter: --jobsize=1MBx"
-        );
+        assert_eq!(parse_job_size_value("1MBx").unwrap_err(), NUMERIC_SUFFIX_ERROR);
+        assert_eq!(parse_job_size_value("4G").unwrap(), 4 << 30);
         let parse = |input: &str| {
             let mut p = AdvParams::default();
             parse_compression_parameters(input, &mut p).map(|ok| ok.then_some(p))

@@ -184,6 +184,13 @@ memory, the copies make Rust's output differ (it stays decodable):
     `ExternalSequencesInvalid`; upstream wraps and can then read past the
     source). `ZSTD_compressSequences` sums in 64 bits upstream too since
     S87;
+  - `ZSTD_compressSequences` without block delimiters when a match split
+    across blocks leaves a rest shorter than `minMatch` in a block that
+    ends before the match (e.g. a sequence running past the end of `src`):
+    `ZSTD_transferSequences_noDelim` moves the block end back past its
+    start, upstream's end pointer wraps and it copies ~4 GiB of last
+    literals (heap overflow); Rust returns `ExternalSequencesInvalid`
+    (audit round 9);
   - bufferless decoding calls after a failed block, and bufferless calls
     mixed into a stream in progress (`SrcSizeWrong` / `StageWrong`);
   - a bufferless frame-header chunk longer than the header of the

@@ -9886,7 +9886,13 @@ fn ZSTD_transferSequences_noDelim(
     seqPos.posInSequence = endPosInSequence;
     cctx.next_rep = updatedRepcodes.rep;
 
-    iend = iend.saturating_sub(bytesAdjustment as usize);
+    // Rust: an adjustment past the start of the block (the rest of a match
+    // shorter than minMatch, after an earlier split) is an invalid sequence
+    // set; upstream's end pointer wraps and it copies ~4 GiB of literals.
+    let Some(adjustedEnd) = iend.checked_sub(bytesAdjustment as usize) else {
+        return ERROR(ErrorCode::ExternalSequencesInvalid);
+    };
+    iend = adjustedEnd;
     if ip > iend || iend > src.len() {
         return ERROR(ErrorCode::ExternalSequencesInvalid);
     }

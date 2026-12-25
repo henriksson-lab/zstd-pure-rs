@@ -1,30 +1,61 @@
 //! Dictionary-trainer benchmark harness (behind the `cli` feature).
 //! Usage: `train <default|legacy|cover|fastcover> <maxDict> <out.dict> <file...>`
+use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Instant;
 use zstd_pure_rs::prelude::*;
 
-fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    if a.len() < 5 {
-        eprintln!("usage: train <mode> <maxDict> <out> <file...>");
-        std::process::exit(2);
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    Default,
+    Legacy,
+    Cover,
+    Fastcover,
+}
+
+#[derive(Parser)]
+struct Args {
+    mode: Mode,
+    maxdict: usize,
+    out: PathBuf,
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    match train(Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("train: {message}");
+            ExitCode::FAILURE
+        }
     }
-    let mode = a[1].clone();
-    let maxdict: usize = a[2].parse().unwrap();
-    let out = a[3].clone();
+}
+
+fn train(
+    Args {
+        mode,
+        maxdict,
+        out,
+        files,
+    }: Args,
+) -> Result<(), String> {
     let mut samples = Vec::new();
     let mut sizes = Vec::new();
-    for f in &a[4..] {
-        let d = std::fs::read(f).unwrap();
+    for f in &files {
+        let d = std::fs::read(f).map_err(|e| format!("read {}: {e}", f.display()))?;
         sizes.push(d.len());
         samples.extend_from_slice(&d);
     }
     let nb = sizes.len() as u32;
-    let mut dict = vec![0u8; maxdict];
+    let mut dict = Vec::new();
+    dict.try_reserve_exact(maxdict).map_err(|e| format!("maxdict {maxdict}: {e}"))?;
+    dict.resize(maxdict, 0);
     let t = Instant::now();
-    let n = match mode.as_str() {
-        "default" => ZDICT_trainFromBuffer(&mut dict, maxdict, &samples, &sizes, nb),
-        "legacy" => ZDICT_trainFromBuffer_legacy(
+    let n = match mode {
+        Mode::Default => ZDICT_trainFromBuffer(&mut dict, maxdict, &samples, &sizes, nb),
+        Mode::Legacy => ZDICT_trainFromBuffer_legacy(
             &mut dict,
             maxdict,
             &samples,
@@ -32,14 +63,14 @@ fn main() {
             nb,
             ZDICT_legacy_params_t::default(),
         ),
-        "cover" => {
+        Mode::Cover => {
             let mut p = ZDICT_cover_params_t::default();
             p.k = 512;
             p.d = 8;
             p.steps = 4;
             ZDICT_optimizeTrainFromBuffer_cover(&mut dict, maxdict, &samples, &sizes, nb, &mut p)
         }
-        "fastcover" => {
+        Mode::Fastcover => {
             let mut p = ZDICT_fastCover_params_t::default();
             p.k = 512;
             p.d = 8;
@@ -48,16 +79,10 @@ fn main() {
                 &mut dict, maxdict, &samples, &sizes, nb, &mut p,
             )
         }
-        _ => {
-            eprintln!("bad mode {mode}");
-            std::process::exit(2);
-        }
     };
     eprintln!("train_elapsed_ms={}", t.elapsed().as_millis());
     if ERR_isError(n) {
-        eprintln!("train error {n:#x}");
-        std::process::exit(1);
+        return Err(format!("{} ({n:#x})", ZDICT_getErrorName(n)));
     }
-    dict.truncate(n);
-    std::fs::write(&out, &dict).unwrap();
+    std::fs::write(&out, &dict[..n]).map_err(|e| format!("write {}: {e}", out.display()))
 }

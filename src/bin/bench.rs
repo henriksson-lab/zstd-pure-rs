@@ -1,23 +1,34 @@
+use clap::Parser;
 use std::env;
 use std::fs;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Instant;
 use zstd_pure_rs::common::error::{ERR_getErrorName, ERR_isError};
 use zstd_pure_rs::prelude::ZSTD_decompress;
 use zstd_pure_rs::prelude::{ZSTD_compress, ZSTD_compressBound};
 
-fn main() {
-    let path = env::args().nth(1).expect("path");
-    let level: i32 = env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(3);
-    let iterations: usize = env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(3);
-    if iterations == 0 {
-        eprintln!("iterations must be greater than 0");
-        return;
-    }
+#[derive(Parser)]
+struct Args {
+    path: PathBuf,
+    #[arg(default_value_t = 3, allow_negative_numbers = true)]
+    level: i32,
+    #[arg(default_value = "3")]
+    iterations: NonZeroUsize,
+}
 
-    let payload = fs::read(&path).unwrap();
+fn main() -> std::io::Result<ExitCode> {
+    let Args {
+        path,
+        level,
+        iterations,
+    } = Args::parse();
+    let iterations = iterations.get();
+    let payload = fs::read(&path)?;
     eprintln!(
         "file={} size={} level={} iters={}",
-        path,
+        path.display(),
         payload.len(),
         level,
         iterations
@@ -30,23 +41,23 @@ fn main() {
     let n = ZSTD_compress(&mut compressed, &payload, level);
     if ERR_isError(n) {
         eprintln!("compress err: {}", ERR_getErrorName(n));
-        return;
+        return Ok(ExitCode::FAILURE);
     }
-    if let Ok(p) = env::var("WRITE_OUR_FRAME") {
-        fs::write(&p, &compressed[..n]).unwrap();
-        eprintln!("wrote our frame to {}", p);
+    if let Some(p) = env::var_os("WRITE_OUR_FRAME") {
+        fs::write(&p, &compressed[..n])?;
+        eprintln!("wrote our frame to {}", PathBuf::from(p).display());
     }
     let d = ZSTD_decompress(&mut decoded, &compressed[..n]);
     if ERR_isError(d) {
         eprintln!("decompress err: {}", ERR_getErrorName(d));
-        return;
+        return Ok(ExitCode::FAILURE);
     }
     decoded.truncate(d);
     if decoded != payload {
         eprintln!("ROUNDTRIP MISMATCH");
         let first = decoded.iter().zip(payload.iter()).position(|(a, b)| a != b);
         eprintln!("first diff at: {:?}", first);
-        return;
+        return Ok(ExitCode::FAILURE);
     }
     eprintln!("roundtrip OK");
     decoded.resize(payload.len(), 0);
@@ -58,16 +69,18 @@ fn main() {
         let n = ZSTD_compress(&mut compressed, &payload, level);
         if ERR_isError(n) {
             eprintln!("compress err: {}", ERR_getErrorName(n));
-            return;
+            return Ok(ExitCode::FAILURE);
         }
         total_compressed = n;
     }
     if total_compressed == 0 {
         eprintln!("compress err: produced empty frame");
-        return;
+        return Ok(ExitCode::FAILURE);
     }
     let elapsed = start.elapsed();
-    let compress_speed = (payload.len() * iterations) as f64 / elapsed.as_secs_f64() / 1_000_000.0;
+    // Total throughput may exceed a 32-bit byte counter.
+    let megabytes = payload.len() as f64 * iterations as f64 / 1_000_000.0;
+    let compress_speed = megabytes / elapsed.as_secs_f64();
     let ratio = payload.len() as f64 / total_compressed as f64;
     eprintln!(
         "compress L{}: {} -> {} ({:.2}x) | {:.1} MB/s",
@@ -81,7 +94,7 @@ fn main() {
     let d = ZSTD_decompress(&mut decoded, &compressed[..total_compressed]);
     if ERR_isError(d) {
         eprintln!("decompress err: {}", ERR_getErrorName(d));
-        return;
+        return Ok(ExitCode::FAILURE);
     }
     if d != payload.len() || decoded[..d] != payload {
         eprintln!(
@@ -89,17 +102,16 @@ fn main() {
             d,
             payload.len()
         );
-        return;
+        return Ok(ExitCode::FAILURE);
     }
 
     // Decompress benchmark
     let start = Instant::now();
-    let mut total_decoded = 0usize;
     for _ in 0..iterations {
         let d = ZSTD_decompress(&mut decoded, &compressed[..total_compressed]);
         if ERR_isError(d) {
             eprintln!("decompress err: {}", ERR_getErrorName(d));
-            return;
+            return Ok(ExitCode::FAILURE);
         }
         if d != payload.len() {
             eprintln!(
@@ -107,16 +119,16 @@ fn main() {
                 d,
                 payload.len()
             );
-            return;
+            return Ok(ExitCode::FAILURE);
         }
-        total_decoded += d;
     }
     let elapsed = start.elapsed();
     if decoded != payload {
         let first = decoded.iter().zip(payload.iter()).position(|(a, b)| a != b);
         eprintln!("decompress mismatch after benchmark at: {:?}", first);
-        return;
+        return Ok(ExitCode::FAILURE);
     }
-    let decompress_speed = total_decoded as f64 / elapsed.as_secs_f64() / 1_000_000.0;
+    let decompress_speed = megabytes / elapsed.as_secs_f64();
     eprintln!("decompress: {:.1} MB/s", decompress_speed);
+    Ok(ExitCode::SUCCESS)
 }

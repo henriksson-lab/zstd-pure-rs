@@ -248,8 +248,10 @@ pub fn ZSTD_copy8(dst: &mut [u8], src: &[u8]) {
 /// single-borrow.
 #[inline(always)]
 pub fn ZSTD_overlapCopy8(buf: &mut [u8], op: &mut usize, ip: &mut usize, offset: usize) {
-    debug_assert!(*ip <= *op);
-    debug_assert!(*op + 8 <= buf.len());
+    // A safe function: check the contract of the unchecked accesses below
+    // rather than trusting the caller (one compare per call; the decoder's
+    // only caller, `ZSTD_execSequence_rawLit`, always satisfies it).
+    assert!(*ip <= *op && *op <= buf.len() && buf.len() - *op >= 8);
     if offset < 8 {
         // Spread the low bytes until op-ip >= 8. Upstream runs
         // `size_t` arithmetic that can transiently underflow the
@@ -259,6 +261,10 @@ pub fn ZSTD_overlapCopy8(buf: &mut [u8], op: &mut usize, ip: &mut usize, offset:
         const DEC32: [usize; 8] = [0, 1, 2, 1, 4, 4, 4, 4];
         const DEC64: [usize; 8] = [8, 8, 8, 7, 8, 9, 10, 11];
         let sub2 = DEC64[offset];
+        // SAFETY: ip <= op and op + 8 <= len (asserted above). The first
+        // reads are at ip..ip+4 <= op+4, the second at ip + DEC32[offset]
+        // (<= ip + 4) .. +4 <= op + 8, the writes at op..op+8: all inside
+        // `buf`, through one raw pointer.
         unsafe {
             let ptr = buf.as_mut_ptr();
             let op0 = *op;
@@ -281,6 +287,8 @@ pub fn ZSTD_overlapCopy8(buf: &mut [u8], op: &mut usize, ip: &mut usize, offset:
         }
     } else {
         // Non-overlapping 8-byte copy.
+        // SAFETY: ip <= op and op + 8 <= len (asserted above): both 8-byte
+        // ranges lie in `buf`, and the value is read before it is written.
         unsafe {
             let ptr = buf.as_mut_ptr();
             let v = (ptr.add(*ip) as *const [u8; 8]).read_unaligned();
@@ -339,6 +347,11 @@ pub fn ZSTD_updateFseStateWithDInfo(
 
 /// BMI2 variant of `BIT_readBitsFast` used by the BMI2-targeted
 /// sequence decoder. Reads `nbBits` from the container, then skips.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn BIT_readBitsFast_bmi2(
@@ -355,6 +368,11 @@ unsafe fn BIT_readBitsFast_bmi2(
 
 /// BMI2 variant of `BIT_readBits` used by the BMI2-targeted FSE state
 /// update path. Uses `BEXTR` when the request fits in the container.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn BIT_readBits_bmi2(
@@ -373,6 +391,11 @@ unsafe fn BIT_readBits_bmi2(
 }
 
 /// BMI2 specialization of `ZSTD_updateFseStateWithDInfo`.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn ZSTD_updateFseStateWithDInfo_bmi2(
@@ -399,6 +422,18 @@ pub struct seqState_t<'a> {
 /// local copy). Decodes one sequence triplet (litLength, matchLength,
 /// offset), updates repcodes, and (when not the last sequence) advances
 /// the FSE states.
+///
+/// Crate-internal contract of the unchecked table reads (the FSE
+/// decode-table invariant): each table is a slice of at least
+/// `1 + (1 << tableLog)` entries, `tableLog` being its header (slot 0), and
+/// every entry `e` in `1..=1 << tableLog` has
+/// `e.nextState + (1 << e.nbBits) <= 1 << tableLog`; each state was set by
+/// `ZSTD_initFseState` on the same table and only advanced here. Then
+/// every state stays below `1 << tableLog` (`BIT_readBits` masks to
+/// `nbBits`, even on a corrupt stream). `ZSTD_buildFSETable`,
+/// `ZSTD_buildSeqTable_rle`, the default tables and a zeroed table (tableLog
+/// 0) all satisfy it, and the decoder only passes tables from those
+/// (`active_*_table_from` trims them to `1 + (1 << tableLog)`).
 #[inline]
 pub fn ZSTD_decodeSequence(
     seqState: &mut seqState_t,
@@ -416,8 +451,13 @@ pub fn ZSTD_decodeSequence(
     debug_assert!(ll_idx < LLTable.len());
     debug_assert!(ml_idx < MLTable.len());
     debug_assert!(of_idx < OFTable.len());
+    // SAFETY: table_offset is 1 and each state is below `1 << tableLog` of
+    // its table, which holds `1 + (1 << tableLog)` entries (the FSE
+    // decode-table invariant, see above).
     let llDInfo = unsafe { *LLTable.get_unchecked(ll_idx) };
+    // SAFETY: as for LL.
     let mlDInfo = unsafe { *MLTable.get_unchecked(ml_idx) };
+    // SAFETY: as for LL.
     let ofDInfo = unsafe { *OFTable.get_unchecked(of_idx) };
 
     let mut seq = seq_t {
@@ -546,6 +586,12 @@ pub fn ZSTD_decodeSequence(
 
 /// BMI2 specialization of `ZSTD_decodeSequence`. Same control flow as
 /// the portable path, with `BIT_readBitsFast_bmi2` substituted in.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features). The tables and states must satisfy the FSE
+/// decode-table invariant documented on `ZSTD_decodeSequence`.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn ZSTD_decodeSequence_bmi2(
@@ -564,6 +610,7 @@ unsafe fn ZSTD_decodeSequence_bmi2(
     debug_assert!(ll_idx < LLTable.len());
     debug_assert!(ml_idx < MLTable.len());
     debug_assert!(of_idx < OFTable.len());
+    // SAFETY (all three): in range by the FSE decode-table invariant.
     let llDInfo = *LLTable.get_unchecked(ll_idx);
     let mlDInfo = *MLTable.get_unchecked(ml_idx);
     let ofDInfo = *OFTable.get_unchecked(of_idx);
@@ -716,6 +763,10 @@ macro_rules! ZSTD_decodeSequence_bmi2_inline {
         let ll_idx = $stateLL.table_offset + $stateLL.state;
         let ml_idx = $stateML.table_offset + $stateML.state;
         let of_idx = $stateOffb.table_offset + $stateOffb.state;
+        // SAFETY (expanded only inside the BMI2 `unsafe fn` bodies): the
+        // table pointers come from whole table slices (not the 1-entry
+        // header views given to `ZSTD_initFseState`), and the indices are
+        // in range by the FSE decode-table invariant (`ZSTD_decodeSequence`).
         let llDInfo = *$LLTablePtr.add(ll_idx);
         let mlDInfo = *$MLTablePtr.add(ml_idx);
         let ofDInfo = *$OFTablePtr.add(of_idx);
@@ -844,6 +895,8 @@ pub fn ZSTD_execSequence(
     litPtr_offset: usize,
     out_litPtr: &mut usize,
 ) -> usize {
+    // SAFETY: `litBuf` is a separate shared borrow (it cannot overlap the
+    // `&mut` `dst`), readable for `litBuf.len()` bytes.
     unsafe {
         ZSTD_execSequence_rawLit(
             dst,
@@ -863,6 +916,15 @@ pub fn ZSTD_execSequence(
 /// as a `(base, total_len)` pair so a single `*const u8` covers both
 /// the in-DCtx `litBuffer` and the in-`dst` literal regions used by
 /// the split-literal-buffer fast path.
+///
+/// # Safety
+/// `lit_base` must be valid for reads of `lit_len_total` bytes that do not
+/// overlap `dst` and that no write through `dst` invalidates: either a
+/// separate allocation, or bytes past `dst`'s end in the same buffer with
+/// `lit_base` and `dst` derived from one raw pointer (the in-`dst` literal
+/// case). Every other bound (`op`, the sequence lengths, the offset, the
+/// literal position) is checked here against `dst.len()` and
+/// `lit_len_total`.
 #[inline(always)]
 unsafe fn ZSTD_execSequence_rawLit(
     dst: &mut [u8],
@@ -936,6 +998,8 @@ unsafe fn ZSTD_execSequence_rawLit(
             }
         }
     } else {
+        // SAFETY: iLitEnd <= lit_len_total and oLitEnd <= oMatchEnd <= oend
+        // (checked above); the literals do not overlap `dst` (contract).
         std::ptr::copy_nonoverlapping(
             lit_base.add(litPtr_offset),
             dst.as_mut_ptr().add(op),
@@ -1033,6 +1097,9 @@ unsafe fn ZSTD_execSequence_rawLit(
                     }
                 }
             } else {
+                // SAFETY: match_src + ml <= oLitEnd (offset >= ml) and
+                // oLitEnd + ml = oMatchEnd <= oend: both ranges are in
+                // `dst` and disjoint.
                 unsafe {
                     let dst_ptr = dst.as_mut_ptr();
                     std::ptr::copy_nonoverlapping(dst_ptr.add(match_src), dst_ptr.add(oLitEnd), ml);
@@ -1054,6 +1121,9 @@ unsafe fn ZSTD_execSequence_rawLit(
             // `ZSTD_wildcopy(..., ZSTD_overlap_src_before_dst)` for
             // the medium-offset overlap case.
             let mut copied = 0usize;
+            // SAFETY: each stamp writes oLitEnd + copied .. +16 <= oMatchEnd
+            // <= oend and reads 16 bytes `offset` (>= 16) bytes earlier, so
+            // in `dst` and not overlapping its own write.
             unsafe {
                 let dst_ptr = dst.as_mut_ptr();
                 while copied + 16 <= sequence.matchLength {
@@ -1064,6 +1134,8 @@ unsafe fn ZSTD_execSequence_rawLit(
             }
             if copied < sequence.matchLength {
                 if oLitEnd + copied + 16 <= oend {
+                    // SAFETY: the write is bounded by the check above, the
+                    // read lies `offset` (>= 16) bytes before it.
                     unsafe {
                         let dst_ptr = dst.as_mut_ptr();
                         let v =
@@ -1094,6 +1166,9 @@ unsafe fn ZSTD_execSequence_rawLit(
             // overlap-safe while preserving pattern expansion semantics.
             let mut copied = 0usize;
             let remaining = sequence.matchLength - 8;
+            // SAFETY: writes end at out_idx + remaining = oMatchEnd <= oend;
+            // reads start at match_idx < out_idx (the spread keeps them
+            // at least 8 bytes apart), so each stamp stays in `dst`.
             unsafe {
                 let dst_ptr = dst.as_mut_ptr();
                 while copied + 8 <= remaining {
@@ -1113,6 +1188,9 @@ unsafe fn ZSTD_execSequence_rawLit(
 
 /// Rust-only helper: cold fallback path for `ZSTD_execSequence_rawLit`.
 /// Marked `#[cold]` so the optimizer keeps the inline fast path lean.
+///
+/// # Safety
+/// As `ZSTD_execSequence_rawLit`.
 #[cold]
 #[inline(never)]
 unsafe fn ZSTD_execSequence_rawLit_fallback(
@@ -1140,6 +1218,10 @@ unsafe fn ZSTD_execSequence_rawLit_fallback(
 /// Rust-only helper: bounds-precheck-free fast variant of
 /// `ZSTD_execSequence_rawLit`. Called only after the body decoder has
 /// already verified that 16-byte slack exists on both sides.
+///
+/// # Safety
+/// As `ZSTD_execSequence_rawLit_fast_ptr`, with `dst_ptr = dst.as_mut_ptr()`
+/// and `dst_len = dst.len()`.
 #[inline(always)]
 unsafe fn ZSTD_execSequence_rawLit_fast(
     dst: &mut [u8],
@@ -1167,6 +1249,10 @@ unsafe fn ZSTD_execSequence_rawLit_fast(
 /// Rust-only helper: raw-pointer twin of `ZSTD_overlapCopy8`. Used by
 /// the bounds-precheck-free fast sequence executor where the buffer is
 /// already pinned to a `*mut u8`.
+///
+/// # Safety
+/// `ip <= op`, and `ptr` must be valid for reads and writes of
+/// `ptr[ip..op + 8]`.
 #[inline(always)]
 unsafe fn ZSTD_overlapCopy8_ptr(ptr: *mut u8, op: &mut usize, ip: &mut usize, offset: usize) {
     debug_assert!(*ip <= *op);
@@ -1202,6 +1288,19 @@ unsafe fn ZSTD_overlapCopy8_ptr(ptr: *mut u8, op: &mut usize, ip: &mut usize, of
 /// Rust-only helper: raw-pointer twin of
 /// `ZSTD_execSequence_rawLit_fast`. Avoids the `&mut [u8]` borrow so
 /// the split-literal-buffer decoder can write through one pointer.
+///
+/// # Safety
+/// With `oLitEnd = op + litLength` and `dst_len` the buffer length behind
+/// `dst_ptr`, the caller has checked (as the BMI2 bodies do before choosing
+/// this path): `matchLength >= 1`, `offset <= oLitEnd`,
+/// `litPtr_offset + litLength + 16 <= ` the readable length at `lit_base`,
+/// and `op + litLength + matchLength + WILDCOPY_OVERLENGTH <= dst_len`.
+/// The 16-byte literal stamps then stay within those 16 bytes of slack,
+/// the match stamps (16 bytes, or the 8-byte spread for offsets below 16)
+/// within the 32 of output slack, and the match source at or after
+/// `dst_ptr`. The literals must not overlap `dst_ptr[..dst_len]` and both
+/// pointers must be usable while the other is (derived from one pointer,
+/// with no `&mut` reborrow of the buffer in between).
 #[inline(always)]
 unsafe fn ZSTD_execSequence_rawLit_fast_ptr(
     dst_ptr: *mut u8,
@@ -1396,6 +1495,243 @@ pub const MIN_LITERALS_FOR_4_STREAMS: usize = 6;
 /// Upstream packs many decoder-internal caches into one struct; the
 /// Rust port keeps them in the same place so the 1:1 mapping is still
 /// useful to code-complexity-comparator.
+/// Rust-only: where the dictionary bytes copied into a DCtx came from. A
+/// DDict is named by a weak reference to its shared allocation: the
+/// address can't be reused while the key lives, and the content there
+/// never changes (`Arc::make_mut` writes elsewhere when the DDict is
+/// shared, and detaches weak references when it isn't); a
+/// raw dictionary gets a key that is unique for one
+/// `ZSTD_decompress_usingDict` call, during which its bytes are borrowed.
+#[derive(Clone, Default)]
+pub(crate) enum ZSTD_dictKey {
+    #[default]
+    None,
+    DDict(std::sync::Weak<crate::decompress::zstd_ddict::ZSTD_DDict_s>),
+    Call(u64),
+}
+
+impl ZSTD_dictKey {
+    /// Whether both keys name the same, known, dictionary content.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DDict(a), Self::DDict(b)) => std::sync::Weak::ptr_eq(a, b),
+            (Self::Call(a), Self::Call(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// A key no earlier call has used.
+    pub(crate) fn next_call_key() -> u64 {
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Rust-only: the dictionary content in front of a frame (`stream_dict`):
+/// either a copy, or the content of a DDict read in place through its
+/// shared handle, as upstream points at the DDict's buffer.
+#[derive(Clone)]
+pub(crate) enum ZSTD_dictBytes {
+    Owned(Vec<u8>),
+    /// `ZSTD_DDict_dictContent(ddict)[start..end]`.
+    Shared {
+        ddict: crate::decompress::zstd_ddict::ZSTD_DDict,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl Default for ZSTD_dictBytes {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl core::ops::Deref for ZSTD_dictBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared { ddict, start, end } => {
+                &crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(ddict)[*start..*end]
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for ZSTD_dictBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq for ZSTD_dictBytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<[u8]> for ZSTD_dictBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        **self == *other
+    }
+}
+
+impl PartialEq<&[u8]> for ZSTD_dictBytes {
+    fn eq(&self, other: &&[u8]) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<Vec<u8>> for ZSTD_dictBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        **self == other[..]
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for ZSTD_dictBytes {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        **self == other[..]
+    }
+}
+
+impl From<Vec<u8>> for ZSTD_dictBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+}
+
+impl ZSTD_dictBytes {
+    /// Empties it, keeping an owned allocation.
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Owned(bytes) => bytes.clear(),
+            Self::Shared { .. } => *self = Self::Owned(Vec::new()),
+        }
+    }
+
+    /// Drops the first `n` bytes.
+    pub(crate) fn drop_front(&mut self, n: usize) {
+        match self {
+            Self::Owned(bytes) => {
+                bytes.drain(..n);
+            }
+            Self::Shared { start, end, .. } => {
+                assert!(n <= *end - *start);
+                *start += n;
+            }
+        }
+    }
+
+    /// Bytes allocated by the context itself.
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.capacity(),
+            Self::Shared { .. } => 0,
+        }
+    }
+
+    /// The owned allocation (emptied), or a new one.
+    fn take_owned(&mut self) -> Vec<u8> {
+        match core::mem::take(self) {
+            Self::Owned(mut bytes) => {
+                bytes.clear();
+                bytes
+            }
+            Self::Shared { .. } => Vec::new(),
+        }
+    }
+}
+
+/// Rust-only: puts `content` into `dctx.stream_dict` for the dictionary
+/// `key`: taken back from `dict_cache` when the previous frame used the
+/// same dictionary, else copied.
+pub(crate) fn ZSTD_setStreamDict(dctx: &mut ZSTD_DCtx, content: &[u8], key: ZSTD_dictKey) -> usize {
+    if dctx.dict_cache_key.same(&key) && dctx.dict_cache.len() == content.len() {
+        debug_assert!(dctx.dict_cache == content);
+        dctx.stream_dict = ZSTD_dictBytes::Owned(core::mem::take(&mut dctx.dict_cache));
+    } else {
+        // Reuse the allocation of the cache when it holds something else.
+        let mut bytes = dctx.stream_dict.take_owned();
+        if bytes.capacity() == 0 {
+            bytes = core::mem::take(&mut dctx.dict_cache);
+            bytes.clear();
+        }
+        if bytes.try_reserve_exact(content.len()).is_err() {
+            return crate::common::error::ERROR(crate::common::error::ErrorCode::MemoryAllocation);
+        }
+        bytes.extend_from_slice(content);
+        dctx.stream_dict = ZSTD_dictBytes::Owned(bytes);
+    }
+    dctx.dict_cache_key = ZSTD_dictKey::None;
+    dctx.stream_dict_key = key;
+    0
+}
+
+/// Rust-only: makes the content of `ddict` after its header the
+/// dictionary in front of the frame, read in place (no copy).
+pub(crate) fn ZSTD_setStreamDictShared(dctx: &mut ZSTD_DCtx, ddict: &crate::decompress::zstd_ddict::ZSTD_DDict) {
+    let whole = crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(ddict).len();
+    let raw = crate::decompress::zstd_ddict::ZSTD_DDict_rawContent(ddict).len();
+    dctx.stream_dict = ZSTD_dictBytes::Shared {
+        ddict: ddict.clone(),
+        start: whole - raw,
+        end: whole,
+    };
+    dctx.stream_dict_key = ZSTD_dictKey::DDict(ddict.downgrade());
+}
+
+/// Rust-only: the bytes `[0, end)` of the allocation identified by
+/// (`ptr`, `cap`) are initialized. Only in-place operations (writes,
+/// truncation, draining) happen to the allocation while it is recorded,
+/// and none of them de-initializes bytes; every place that replaces
+/// `historyBuffer` with another Vec calls `reset`, and the (`ptr`, `cap`)
+/// check catches reallocation. A clone starts unknown: its Vec is a
+/// different allocation.
+#[derive(Default)]
+pub(crate) struct ZSTD_historyInit {
+    ptr: usize,
+    cap: usize,
+    end: usize,
+}
+
+impl Clone for ZSTD_historyInit {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl ZSTD_historyInit {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Makes `buffer`'s first `len` bytes of allocation initialized
+    /// (`len <= buffer.capacity()`), zeroing only bytes not known to be.
+    pub(crate) fn ensure(&mut self, buffer: &mut Vec<u8>, len: usize) {
+        assert!(len <= buffer.capacity());
+        let known = if self.ptr == buffer.as_ptr() as usize && self.cap == buffer.capacity() {
+            self.end.max(buffer.len())
+        } else {
+            buffer.len()
+        };
+        if len > known {
+            let base = buffer.len();
+            for byte in &mut buffer.spare_capacity_mut()[known - base..len - base] {
+                byte.write(0);
+            }
+        }
+        self.ptr = buffer.as_ptr() as usize;
+        self.cap = buffer.capacity();
+        self.end = known.max(len);
+    }
+}
+
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ZSTD_DCtx {
@@ -1503,7 +1839,7 @@ pub struct ZSTD_DCtx {
     /// `_usingDict` referenced them. Per-frame state: cleared by
     /// `ZSTD_decompressBegin`; the dictionary the context keeps across
     /// frames is `ddict`.
-    pub(crate) stream_dict: Vec<u8>,
+    pub(crate) stream_dict: ZSTD_dictBytes,
     /// Upstream `ddict` / `ddictLocal`: the dictionary referenced by the
     /// context (`ZSTD_DCtx_loadDictionary`, `ZSTD_DCtx_refPrefix`,
     /// `ZSTD_DCtx_refDDict`, `ZSTD_initDStream_using*`), applied to each
@@ -1520,12 +1856,34 @@ pub struct ZSTD_DCtx {
     /// `ZSTD_BLOCKSIZE_MAX` before a frame header has been parsed).
     /// Reset on frame boundaries and on `ZSTD_decompressBegin`.
     pub(crate) historyBuffer: Vec<u8>,
+    /// Rust-only: how far the allocation of `historyBuffer` is known to
+    /// be initialized (`ZSTD_historyInit`), so the spare region a block
+    /// is decoded into is zeroed once, not once per block.
+    pub(crate) historyInit: ZSTD_historyInit,
     /// Rust-only: the first `historyDictLen` bytes of `historyBuffer` are a
     /// copy of the end of `stream_dict`, directly followed by the frame's
     /// output (see `ZSTD_historyEmbedDict`), so the block decoder can read
     /// `[dictionary][history]` as one slice, as upstream reads its extDict
     /// segment in place. Zero when `historyBuffer` holds output only.
     pub(crate) historyDictLen: usize,
+    /// Rust-only: identifies the source of the bytes in `stream_dict`
+    /// (`ZSTD_dictKey`), so that the next frame with the same dictionary
+    /// takes them back from `dict_cache` instead of copying them again
+    /// (upstream only stores pointers per frame). `None` when unknown.
+    pub(crate) stream_dict_key: ZSTD_dictKey,
+    /// Rust-only: the `stream_dict` of the previous frame, set aside by
+    /// `ZSTD_decompressBegin` with its key.
+    pub(crate) dict_cache: Vec<u8>,
+    pub(crate) dict_cache_key: ZSTD_dictKey,
+    /// Rust-only: the dictionary copy at the front of the previous frame's
+    /// `historyBuffer` (`historyDictLen`), set aside at the frame's end
+    /// with its key for the next `ZSTD_historyEmbedDict`.
+    pub(crate) history_dict_cache: Vec<u8>,
+    pub(crate) history_dict_cache_key: ZSTD_dictKey,
+    /// Rust-only: the key `ZSTD_refDictContent` gives the next raw
+    /// dictionary (set for the frames of one `ZSTD_decompress_usingDict`
+    /// call, which all borrow the same bytes); 0 = none.
+    pub(crate) pending_dict_key: u64,
     /// `ZSTD_d_windowLogMax`: public log-form upper bound on the
     /// window size the decoder will accept. Set via
     /// `ZSTD_DCtx_setParameter`.
@@ -1552,6 +1910,16 @@ pub struct ZSTD_DCtx {
     /// Upstream `expectedOutBuffer` for stable-output mode, kept as the
     /// buffer's address, size and position (compared, never dereferenced).
     pub(crate) expectedOutBuffer: (usize, usize, usize),
+    /// Rust-only: with `ZSTD_d_stableOutBuffer`, where the current frame's
+    /// output starts in the (unchanging) output buffer; the frame's earlier
+    /// output there is the prefix the next block reads, as upstream's
+    /// `prefixStart`.
+    pub(crate) stableFrameStart: usize,
+    /// Rust-only: a frame was begun by the caller with the bufferless or
+    /// block-level API (`ZSTD_decompressBegin*`), which may change the
+    /// dictionary before the frame ends; the one-shot and streaming
+    /// decoders clear it after their own begin.
+    pub(crate) bufferlessFrame: bool,
     /// Upstream `refMultipleDDicts` (`ZSTD_d_refMultipleDDicts`).
     pub(crate) refMultipleDDicts: crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e,
     /// Upstream `ddictSet`: DDicts registered by `ZSTD_DCtx_refDDict` when
@@ -1732,11 +2100,18 @@ impl ZSTD_DCtx {
             hostageByte: 0,
             noForwardProgress: 0,
             oversizedDuration: 0,
-            stream_dict: Vec::new(),
+            stream_dict: ZSTD_dictBytes::Owned(Vec::new()),
             ddict: None,
             ddictLocal: false,
             historyBuffer: Vec::new(),
+            historyInit: ZSTD_historyInit::default(),
             historyDictLen: 0,
+            stream_dict_key: ZSTD_dictKey::None,
+            dict_cache: Vec::new(),
+            dict_cache_key: ZSTD_dictKey::None,
+            history_dict_cache: Vec::new(),
+            history_dict_cache_key: ZSTD_dictKey::None,
+            pending_dict_key: 0,
             d_windowLogMax: crate::decompress::zstd_decompress::ZSTD_WINDOWLOG_LIMIT_DEFAULT,
             d_maxWindowSize: (1u64
                 << crate::decompress::zstd_decompress::ZSTD_WINDOWLOG_LIMIT_DEFAULT)
@@ -1747,6 +2122,8 @@ impl ZSTD_DCtx {
                 crate::compress::zstd_compress::ZSTD_forceIgnoreChecksum_e::ZSTD_d_validateChecksum,
             outBufferMode: crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_buffered,
             expectedOutBuffer: (0, 0, 0),
+            stableFrameStart: 0,
+            bufferlessFrame: false,
             refMultipleDDicts:
                 crate::compress::zstd_compress::ZSTD_refMultipleDDicts_e::ZSTD_rmd_refSingleDDict,
             ddictSet: None,
@@ -1789,7 +2166,7 @@ impl ZSTD_DCtx {
 /// Port of `ZSTD_blockSizeMax`. In standalone block decode mode it's
 /// capped at `ZSTD_BLOCKSIZE_MAX`; during frame decoding the frame
 /// header's `blockSizeMax` can lower it further.
-fn ZSTD_blockSizeMax(dctx: &ZSTD_DCtx) -> usize {
+pub(super) fn ZSTD_blockSizeMax(dctx: &ZSTD_DCtx) -> usize {
     if dctx.isFrameDecompression != 0 {
         dctx.blockSizeMax
     } else {
@@ -1868,6 +2245,10 @@ impl Default for ZSTD_decoder_entropy_rep {
 /// and repcodes from `dctx->entropy.rep`. We accept them explicitly as
 /// parameters so `dctx` doesn't need to be borrowed both immutably
 /// (for tables / litBuf) and mutably (for rep[]) at once.
+///
+/// The tables must satisfy the FSE decode-table invariant (see
+/// `ZSTD_decodeSequence`). At most `litBuf.len()` literals are read,
+/// whatever `litSize` says.
 pub fn ZSTD_decompressSequences_body(
     dst: &mut [u8],
     op_start: usize,
@@ -1881,6 +2262,9 @@ pub fn ZSTD_decompressSequences_body(
     MLTable: &[ZSTD_seqSymbol],
     entropy_rep: &mut ZSTD_decoder_entropy_rep,
 ) -> usize {
+    // SAFETY: `litBuf` is a separate borrow, readable for the clamped
+    // `litSize` bytes (unsafe-audit round 10: `litSize` used to be passed
+    // through unchecked, letting the tail copy read past `litBuf`).
     unsafe {
         ZSTD_decompressSequences_body_rawLit(
             dst,
@@ -1889,7 +2273,7 @@ pub fn ZSTD_decompressSequences_body(
             seqSrc,
             nbSeq,
             litBuf.as_ptr(),
-            litSize,
+            litSize.min(litBuf.len()),
             ZSTD_longOffset_e::ZSTD_lo_isRegularOffset,
             LLTable,
             OFTable,
@@ -1902,6 +2286,11 @@ pub fn ZSTD_decompressSequences_body(
 /// Rust-only helper: raw-literal-pointer variant of
 /// `ZSTD_decompressSequences_body`. Forms the unsafe core that the
 /// safe `_body` entry forwards to after splatting `litBuf.as_ptr()`.
+///
+/// # Safety
+/// `lit_base` must satisfy the literal contract of
+/// `ZSTD_execSequence_rawLit` for `litSize` bytes, and the tables the FSE
+/// decode-table invariant (`ZSTD_decodeSequence`).
 unsafe fn ZSTD_decompressSequences_body_rawLit(
     dst: &mut [u8],
     op_start: usize,
@@ -1994,6 +2383,9 @@ unsafe fn ZSTD_decompressSequences_body_rawLit(
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
     if lastLLSize > 0 {
+        // SAFETY: litPtr <= litEnd = litSize (every executed sequence checks
+        // its literal end), op + lastLLSize <= dst.len() (checked above),
+        // and the literals do not overlap `dst` (contract).
         std::ptr::copy_nonoverlapping(lit_base.add(litPtr), dst.as_mut_ptr().add(op), lastLLSize);
         op += lastLLSize;
     }
@@ -2005,6 +2397,12 @@ unsafe fn ZSTD_decompressSequences_body_rawLit(
 /// const-generic `BMI2` flag picks between the portable and BMI2
 /// per-sequence decoders. Handles the seam where literals straddle
 /// the in-dst buffer and the extra-literal scratch.
+///
+/// Unreachable at present: `ZSTD_allocateLiteralsBuffer` never selects
+/// `ZSTD_split` (see the soundness divergence there).
+///
+/// # Safety
+/// As `ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl`.
 unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>(
     dst_ptr: *mut u8,
     dst_len: usize,
@@ -2088,6 +2486,9 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
                     return ERROR(ErrorCode::DstSizeTooSmall);
                 }
                 if leftover != 0 {
+                    // SAFETY: litPtr + leftover = lit_dst_len (in the
+                    // literal region) and op + leftover <= dst_len (checked);
+                    // memmove, through pointers derived from one base.
                     std::ptr::copy(lit_dst_base.add(litPtr), dst_ptr.add(op), leftover);
                     sequence.litLength -= leftover;
                     op += leftover;
@@ -2099,6 +2500,8 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
             let (lit_base, lit_total, lit_ptr_ref) = if using_extra {
                 (lit_extra.as_ptr(), lit_extra.len(), &mut extraPtr)
             } else {
+                // SAFETY: dst_limit <= dst_len, and the slice ends at or
+                // before the literals read through `lit_dst_base` (contract).
                 let dst_limited = std::slice::from_raw_parts_mut(dst_ptr, dst_limit);
                 let oneSeqSize = ZSTD_execSequence_rawLit(
                     dst_limited,
@@ -2119,6 +2522,8 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
             };
             // The literals now come from `lit_extra`; `lit_dst_base` is not
             // used again, so a slice over all of `dst` is fine.
+            // SAFETY: `dst_ptr` is valid for `dst_len` bytes (contract) and
+            // `lit_extra` is a separate allocation.
             let oneSeqSize = ZSTD_execSequence_rawLit(
                 std::slice::from_raw_parts_mut(dst_ptr, dst_len),
                 op,
@@ -2150,16 +2555,28 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
             return ERROR(ErrorCode::DstSizeTooSmall);
         }
         if last != 0 {
+            // SAFETY: litPtr + last = lit_dst_len, op + last <= dst_len;
+            // memmove through pointers derived from one base.
             std::ptr::copy(lit_dst_base.add(litPtr), dst_ptr.add(op), last);
             op += last;
         }
         extraPtr = 0;
     }
-    let last = litSize - lit_dst_len - extraPtr;
+    // Checked: an unchecked `litSize - lit_dst_len - extraPtr` that wrapped
+    // would turn into a huge copy length (unsafe-audit round 10).
+    let Some(last) = litSize
+        .checked_sub(lit_dst_len)
+        .and_then(|v| v.checked_sub(extraPtr))
+        .filter(|&v| v <= lit_extra.len() - extraPtr)
+    else {
+        return ERROR(ErrorCode::CorruptionDetected);
+    };
     if op + last > dst_len {
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
     if last != 0 {
+        // SAFETY: extraPtr + last <= lit_extra.len() and op + last <= dst_len
+        // (checked above); `lit_extra` is a separate allocation.
         std::ptr::copy_nonoverlapping(lit_extra.as_ptr().add(extraPtr), dst_ptr.add(op), last);
         op += last;
     }
@@ -2169,6 +2586,12 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl<const BMI2: bool>
 /// Rust-only helper: split-literal-buffer variant of `ZSTD_execSequence`.
 /// Walks the seam between the in-dst literal region and the extra
 /// scratch buffer when a single sequence's literals straddle them.
+///
+/// # Safety
+/// As `ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl` (the pointer
+/// and length contract of the split-literal functions); `*litPtr <=
+/// lit_dst_len` and `*extraPtr <= lit_extra.len()`, as left by earlier
+/// calls.
 #[inline(always)]
 unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
     dst_ptr: *mut u8,
@@ -2192,6 +2615,8 @@ unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
             return ERROR(ErrorCode::DstSizeTooSmall);
         }
         if leftover != 0 {
+            // SAFETY: *litPtr + leftover = lit_dst_len, op + leftover <=
+            // dst_len (checked); memmove through pointers from one base.
             std::ptr::copy(
                 lit_dst_base.add(*litPtr),
                 dst_ptr.add(op),
@@ -2206,6 +2631,8 @@ unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
 
     let oneSeqSize = if *using_extra {
         // `lit_dst_base` is not used once the extra buffer is in use.
+        // SAFETY: `dst_ptr` is valid for `dst_len` bytes (contract);
+        // `lit_extra` is a separate allocation.
         ZSTD_execSequence_rawLit(
             std::slice::from_raw_parts_mut(dst_ptr, dst_len),
             op,
@@ -2218,6 +2645,9 @@ unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
         )
     } else {
         // Covers `dst[..dst_limit]` only; the literals lie at or after it.
+        // SAFETY: dst_limit <= dst_len and the literal region starts at or
+        // after dst_limit (contract), so the slice and `lit_dst_base` reads
+        // are disjoint.
         let dst_limited = std::slice::from_raw_parts_mut(dst_ptr, dst_limit);
         ZSTD_execSequence_rawLit(
             dst_limited,
@@ -2238,6 +2668,9 @@ unsafe fn ZSTD_execSequenceSplitLitBuffer_raw(
 
 /// Rust-only helper: portable specialization of
 /// `ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl::<false>`.
+///
+/// # Safety
+/// As `ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl`.
 unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw(
     dst_ptr: *mut u8,
     dst_len: usize,
@@ -2278,6 +2711,12 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw(
 
 /// Rust-only helper: BMI2 specialization of
 /// `ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl::<true>`.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features). Otherwise as
+/// `ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl`.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_bmi2_raw(
@@ -2320,6 +2759,12 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_bmi2_raw(
 
 /// Rust-only helper: BMI2-targeted body of `ZSTD_decompressSequences`.
 /// Forwards to `_body_bmi2_rawLit` after splatting the literal pointer.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features). `litSize <= litBuf.len()`, and the tables satisfy
+/// the FSE decode-table invariant (`ZSTD_decodeSequence`).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn ZSTD_decompressSequences_body_bmi2_impl(
@@ -2355,6 +2800,12 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_impl(
 /// Rust-only helper: raw-literal-pointer BMI2 body. Splits the path
 /// based on whether `ext_history` is empty so the hot no-ext-dict path
 /// gets its own monomorphized routine.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features). `lit_base`, `litSize` and the tables as for
+/// `ZSTD_decompressSequences_body_rawLit`.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn ZSTD_decompressSequences_body_bmi2_rawLit(
@@ -2444,6 +2895,8 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_rawLit(
                 && op + sequenceLength + WILDCOPY_OVERLENGTH <= dst.len()
                 && offset <= oLitEnd
             {
+                // SAFETY: the four conditions above are the fast executor's
+                // precondition (`offset <= oLitEnd`: no ext-history source).
                 let oneSeqSize = ZSTD_execSequence_rawLit_fast(
                     dst,
                     op,
@@ -2492,6 +2945,8 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_rawLit(
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
     if lastLLSize > 0 {
+        // SAFETY: litPtr <= litEnd, op + lastLLSize <= dst.len(); the
+        // literals do not overlap `dst` (contract).
         std::ptr::copy_nonoverlapping(lit_base.add(litPtr), dst.as_mut_ptr().add(op), lastLLSize);
         op += lastLLSize;
     }
@@ -2501,6 +2956,13 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_rawLit(
 /// Rust-only helper: no-ext-dict specialization of the BMI2 sequence
 /// decoder body. Hot path for one-shot frames that don't reach into a
 /// dictionary or prior streaming-block tail.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features). `lit_base`, `litSize` and the tables as for
+/// `ZSTD_decompressSequences_body_rawLit`; each table pointer comes from a
+/// whole table slice.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[inline(never)]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -2538,6 +3000,9 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_noExt_rawLit(
             return ERROR(ErrorCode::CorruptionDetected);
         }
 
+        // SAFETY (the three header views): each table pointer comes from a
+        // non-empty table slice; `ZSTD_initFseState` reads only slot 0 (the
+        // header), and the shared views end before any later access.
         ZSTD_initFseState(
             &mut stateLL,
             &mut DStream,
@@ -2586,6 +3051,9 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_noExt_rawLit(
                 && op + sequenceLength + WILDCOPY_OVERLENGTH <= dst_len
                 && offset <= oLitEnd
             {
+                // SAFETY: the four conditions above are the precondition of
+                // the fast executor; `dst_ptr` is current (re-derived after
+                // every reborrow of `dst`).
                 let oneSeqSize = ZSTD_execSequence_rawLit_fast_ptr(
                     dst_ptr,
                     op,
@@ -2638,6 +3106,9 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_noExt_rawLit(
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
     if lastLLSize > 0 {
+        // SAFETY: litPtr <= litSize (fast path: litPtr + litLength + 16 <=
+        // litSize; fallback: checked), op + lastLLSize <= dst.len(); the
+        // literals do not overlap `dst` (contract).
         std::ptr::copy_nonoverlapping(lit_base.add(litPtr), dst.as_mut_ptr().add(op), lastLLSize);
         op += lastLLSize;
     }
@@ -2662,12 +3133,16 @@ fn ZSTD_decompressSequences_body_bmi2(
     MLTable: &[ZSTD_seqSymbol],
     entropy_rep: &mut ZSTD_decoder_entropy_rep,
 ) -> usize {
+    // At most `litBuf.len()` literals are readable (unsafe-audit round 10).
+    let litSize = litSize.min(litBuf.len());
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     {
         if std::is_x86_feature_detected!("bmi1")
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
         {
+            // SAFETY: the CPU features were just detected; litSize <=
+            // litBuf.len().
             return unsafe {
                 ZSTD_decompressSequences_body_bmi2_impl(
                     dst,
@@ -2687,6 +3162,7 @@ fn ZSTD_decompressSequences_body_bmi2(
         }
     }
 
+    // SAFETY: `litBuf` is a separate borrow, readable for `litSize` bytes.
     unsafe {
         ZSTD_decompressSequences_body_rawLit(
             dst,
@@ -2719,6 +3195,8 @@ fn ZSTD_decompressSequences_body_withLongOffset(
     MLTable: &[ZSTD_seqSymbol],
     entropy_rep: &mut ZSTD_decoder_entropy_rep,
 ) -> usize {
+    // SAFETY: `litBuf` is a separate borrow, readable for the clamped
+    // length.
     unsafe {
         ZSTD_decompressSequences_body_rawLit(
             dst,
@@ -2727,7 +3205,7 @@ fn ZSTD_decompressSequences_body_withLongOffset(
             seqSrc,
             nbSeq,
             litBuf.as_ptr(),
-            litSize,
+            litSize.min(litBuf.len()),
             isLongOffset,
             LLTable,
             OFTable,
@@ -2849,6 +3327,10 @@ fn ZSTD_prefetchMatch_rust(
 ) -> usize {
     prefetchPos += sequence.litLength;
 
+    // SAFETY: both `add`s stay inside their slices (1 <= into_ext <=
+    // ext_history.len(), idx < dst.len()); `_mm_prefetch` (SSE, baseline on
+    // x86_64) is only a hint and never dereferences, so the second line may
+    // lie past the allocation (`wrapping_add`).
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     unsafe {
         use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
@@ -2887,7 +3369,14 @@ fn ZSTD_prefetchMatch_rust(
 /// upstream also uses this body as the "prefetch" decoder. It decodes
 /// a small ring of sequences ahead of execution to give long-distance
 /// matches more time to reach cache.
-fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
+///
+/// # Safety
+/// With `BMI2`, the CPU must support `bmi1`, `bmi2` and `lzcnt`: the
+/// `<true>` instance runs the `#[target_feature]` sequence decoder without
+/// checking (unsafe-audit round 10: this used to be a safe fn, so safe code
+/// could reach that decoder on any CPU). The tables must satisfy the FSE
+/// decode-table invariant (`ZSTD_decodeSequence`).
+unsafe fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
     dst: &mut [u8],
     op_start: usize,
     ext_history: &[u8],
@@ -2901,7 +3390,8 @@ fn ZSTD_decompressSequencesLong_body_impl<const BMI2: bool>(
     MLTable: &[ZSTD_seqSymbol],
     entropy_rep: &mut ZSTD_decoder_entropy_rep,
 ) -> usize {
-    // SAFETY: `litBuf` is a separate borrow, readable for `litSize` bytes.
+    // SAFETY: `litBuf` is a separate borrow, readable for the clamped
+    // `litSize` bytes; the CPU condition is this function's own contract.
     unsafe {
         ZSTD_decompressSequencesLong_body_rawLit_impl::<BMI2>(
             dst,
@@ -3095,6 +3585,8 @@ unsafe fn ZSTD_decompressSequencesLong_body_rawLit_impl<const BMI2: bool>(
         return ERROR(ErrorCode::DstSizeTooSmall);
     }
     if lastLLSize > 0 {
+        // SAFETY: litPtr <= litEnd (each executed sequence checks its
+        // literal end), op + lastLLSize <= dst.len(); no overlap (contract).
         std::ptr::copy_nonoverlapping(lit_base.add(litPtr), dst.as_mut_ptr().add(op), lastLLSize);
         op += lastLLSize;
     }
@@ -3117,20 +3609,23 @@ pub fn ZSTD_decompressSequencesLong_body(
     MLTable: &[ZSTD_seqSymbol],
     entropy_rep: &mut ZSTD_decoder_entropy_rep,
 ) -> usize {
-    ZSTD_decompressSequencesLong_body_impl::<false>(
-        dst,
-        op_start,
-        ext_history,
-        seqSrc,
-        nbSeq,
-        litBuf,
-        litSize,
-        ZSTD_longOffset_e::ZSTD_lo_isRegularOffset,
-        LLTable,
-        OFTable,
-        MLTable,
-        entropy_rep,
-    )
+    // SAFETY: the portable instance needs no CPU feature.
+    unsafe {
+        ZSTD_decompressSequencesLong_body_impl::<false>(
+            dst,
+            op_start,
+            ext_history,
+            seqSrc,
+            nbSeq,
+            litBuf,
+            litSize,
+            ZSTD_longOffset_e::ZSTD_lo_isRegularOffset,
+            LLTable,
+            OFTable,
+            MLTable,
+            entropy_rep,
+        )
+    }
 }
 
 /// Rust-only helper: split-literal-buffer long-prefetch body. The
@@ -3143,7 +3638,14 @@ pub fn ZSTD_decompressSequencesLong_body(
 /// `lit_dst_base` for reads of `lit_dst_len` bytes inside that buffer at or
 /// after `dst_limit`, both derived from the same pointer; the caller must
 /// not use another reference to the buffer during the call. The same holds
-/// for the other split-literal functions.
+/// for the other split-literal functions. `dst_limit <= dst_len`; the tables
+/// satisfy the FSE decode-table invariant (`ZSTD_decodeSequence`); with
+/// `BMI2`, the CPU must support `bmi1`, `bmi2` and `lzcnt`. The tail
+/// literal count is checked (`litSize` need not match `lit_dst_len +
+/// lit_extra.len()`).
+///
+/// Unreachable at present: `ZSTD_allocateLiteralsBuffer` never selects
+/// `ZSTD_split`.
 unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>(
     dst_ptr: *mut u8,
     dst_len: usize,
@@ -3200,6 +3702,8 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
 
         while seqNb < seqAdvance {
             let sequence = if BMI2 {
+                // SAFETY: with `BMI2` the caller guarantees the CPU features;
+                // tables per this function's contract.
                 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
                 unsafe {
                     ZSTD_decodeSequence_bmi2(
@@ -3225,6 +3729,9 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
                     seqNb + 1 == total,
                 )
             };
+            // `from_raw_parts` (here and below): `dst_ptr` is valid for
+            // `dst_len` bytes; the shared view only feeds prefetch address
+            // computation and ends before the next write.
             prefetchPos = ZSTD_prefetchMatch_rust(
                 prefetchPos,
                 sequence,
@@ -3237,6 +3744,7 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
 
         while seqNb < total {
             let sequence = if BMI2 {
+                // SAFETY: as above.
                 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
                 unsafe {
                     ZSTD_decodeSequence_bmi2(
@@ -3264,6 +3772,8 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
             };
             let execute_idx = (seqNb - STORED_SEQS) & STORED_SEQS_MASK;
             let mut queued = sequences[execute_idx];
+            // SAFETY: pointers and lengths per this function's contract;
+            // litPtr / extraPtr only advance through checked executions.
             let oneSeqSize = unsafe {
                 ZSTD_execSequenceSplitLitBuffer_raw(
                     dst_ptr,
@@ -3302,6 +3812,7 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
         let mut finish = total - seqAdvance;
         while finish < total {
             let mut sequence = sequences[finish & STORED_SEQS_MASK];
+            // SAFETY: as above.
             let oneSeqSize = unsafe {
                 ZSTD_execSequenceSplitLitBuffer_raw(
                     dst_ptr,
@@ -3330,6 +3841,9 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
         entropy_rep.rep[2] = seqState.prevOffset[2] as u32;
     }
 
+    // SAFETY: as in `ZSTD_decompressSequences_bodySplitLitBuffer_raw_impl`:
+    // both copies are bounded by the checks just before them, the first is
+    // a memmove inside the one buffer, the second reads `lit_extra`.
     unsafe {
         if !using_extra {
             let last = lit_dst_len - litPtr;
@@ -3342,7 +3856,14 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
             }
             extraPtr = 0;
         }
-        let last = litSize - lit_dst_len - extraPtr;
+        // Checked, as in the non-prefetch split body (unsafe-audit round 10).
+        let Some(last) = litSize
+            .checked_sub(lit_dst_len)
+            .and_then(|v| v.checked_sub(extraPtr))
+            .filter(|&v| v <= lit_extra.len() - extraPtr)
+        else {
+            return ERROR(ErrorCode::CorruptionDetected);
+        };
         if op + last > dst_len {
             return ERROR(ErrorCode::DstSizeTooSmall);
         }
@@ -3361,6 +3882,11 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
 
 /// Rust-only helper: BMI2-targeted long-prefetch body. Forwards to
 /// `_body_impl::<true>`.
+///
+/// # Safety
+/// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
+/// with `is_x86_feature_detected!` or are themselves compiled with
+/// these features). The tables as for `ZSTD_decompressSequencesLong_body_impl`.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
 unsafe fn ZSTD_decompressSequencesLong_body_bmi2_impl(
@@ -3506,6 +4032,8 @@ pub fn ZSTD_decompressSequencesLong_bmi2(
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
         {
+            // SAFETY: the CPU features were just detected; `litSize` is
+            // clamped to `litBuf.len()` inside.
             return unsafe {
                 ZSTD_decompressSequencesLong_body_bmi2_impl(
                     dst,
@@ -3905,6 +4433,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         // itself as `&mut` would invalidate `lit_base`).
         let dst_len = dst.len();
         let dst_ptr = dst.as_mut_ptr();
+        // SAFETY: lit_abs <= dst.len() (asserted above).
         let lit_base = unsafe { dst_ptr.add(lit_abs) as *const u8 };
         if usePrefetchDecoder {
             #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -3913,6 +4442,10 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
                 && std::is_x86_feature_detected!("bmi2")
                 && std::is_x86_feature_detected!("lzcnt")
             {
+                // SAFETY: the CPU features were just detected; `dst_ptr` and `lit_base` come from
+                // one
+                // pointer, `dst` is not used meanwhile, and the ranges were
+                // asserted above (split-literal contract); active tables.
                 let rc = unsafe {
                     ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl::<true>(
                         dst_ptr,
@@ -3935,6 +4468,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
                 };
                 return finish_block(dctx, nbSeq, rc);
             }
+            // SAFETY: `dst_ptr` and `lit_base` come from one
+            // pointer, `dst` is not used meanwhile, and the ranges were
+            // asserted above (split-literal contract); active tables.
             let rc = unsafe {
                 ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl::<false>(
                     dst_ptr,
@@ -3964,6 +4500,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
         {
+            // SAFETY: the CPU features were just detected; `dst_ptr` and `lit_base` come from one
+            // pointer, `dst` is not used meanwhile, and the ranges were
+            // asserted above (split-literal contract); active tables.
             let rc = unsafe {
                 ZSTD_decompressSequences_bodySplitLitBuffer_bmi2_raw(
                     dst_ptr,
@@ -3986,6 +4525,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
             };
             return finish_block(dctx, nbSeq, rc);
         }
+        // SAFETY: `dst_ptr` and `lit_base` come from one
+        // pointer, `dst` is not used meanwhile, and the ranges were
+        // asserted above (split-literal contract); active tables.
         let rc = unsafe {
             ZSTD_decompressSequences_bodySplitLitBuffer_raw(
                 dst_ptr,
@@ -4017,7 +4559,11 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         // both lie in `dst` and not overlap.
         assert!(out_limit <= lit_abs && lit_abs + litSize <= dst.len());
         let dst_ptr = dst.as_mut_ptr();
+        // SAFETY: lit_abs <= dst.len() (asserted above).
         let lit_base = unsafe { dst_ptr.add(lit_abs) as *const u8 };
+        // SAFETY: out_limit <= lit_abs <= dst.len(); `dst` itself is not used
+        // while `dst_limited` and `lit_base` (both from `dst_ptr`) are, and
+        // the slice's retag covers only bytes before the literals.
         let dst_limited = unsafe { std::slice::from_raw_parts_mut(dst_ptr, out_limit) };
         if usePrefetchDecoder {
             #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -4026,6 +4572,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
                 && std::is_x86_feature_detected!("bmi2")
                 && std::is_x86_feature_detected!("lzcnt")
             {
+                // SAFETY: the CPU features were just detected; `dst_limited` ends at or before the
+                // literals read through `lit_base` (asserted above), both derived
+                // from `dst_ptr`; active tables.
                 let rc = unsafe {
                     ZSTD_decompressSequencesLong_body_rawLit_impl::<true>(
                         dst_limited,
@@ -4044,6 +4593,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
                 };
                 return finish_block(dctx, nbSeq, rc);
             }
+            // SAFETY: `dst_limited` ends at or before the
+            // literals read through `lit_base` (asserted above), both derived
+            // from `dst_ptr`; active tables.
             let rc = unsafe {
                 ZSTD_decompressSequencesLong_body_rawLit_impl::<false>(
                     dst_limited,
@@ -4068,6 +4620,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
         {
+            // SAFETY: the CPU features were just detected; `dst_limited` ends at or before the
+            // literals read through `lit_base` (asserted above), both derived
+            // from `dst_ptr`; active tables.
             let rc = unsafe {
                 ZSTD_decompressSequences_body_bmi2_rawLit(
                     dst_limited,
@@ -4086,6 +4641,9 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
             };
             return finish_block(dctx, nbSeq, rc);
         }
+        // SAFETY: `dst_limited` ends at or before the
+        // literals read through `lit_base` (asserted above), both derived
+        // from `dst_ptr`; active tables.
         let rc = unsafe {
             ZSTD_decompressSequences_body_rawLit(
                 dst_limited,
@@ -4114,7 +4672,29 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
         {
-            let rc = ZSTD_decompressSequencesLong_body_impl::<true>(
+            // SAFETY: the CPU features were just detected; the active
+            // tables satisfy the FSE decode-table invariant.
+            let rc = unsafe {
+                ZSTD_decompressSequencesLong_body_impl::<true>(
+                    dst,
+                    op_start,
+                    ext_history,
+                    &src[ip..ip + srcSize],
+                    nbSeq,
+                    lit_snapshot,
+                    litSize,
+                    isLongOffset,
+                    LL,
+                    OF,
+                    ML,
+                    entropy_rep,
+                )
+            };
+            return finish_block(dctx, nbSeq, rc);
+        }
+        // SAFETY: the portable instance needs no CPU feature; tables as above.
+        let rc = unsafe {
+            ZSTD_decompressSequencesLong_body_impl::<false>(
                 dst,
                 op_start,
                 ext_history,
@@ -4127,23 +4707,8 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
                 OF,
                 ML,
                 entropy_rep,
-            );
-            return finish_block(dctx, nbSeq, rc);
-        }
-        let rc = ZSTD_decompressSequencesLong_body_impl::<false>(
-            dst,
-            op_start,
-            ext_history,
-            &src[ip..ip + srcSize],
-            nbSeq,
-            lit_snapshot,
-            litSize,
-            isLongOffset,
-            LL,
-            OF,
-            ML,
-            entropy_rep,
-        );
+            )
+        };
         return finish_block(dctx, nbSeq, rc);
     }
     if ZSTD_DCtx_get_bmi2(dctx) != 0 {
@@ -4845,8 +5410,10 @@ pub fn ZSTD_buildFSETable(
     // Rust: stack-allocate the scratch that C takes via workspace.
     // Both buffers are fully written in their used ranges before being read.
     let mut symbolNext: [core::mem::MaybeUninit<u16>; (MaxSeq + 1) as usize] =
+        // SAFETY: an array of `MaybeUninit` needs no initialization.
         unsafe { core::mem::MaybeUninit::uninit().assume_init() };
     let mut spread: [core::mem::MaybeUninit<u8>; 1 << 9] =
+        // SAFETY: an array of `MaybeUninit` needs no initialization.
         unsafe { core::mem::MaybeUninit::uninit().assume_init() }; // MaxFSELog
     let dt_ptr = dt.as_mut_ptr();
     let nc_ptr = normalizedCounter.as_ptr();
@@ -4859,14 +5426,18 @@ pub fn ZSTD_buildFSETable(
     let largeLimit: i16 = 1 << (tableLog - 1);
 
     for s in 0..maxSV1 {
+        // SAFETY: s < maxSV1 <= normalizedCounter.len() (asserted).
         let nc = unsafe { *nc_ptr.add(s) };
         if nc == -1 {
             // Lowprob symbol: place it at `highThreshold` and walk the
             // sink index down.
+            // SAFETY: at most `tableSize` counts are -1 (the counts sum to tableSize), so 0 <=
+            // highThreshold < tableSize < dt.len().
             unsafe {
                 (*dt_ptr.add(1 + highThreshold as usize)).baseValue = s as u32;
             }
             highThreshold -= 1;
+            // SAFETY: s < maxSV1 <= MaxSeq + 1 = symbolNext.len().
             unsafe {
                 *symbol_next_ptr.add(s) = 1;
             }
@@ -4874,6 +5445,7 @@ pub fn ZSTD_buildFSETable(
             if nc >= largeLimit {
                 fastMode = 0;
             }
+            // SAFETY: s < maxSV1 <= MaxSeq + 1 = symbolNext.len().
             unsafe {
                 *symbol_next_ptr.add(s) = nc as u16;
             }
@@ -4892,9 +5464,12 @@ pub fn ZSTD_buildFSETable(
         // Fast path: lay down in order, then spread.
         let mut pos: usize = 0;
         for s in 0..maxSV1 {
+            // SAFETY: s < maxSV1 <= normalizedCounter.len() (asserted).
             let nc = unsafe { *nc_ptr.add(s) };
             let n = nc as i32;
             for i in 0..n as usize {
+                // SAFETY: the positive counts sum to tableSize <= 512 = spread.len() (no -1 count
+                // on this path).
                 unsafe {
                     *spread_ptr.add(pos + i) = s as u8;
                 }
@@ -4908,6 +5483,8 @@ pub fn ZSTD_buildFSETable(
         while s < tableSize {
             for u in 0..2 {
                 let uPos = (position + (u * step)) & tableMask;
+                // SAFETY: uPos <= tableMask, so 1 + uPos < dt.len(); s + u < tableSize, and
+                // spread[..tableSize] was written above.
                 unsafe {
                     (*dt_ptr.add(1 + uPos)).baseValue = *spread_ptr.add(s + u) as u32;
                 }
@@ -4919,8 +5496,10 @@ pub fn ZSTD_buildFSETable(
         // Slow path with lowprob region skipping.
         let mut position: usize = 0;
         for s in 0..maxSV1 {
+            // SAFETY: s < maxSV1 <= normalizedCounter.len() (asserted).
             let nc = unsafe { *nc_ptr.add(s) };
             for _ in 0..nc {
+                // SAFETY: position <= tableMask, so 1 + position < dt.len().
                 unsafe {
                     (*dt_ptr.add(1 + position)).baseValue = s as u32;
                 }
@@ -4934,9 +5513,14 @@ pub fn ZSTD_buildFSETable(
 
     // Build decoding entries.
     for u in 0..tableSize {
+        // SAFETY: u < tableSize < dt.len(); no other reference to the entry is live.
         let entry = unsafe { &mut *dt_ptr.add(1 + u) };
         let symbol = entry.baseValue as usize;
+        // SAFETY: every cell got a symbol < maxSV1 (the odd step visits each cell once: all
+        // tableSize cells are written, by the spread or the low-probability loop), and
+        // symbolNext[..maxSV1] was written in the first loop.
         let nextState = unsafe { *symbol_next_ptr.add(symbol) };
+        // SAFETY: as for the read just above.
         unsafe {
             *symbol_next_ptr.add(symbol) = nextState + 1;
         }
@@ -4945,6 +5529,7 @@ pub fn ZSTD_buildFSETable(
         let newState = (((nextState as u32) << nbBits) - tableSize as u32) as u16;
         entry.nbBits = nbBits;
         entry.nextState = newState;
+        // SAFETY: symbol < maxSV1 <= nbAdditionalBits.len(), baseValue.len() (asserted).
         unsafe {
             entry.nbAdditionalBits = *nb_additional_bits_ptr.add(symbol);
             entry.baseValue = *base_value_ptr.add(symbol);
@@ -5054,12 +5639,10 @@ pub fn ZSTD_buildSeqTable(
             if let Some(t) = defaultTable {
                 // Copy the default table into DTableSpace so callers
                 // can read it through the same `&[ZSTD_seqSymbol]`.
+                // Safe copy (was `ptr::copy_nonoverlapping`; the borrows
+                // already guarantee the two tables are disjoint).
                 let len = t.len().min(DTableSpace.len());
-                if len > 0 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(t.as_ptr(), DTableSpace.as_mut_ptr(), len);
-                    }
-                }
+                DTableSpace[..len].copy_from_slice(&t[..len]);
             }
             0
         }
@@ -6653,5 +7236,176 @@ mod tests {
                 "bmi2 {bmi2}"
             );
         }
+    }
+}
+
+/// Unsafe-audit round 10 (`docs/UNSAFE_AUDIT_decompress.md`): crate-internal
+/// safe functions whose unchecked accesses trusted unchecked arguments.
+/// Before the fixes, Miri reported each of D1-D3 as undefined behaviour
+/// (D1 in a `--release` build, where the `debug_assert` is gone).
+#[cfg(test)]
+mod audit_round10_unsafe {
+    use super::*;
+
+    /// D1: `ZSTD_overlapCopy8` wrote 8 bytes at `op` with only a
+    /// `debug_assert` for `op + 8 <= buf.len()`.
+    #[test]
+    #[should_panic]
+    fn r10_overlap_copy8_rejects_out_of_range_op() {
+        let mut buf = [0u8; 8];
+        let (mut op, mut ip) = (4usize, 0usize);
+        ZSTD_overlapCopy8(&mut buf, &mut op, &mut ip, 16);
+    }
+
+    #[test]
+    fn r10_overlap_copy8_in_range_spreads_pattern() {
+        let mut buf = *b"abc\0\0\0\0\0\0\0\0";
+        let (mut op, mut ip) = (3usize, 0usize);
+        ZSTD_overlapCopy8(&mut buf, &mut op, &mut ip, 3);
+        assert_eq!(&buf, b"abcabcabcab");
+        assert_eq!(op, 11);
+    }
+
+    /// D2: the safe sequence bodies passed `litSize` on as the readable
+    /// length of `litBuf` without comparing the two; the tail copy read
+    /// 60 bytes past a 4-byte buffer.
+    #[test]
+    fn r10_sequences_body_lit_size_clamped_to_lit_buf() {
+        let mut dst = vec![0u8; 256];
+        let lit = [7u8; 4];
+        let mut rep = ZSTD_decoder_entropy_rep::default();
+        let n = ZSTD_decompressSequences_body(
+            &mut dst,
+            0,
+            &[],
+            &[],
+            0,
+            &lit,
+            64,
+            default_ll_dtable(),
+            default_of_dtable(),
+            default_ml_dtable(),
+            &mut rep,
+        );
+        assert_eq!(n, 4);
+        assert_eq!(&dst[..5], &[7, 7, 7, 7, 0]);
+        let mut rep = ZSTD_decoder_entropy_rep::default();
+        let n = ZSTD_decompressSequences_body_withLongOffset(
+            &mut dst,
+            0,
+            &[],
+            &[],
+            0,
+            &lit,
+            64,
+            ZSTD_longOffset_e::ZSTD_lo_isRegularOffset,
+            default_ll_dtable(),
+            default_of_dtable(),
+            default_ml_dtable(),
+            &mut rep,
+        );
+        assert_eq!(n, 4);
+        let mut rep = ZSTD_decoder_entropy_rep::default();
+        let n = ZSTD_decompressSequences_body_bmi2(
+            &mut dst,
+            0,
+            &[],
+            &[],
+            0,
+            &lit,
+            64,
+            ZSTD_longOffset_e::ZSTD_lo_isRegularOffset,
+            default_ll_dtable(),
+            default_of_dtable(),
+            default_ml_dtable(),
+            &mut rep,
+        );
+        assert_eq!(n, 4);
+    }
+
+    /// D3: `ZSTD_decompressSequencesLong_body_impl::<true>` was a safe fn
+    /// running the `#[target_feature(bmi1,bmi2,lzcnt)]` sequence decoder
+    /// without a CPU check (Miri: "calling a function that requires
+    /// unavailable target features"). It is now an `unsafe fn`; safe code
+    /// goes through the detecting dispatcher, which must agree with the
+    /// portable body.
+    #[test]
+    fn r10_long_body_bmi2_dispatcher_matches_portable() {
+        let lit = [7u8; 64];
+        let seq = [0x55u8, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x81];
+        let run = |bmi2: bool| {
+            let mut dst = vec![0u8; 256];
+            let mut rep = ZSTD_decoder_entropy_rep::default();
+            let n = if bmi2 {
+                ZSTD_decompressSequencesLong_bmi2(
+                    &mut dst,
+                    0,
+                    &[],
+                    &seq,
+                    1,
+                    &lit,
+                    lit.len(),
+                    default_ll_dtable(),
+                    default_of_dtable(),
+                    default_ml_dtable(),
+                    &mut rep,
+                )
+            } else {
+                ZSTD_decompressSequencesLong_body(
+                    &mut dst,
+                    0,
+                    &[],
+                    &seq,
+                    1,
+                    &lit,
+                    lit.len(),
+                    default_ll_dtable(),
+                    default_of_dtable(),
+                    default_ml_dtable(),
+                    &mut rep,
+                )
+            };
+            (n, dst, rep.rep)
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    /// Split-literal tail: `litSize - lit_dst_len - extraPtr` was unchecked
+    /// (dead code today, as `ZSTD_split` is never selected); a short
+    /// `litSize` wrapped to a huge copy length.
+    #[test]
+    fn r10_split_lit_tail_rejects_short_lit_size() {
+        let dst_limit = 64usize;
+        let lit_at = 80usize;
+        let lit_dst_len = 12usize;
+        let mut buf = vec![0u8; 128];
+        let lit_extra = vec![0u8; 64];
+        let mut rep = ZSTD_decoder_entropy_rep::default();
+        let dst: &mut [u8] = &mut buf;
+        let dst_len = dst.len();
+        let dst_ptr = dst.as_mut_ptr();
+        // SAFETY: one pointer for the output and the in-buffer literals,
+        // which lie after `dst_limit`; `buf` is not used during the call.
+        let rc = unsafe {
+            ZSTD_decompressSequences_bodySplitLitBuffer_raw(
+                dst_ptr,
+                dst_len,
+                0,
+                dst_limit,
+                &[],
+                &[],
+                0,
+                dst_ptr.add(lit_at),
+                lit_dst_len,
+                &lit_extra,
+                4,
+                ZSTD_longOffset_e::ZSTD_lo_isRegularOffset,
+                default_ll_dtable(),
+                default_of_dtable(),
+                default_ml_dtable(),
+                &mut rep,
+            )
+        };
+        assert!(crate::common::error::ERR_isError(rc));
     }
 }

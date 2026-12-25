@@ -1027,8 +1027,8 @@ pub fn ZSTD_rescaleFreqs(
 /// Port of `ZSTD_insertBtAndGetAllMatches`.
 ///
 /// Walks repcodes, the 3-byte hash (when `mls == 3`), and the binary
-/// tree rooted at the current position. Any match longer than
-/// `lengthToBeat - 1` is appended to `matches` (kept in ascending
+/// tree rooted at the current position. Each new longest nonempty match
+/// of at least `lengthToBeat` bytes is appended to `matches` (in ascending
 /// length order — the tree walk discovers them that way). Returns
 /// the number of matches written.
 #[allow(clippy::too_many_arguments)]
@@ -1081,6 +1081,14 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     // The current match state is mutated below, while the attached
     // dictionary match state is read-only. A raw pointer preserves
     // upstream's two-state model without cloning dictionary tables.
+    // SAFETY: `dms_ptr` is null or points into the `Arc` allocation held by
+    // `ms.dictMatchState`. That field is never written in this function (the
+    // mutations below touch `hashTable`, `hashTable3`, `chainTable` and
+    // `nextToUpdate` only, and `ZSTD_insertAndFindFirstIndexHash3` likewise),
+    // so the `Arc` keeps the allocation alive for every use of the returned
+    // reference, which never escapes this call. The pointee is only
+    // reachable through `Arc` (shared, never `&mut`) and is a separate
+    // allocation from `*ms`, so writes through `ms` do not alias it.
     let dms_ref = || unsafe { dms_ptr.as_ref() };
     let (dmsBaseOff, dmsLowLimit, dmsHighLimit, dmsIndexDelta, dmsHashLog, dmsBtMask, dmsBtLow) =
         if let Some(dms) = dms_ref() {
@@ -1113,18 +1121,21 @@ pub fn ZSTD_insertBtAndGetAllMatches(
     let mut matchEndIdx: u32 = curr.wrapping_add(8).wrapping_add(1);
     let mut mnum: u32 = 0;
     let mut nbCompares: u32 = 1u32 << ms.cParams.searchLog;
-    let mut bestLength: usize = (lengthToBeat - 1) as usize;
+    // A zero threshold accepts any nonempty match. Wrapping to u32::MAX
+    // would suppress the end-of-input break in the tree walk.
+    let mut bestLength = lengthToBeat.saturating_sub(1) as usize;
     // Invariants for the unchecked reads in the tree walk below (checked
     // once per call). Every length found is at most `ilimit_pos - ip_pos`
     // (the counts stop at `ilimit_pos`; repcode counts start at `ip_pos +
     // minMatch <= ilimit_pos`). `bestLength < ilimit_pos - ip_pos` holds on
-    // entry (`lengthToBeat - 1 < ilimit_pos - ip_pos`) and is kept: every
+    // entry (the threshold fits and at least minMatch bytes remain). Every
     // path that sets `bestLength` to `ilimit_pos - ip_pos` returns or
     // breaks. So a match reaching `ilimit_pos` is always a new best and
     // breaks before the next-byte read, i.e. reads are at `ip_pos +
     // matchLength < ilimit_pos <= buf.len()`.
     assert!(
-        ilimit_pos <= buf.len() && ip_pos + (lengthToBeat.max(minMatch) as usize) <= ilimit_pos
+        ilimit_pos <= buf.len()
+            && lengthToBeat.max(minMatch) as usize <= ilimit_pos.saturating_sub(ip_pos)
     );
 
     // ---- 1. Rep codes ----
@@ -1304,8 +1315,7 @@ pub fn ZSTD_insertBtAndGetAllMatches(
         // See ZSTD_insertBt1: `base + matchIndex + matchLength` once the
         // common length reaches the prefix.
         let mut match_pos = matchIndex.wrapping_sub(base_off) as usize;
-        if dictMode == ZSTD_dictMode_e::ZSTD_noDict
-            || dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState
+        if dictMode != ZSTD_dictMode_e::ZSTD_extDict
             || matchIndex.wrapping_add(matchLength as u32) >= dictLimit
         {
             matchLength += ZSTD_count(
@@ -2939,6 +2949,45 @@ mod tests {
         let __ext = ms.dictContent.clone();
         let n = ZSTD_btGetAllMatches_noDict(&mut matches, &mut ms, &mut n3, &data, &__ext, 50, data.len(), &rep, 0, 3, 4);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn tree_match_with_zero_threshold_stops_at_input_end() {
+        use crate::compress::match_state::ZSTD_compressionParameters;
+        let cp = ZSTD_compressionParameters {
+            windowLog: 17,
+            chainLog: 14,
+            hashLog: 12,
+            searchLog: 4,
+            minMatch: 4,
+            targetLength: 32,
+            strategy: 7,
+        };
+        let mut ms = ZSTD_MatchState_t::new(cp);
+        ms.chainTable = vec![0; 1 << cp.chainLog];
+        let data = b"abcdabcdabcd";
+        let base = ms.window.base_offset;
+        ms.window.lowLimit = base + 1;
+        ms.window.dictLimit = base + 1;
+        let hash = ZSTD_hashPtr(&data[8..], cp.hashLog, 4);
+        ms.hashTable[hash] = base + 4;
+        let mut matches = [ZSTD_match_t::default(); 4];
+        let n = ZSTD_insertBtAndGetAllMatches(
+            &mut matches,
+            &mut ms,
+            &mut 0,
+            data,
+            &[],
+            base + 8,
+            data.len(),
+            ZSTD_dictMode_e::ZSTD_noDict,
+            &[0; ZSTD_REP_NUM],
+            0,
+            0,
+            4,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(matches[0].len, 4);
     }
 
     #[test]

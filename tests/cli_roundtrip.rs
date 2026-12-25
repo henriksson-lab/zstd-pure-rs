@@ -983,7 +983,14 @@ fn cli_version_flag_prints_version() {
     let out = Command::new(bin_path()).arg("--version").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.is_empty());
+    assert_eq!(
+        stdout.trim_end(),
+        format!(
+            "*** Zstandard CLI ({}-bit) v{}, by Yann Collet ***",
+            usize::BITS,
+            zstd_pure_rs::ZSTD_VERSION_STRING
+        )
+    );
 }
 
 #[test]
@@ -2688,6 +2695,57 @@ fn cli_ultra_level_22_is_accepted_and_cross_decodes_upstream() {
         String::from_utf8_lossy(&upstream_out.stderr)
     );
     assert_eq!(upstream_out.stdout, payload);
+}
+
+#[test]
+fn cli_row_match_finder_uses_last_switch() {
+    let input = &include_bytes!("fixtures/zstd_h.txt")[..6000];
+    let frame = |switches: &[&str]| {
+        let mut args = vec!["-5", "-cq", "--single-thread"];
+        args.extend_from_slice(switches);
+        let out = run_with_stdin(&bin_path(), &args, input);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        if let Some(upstream) = upstream_zstd() {
+            let reference = run_with_stdin(&upstream, &args, input);
+            assert!(reference.status.success(), "{}", String::from_utf8_lossy(&reference.stderr));
+            assert!(out.stdout == reference.stdout, "{args:?} differs from upstream");
+        }
+        out.stdout
+    };
+    let on = "--row-match-finder";
+    let off = "--no-row-match-finder";
+    let enabled = frame(&[on]);
+    let disabled = frame(&[off]);
+    assert!(enabled != disabled);
+    assert!(frame(&[off, on]) == enabled);
+    assert!(frame(&[on, off]) == disabled);
+}
+
+#[test]
+fn cli_last_fast_or_numeric_level_wins() {
+    let mut payload = b"word ".to_vec();
+    payload.extend((0..=255u8).cycle().take(256 * 30));
+    payload.extend(b"lorem ipsum sit amet".repeat(247));
+    let frame = |levels: &[&str]| {
+        let mut args = vec!["-c", "-q", "--single-thread"];
+        args.extend_from_slice(levels);
+        let out = run_with_stdin(&bin_path(), &args, &payload);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let fast = frame(&["--fast=10"]);
+    let normal = frame(&["-9"]);
+    assert_ne!(fast, normal);
+    assert_eq!(frame(&["--fast=10", "-9"]), normal);
+    assert_eq!(frame(&["-9", "--fast=10"]), fast);
+}
+
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn cli_max_requires_64_bit_target() {
+    let out = run_with_stdin(&bin_path(), &["--max", "-c"], b"test");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--max is incompatible with 32-bit mode"));
 }
 
 #[test]

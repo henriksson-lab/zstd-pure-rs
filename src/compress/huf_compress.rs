@@ -447,6 +447,7 @@ pub fn HUF_getNbBitsFromCTable(ctable: &[HUF_CElt], symbolValue: u32) -> u32 {
 /// Mirror of upstream `nodeElt`. Stored in the Huffman scratch table
 /// during tree construction.
 #[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
 pub struct nodeElt {
     pub count: u32,
     pub parent: u16,
@@ -493,6 +494,7 @@ pub fn HUF_alignUpWorkspace(
 
 /// Mirror of upstream `rankPos`.
 #[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
 pub struct rankPos {
     pub base: u16,
     pub curr: u16,
@@ -992,13 +994,26 @@ pub fn HUF_buildCTable_wksp(
 }
 
 fn HUF_buildCTableWorkspaceSlices(workSpace: &mut [u32]) -> (&mut [nodeElt], &mut [rankPos]) {
-    debug_assert_eq!(core::mem::size_of::<nodeElt>(), 8);
-    debug_assert_eq!(core::mem::align_of::<nodeElt>(), 4);
-    debug_assert_eq!(core::mem::size_of::<rankPos>(), 4);
-    debug_assert!(workSpace.len() * core::mem::size_of::<u32>() >= HUF_CTABLE_WORKSPACE_SIZE);
+    const _: () = {
+        assert!(core::mem::size_of::<nodeElt>() == 8);
+        assert!(core::mem::align_of::<nodeElt>() <= core::mem::align_of::<u32>());
+        assert!(core::mem::size_of::<rankPos>() == 4);
+        assert!(core::mem::align_of::<rankPos>() <= core::mem::align_of::<u32>());
+        assert!(
+            HUF_NODE_TABLE_SIZE * 8 + RANK_POSITION_TABLE_SIZE * 4 <= HUF_CTABLE_WORKSPACE_SIZE
+        );
+    };
+    // A real check: this is a safe fn and the overlay below relies on it.
+    assert!(workSpace.len() * core::mem::size_of::<u32>() >= HUF_CTABLE_WORKSPACE_SIZE);
 
     let base = workSpace.as_mut_ptr().cast::<u8>();
     let node_bytes = HUF_NODE_TABLE_SIZE * core::mem::size_of::<nodeElt>();
+    // SAFETY: the workspace holds at least `HUF_CTABLE_WORKSPACE_SIZE`
+    // bytes (checked above), which covers both tables back to back (const
+    // check). Both element types are `repr(C)` plain integers (every bit
+    // pattern valid) with alignment <= u32's, and `node_bytes` is a
+    // multiple of 4, so both overlays are aligned. The two slices are
+    // disjoint and reborrow `workSpace` exclusively for its lifetime.
     unsafe {
         let huffNode = core::slice::from_raw_parts_mut(base.cast::<nodeElt>(), HUF_NODE_TABLE_SIZE);
         let rankPosition = core::slice::from_raw_parts_mut(
@@ -1387,13 +1402,17 @@ fn HUF_compress1X_usingCTable_body_loop_fixed<const KU: usize, const KFF: bool, 
     srcSize: usize,
     ctable: &[HUF_CElt; 257],
 ) {
+    // The reads below are unchecked from `n = srcSize` down: bound them by
+    // the input slice once, up front.
+    let ip = &ip[..srcSize];
     let mut n = srcSize;
     let mut rem = n % KU;
     if rem > 0 {
         while rem > 0 {
             rem -= 1;
             n -= 1;
-            // SAFETY: n < ip.len() since n started at srcSize == ip.len() and decrements.
+            // SAFETY: `ip` was re-sliced to `srcSize`, so `n < srcSize ==
+            // ip.len()` (n starts at srcSize and is decremented first).
             HUF_encodeSymbol(
                 bitC,
                 unsafe { *ip.get_unchecked(n) } as u32,
@@ -1409,6 +1428,8 @@ fn HUF_compress1X_usingCTable_body_loop_fixed<const KU: usize, const KFF: bool, 
     if n % (2 * KU) != 0 {
         let mut u = 1usize;
         while u < KU {
+            // SAFETY: here `n % KU == 0` and `n % (2 * KU) != 0`, so
+            // `KU <= n <= ip.len()`; `1 <= u < KU` gives `n - u < ip.len()`.
             HUF_encodeSymbol(
                 bitC,
                 unsafe { *ip.get_unchecked(n - u) } as u32,
@@ -1418,6 +1439,7 @@ fn HUF_compress1X_usingCTable_body_loop_fixed<const KU: usize, const KFF: bool, 
             );
             u += 1;
         }
+        // SAFETY: `KU <= n <= ip.len()` as above.
         HUF_encodeSymbol(
             bitC,
             unsafe { *ip.get_unchecked(n - KU) } as u32,
@@ -1430,9 +1452,12 @@ fn HUF_compress1X_usingCTable_body_loop_fixed<const KU: usize, const KFF: bool, 
     }
     debug_assert_eq!(n % (2 * KU), 0);
 
+    // Loop invariant: `n % (2 * KU) == 0` and `n <= ip.len()`, so inside
+    // the body `2 * KU <= n` and every index below is in `n-2*KU..n`.
     while n > 0 {
         let mut u = 1usize;
         while u < KU {
+            // SAFETY: `1 <= u < KU <= n <= ip.len()` (loop invariant).
             HUF_encodeSymbol(
                 bitC,
                 unsafe { *ip.get_unchecked(n - u) } as u32,
@@ -1442,6 +1467,7 @@ fn HUF_compress1X_usingCTable_body_loop_fixed<const KU: usize, const KFF: bool, 
             );
             u += 1;
         }
+        // SAFETY: `KU <= n <= ip.len()` (loop invariant).
         HUF_encodeSymbol(
             bitC,
             unsafe { *ip.get_unchecked(n - KU) } as u32,
@@ -1454,6 +1480,7 @@ fn HUF_compress1X_usingCTable_body_loop_fixed<const KU: usize, const KFF: bool, 
         HUF_zeroIndex1(bitC);
         let mut u = 1usize;
         while u < KU {
+            // SAFETY: `KU < KU + u < 2 * KU <= n <= ip.len()` (loop invariant).
             HUF_encodeSymbol(
                 bitC,
                 unsafe { *ip.get_unchecked(n - KU - u) } as u32,
@@ -1463,6 +1490,7 @@ fn HUF_compress1X_usingCTable_body_loop_fixed<const KU: usize, const KFF: bool, 
             );
             u += 1;
         }
+        // SAFETY: `2 * KU <= n <= ip.len()` (loop invariant).
         HUF_encodeSymbol(
             bitC,
             unsafe { *ip.get_unchecked(n - (2 * KU)) } as u32,
@@ -1707,7 +1735,8 @@ pub fn HUF_compress1X_usingCTable_internal_default(
 /// are `#[inline(always)]`/`#[inline]`, the whole inner loop is
 /// monomorphized under the enabled features.
 ///
-/// SAFETY: caller must have verified `bmi1`+`bmi2`+`lzcnt` are present at
+/// # Safety
+/// The caller must have verified `bmi1`+`bmi2`+`lzcnt` are present at
 /// runtime (the `HUF_compress1X_usingCTable_internal_bmi2` dispatcher does).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -1736,6 +1765,8 @@ pub fn HUF_compress1X_usingCTable_internal_bmi2(
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
         {
+            // SAFETY: the target features the callee enables were just
+            // detected at runtime; it has no other precondition.
             return unsafe { HUF_compress1X_usingCTable_internal_bmi2_impl(dst, src, ctable) };
         }
     }
@@ -2084,6 +2115,19 @@ pub fn HUF_compress4X_repeat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Round 10 unsafe audit: the unrolled encode loop reads `ip` unchecked
+    // from `n = srcSize` down, so a `srcSize` past `ip.len()` must be
+    // rejected before any read (was an out-of-bounds read).
+    #[test]
+    #[should_panic]
+    fn r10_unsafe_body_loop_rejects_srcSize_past_input() {
+        let mut dst = vec![0u8; 64];
+        let (mut bitC, _) = HUF_initCStream(&mut dst, 64);
+        let ctable = [0 as HUF_CElt; 257];
+        let ip = [0u8; 4];
+        HUF_compress1X_usingCTable_body_loop(&mut bitC, &ip, 4096, &ctable, 4, false, false);
+    }
 
     #[test]
     fn HUF_nbStreams_e_discriminants_match_upstream() {

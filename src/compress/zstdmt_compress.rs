@@ -64,17 +64,21 @@ pub struct SyncPoint {
     pub flush: i32,
 }
 
+// The `Range`/`Buffer` fields below are raw address views into buffers
+// owned by the MT context; `range_as_slice` dereferences them. They are
+// private so only this module (which maintains their lifetime invariant)
+// can create or change them.
 #[derive(Debug, Clone, Default)]
 pub struct InBuff_t {
-    pub prefix: Range,
+    prefix: Range,
     prefixInRoundBuffer: bool,
-    pub buffer: Buffer,
+    buffer: Buffer,
     pub filled: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct RoundBuff_t {
-    pub buffer: Buffer,
+    buffer: Buffer,
     pub capacity: usize,
     pub pos: usize,
 }
@@ -106,12 +110,12 @@ pub struct ZSTDMT_jobDescription {
     pub consumed: usize,
     pub cSize: usize,
     pub dstBuff: Buffer,
-    pub srcBuff: Buffer,
-    pub prefix: Range,
+    srcBuff: Buffer,
+    prefix: Range,
     // Both ranges share the round buffer. The worker keeps this after dispatch
     // detaches the source buffer from its copy of the job.
     prefixInRoundBuffer: bool,
-    pub src: Range,
+    src: Range,
     pub jobID: u32,
     pub firstJob: u32,
     pub lastJob: u32,
@@ -140,14 +144,7 @@ impl Buffer {
     }
 
     fn try_grow(&mut self, size: usize) -> bool {
-        if size <= self.data.len() {
-            return true;
-        }
-        if self.data.try_reserve_exact(size - self.data.len()).is_err() {
-            return false;
-        }
-        self.data.resize(size, 0);
-        true
+        crate::compress::zstd_compress::ZSTD_growZeroed(&mut self.data, size)
     }
 
     #[inline]
@@ -181,14 +178,26 @@ impl Range {
 }
 
 /// Pointer-view adapter for upstream MT `Range { start, size }`
-/// buffers. Returns an empty slice when `range.size == 0`. Caller
-/// must guarantee lifetime.
+/// buffers. Returns an empty slice when `range.size == 0`.
+///
+/// # Safety
+///
+/// When `range.size != 0`, `range.start..range.end()` must be readable
+/// bytes of one live allocation (in practice the round buffer, the raw
+/// prefix dictionary `prefixDict`, or a job's owned `srcBuff`), and those
+/// bytes must not be written for the lifetime `'a` the caller picks. In
+/// the MT context this holds from the moment a range is created until the
+/// job that uses it is joined (`ZSTDMT_joinPendingJob`): the owners are
+/// only freed, reallocated or rewritten after `ZSTDMT_waitForAllJobsCompleted`
+/// or, for round-buffer space, once `ZSTDMT_getInputDataInUse` no longer
+/// protects it.
 #[inline]
-fn range_as_slice(range: Range) -> &'static [u8] {
+unsafe fn range_as_slice<'a>(range: Range) -> &'a [u8] {
     if range.size == 0 {
         &[]
     } else {
-        // `Range` always points into buffers owned by the MT context.
+        // SAFETY: the caller guarantees the range is live and unwritten for
+        // `'a` (see `# Safety`); `size != 0` so `start` is non-null.
         unsafe { core::slice::from_raw_parts(range.start as *const u8, range.size) }
     }
 }
@@ -199,10 +208,20 @@ fn ZSTDMT_inBuffFilledSlice(mtctx: &ZSTDMT_CCtx) -> &[u8] {
     if filled == 0 {
         &[]
     } else if mtctx.inBuff.buffer.is_borrowed() {
-        range_as_slice(Range {
-            start: mtctx.inBuff.buffer.start(),
-            size: filled,
-        })
+        // SAFETY: a borrowed `inBuff.buffer` is only created by
+        // `ZSTDMT_tryGetInputRange`, as a window of the current round buffer
+        // that lies inside `roundBuff.capacity <= roundBuff.buffer.data.len()`.
+        // `filled <= capacity()` (the view size). The round buffer is only
+        // replaced in `ZSTDMT_initCStream_internal`/`ZSTDMT_freeCCtx`, which
+        // first reset `inBuff.buffer`. The bytes belong to the input being
+        // gathered, so no job reads or writes them yet, and `&mtctx` keeps
+        // the main thread from writing them while the slice lives.
+        unsafe {
+            range_as_slice(Range {
+                start: mtctx.inBuff.buffer.start(),
+                size: filled,
+            })
+        }
     } else {
         &mtctx.inBuff.buffer.data[..filled]
     }
@@ -238,6 +257,10 @@ fn ZSTDMT_copyToInputBuffer(mtctx: &mut ZSTDMT_CCtx, src: &[u8]) -> bool {
         // caller slice, not part of the round buffer. Writing through
         // `Vec::as_mut_ptr` avoids a `&mut [u8]` over the whole buffer,
         // which would conflict with workers reading other parts of it.
+        // No worker reads these bytes: they lie inside `inBuff.buffer`
+        // (`to_load <= targetSectionSize - filled`, the view's size), which
+        // `ZSTDMT_tryGetInputRange` checked against
+        // `ZSTDMT_getInputDataInUse` and which no job references yet.
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), data.as_mut_ptr().add(dst_start), src.len());
         }
@@ -252,7 +275,7 @@ fn ZSTDMT_copyToInputBuffer(mtctx: &mut ZSTDMT_CCtx, src: &[u8]) -> bool {
 
 pub struct ZSTDMT_CCtx {
     _priv: PhantomData<()>,
-    pub jobs: Vec<ZSTDMT_jobDescription>,
+    jobs: Vec<ZSTDMT_jobDescription>,
     pub threadPool: Option<Box<POOL_ctx>>,
     pub threadPoolRef: Option<POOL_ctx>,
     pub rayonThreadPoolRef: Option<std::sync::Arc<rayon::ThreadPool>>,
@@ -264,8 +287,8 @@ pub struct ZSTDMT_CCtx {
     pub targetSectionSize: usize,
     pub targetPrefixSize: usize,
     pub jobReady: u32,
-    pub inBuff: InBuff_t,
-    pub roundBuff: RoundBuff_t,
+    inBuff: InBuff_t,
+    roundBuff: RoundBuff_t,
     pub serial: SerialState,
     pub rsync: RSyncState_t,
     pub jobIDMask: u32,
@@ -455,13 +478,22 @@ pub fn ZSTDMT_getBuffer(bufPool: &mut ZSTDMT_bufferPool) -> Option<Buffer> {
     buffer.try_grow(bSize).then_some(buffer)
 }
 
-/// Port of `ZSTDMT_resizeBuffer`.
-pub fn ZSTDMT_resizeBuffer(bufPool: &ZSTDMT_bufferPool, mut buffer: Buffer) -> Buffer {
+/// Port of `ZSTDMT_resizeBuffer`. (Unused by the MT pipeline, kept as a
+/// 1:1 port.)
+///
+/// # Safety
+///
+/// If `buffer` is a borrowed view (`Buffer::borrowed`), the memory it
+/// views must still be live and not written during the call (see
+/// `range_as_slice`). Owned buffers have no requirement.
+pub unsafe fn ZSTDMT_resizeBuffer(bufPool: &ZSTDMT_bufferPool, mut buffer: Buffer) -> Buffer {
     if buffer.is_borrowed() {
         let mut resized = vec![0; bufPool.bufferSize];
         let to_copy = buffer.capacity().min(resized.len());
         if to_copy != 0 {
-            resized[..to_copy].copy_from_slice(&range_as_slice(buffer.view)[..to_copy]);
+            // SAFETY: forwarded from this function's contract.
+            let view = unsafe { range_as_slice(buffer.view) };
+            resized[..to_copy].copy_from_slice(&view[..to_copy]);
         }
         return Buffer::from_vec(resized);
     }
@@ -744,7 +776,9 @@ pub fn ZSTDMT_createJobsTable(
 /// Port of `ZSTDMT_expandJobsTable`.
 pub fn ZSTDMT_expandJobsTable(mtctx: &mut ZSTDMT_CCtx, nbWorkers: u32) -> usize {
     use crate::common::error::{ErrorCode, ERROR};
-    let mut nbJobs = nbWorkers + 2;
+    let Some(mut nbJobs) = nbWorkers.checked_add(2) else {
+        return ERROR(ErrorCode::MemoryAllocation);
+    };
     if nbJobs > mtctx.jobIDMask + 1 {
         let Some(jobs) = ZSTDMT_createJobsTable(&mut nbJobs, mtctx.cMem) else {
             return ERROR(ErrorCode::MemoryAllocation);
@@ -969,20 +1003,16 @@ fn ZSTDMT_jobProgress(
     (job.consumed, job.cSize)
 }
 
-/// Rust-only helper: thunk used as `POOL_function` for a queued job.
-/// Reconstructs the boxed `ZSTDMT_queuedJob`, runs the upstream
-/// `ZSTDMT_compressionJob` body, then ships the result back through
-/// the channel.
-fn ZSTDMT_runQueuedJob(opaque: *mut core::ffi::c_void) {
-    let queued = unsafe { Box::from_raw(opaque as *mut ZSTDMT_queuedJob) };
-    let mut job = queued.job;
-    let mut cctx = queued.cctx;
-    ZSTDMT_compressionJob(&mut job, &mut cctx);
-    if let Some(store) = cctx.externalMatchStore.take() {
-        job.rawSeqStore = store;
-    }
-    let _ = queued.tx.send(ZSTDMT_completedJob { job, cctx });
-}
+// The queued job crosses threads type-erased (as a `usize`/`*mut c_void`
+// through `POOL_add` or a rayon closure), which bypasses the compiler's
+// `Send` check. Assert it here, so a non-`Send` field (an `Rc`, a raw
+// pointer, ...) added to a job or a CCtx fails to compile instead of
+// becoming a data race.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<ZSTDMT_queuedJob>();
+    assert_send::<ZSTDMT_completedJob>();
+};
 
 /// Serial LDM generation step corresponding to upstream
 /// `ZSTDMT_serialState_genSequences`. When LDM is disabled, only
@@ -1114,6 +1144,35 @@ fn ZSTDMT_spawnCompressionJob(
 ) -> Result<bool, usize> {
     use crate::common::error::{ErrorCode, ERROR};
 
+    /// Rust-only helper: thunk used as `POOL_function` for a queued job.
+    /// Reconstructs the boxed `ZSTDMT_queuedJob`, runs the upstream
+    /// `ZSTDMT_compressionJob` body, then ships the result back through
+    /// the channel. Nested here so the only callers are the two dispatch
+    /// paths below, which pass a pointer from `Box::into_raw` exactly once.
+    fn ZSTDMT_runQueuedJob(opaque: *mut core::ffi::c_void) {
+        // SAFETY: `opaque` is the `Box::into_raw` pointer of a
+        // `ZSTDMT_queuedJob` created in `ZSTDMT_spawnCompressionJob`; the pool
+        // (or rayon closure) runs each queued task exactly once, so ownership
+        // is reclaimed exactly once. A task rejected by `POOL_tryAdd` is never
+        // run (the caller reclaims it instead).
+        let queued = unsafe { Box::from_raw(opaque as *mut ZSTDMT_queuedJob) };
+        let mut job = queued.job;
+        let mut cctx = queued.cctx;
+        #[cfg(test)]
+        if job.fullFrameSize == tests::R10_PANIC_PLEDGE && job.jobID == 1 {
+            panic!("round 10: injected worker panic");
+        }
+        // SAFETY: the job's ranges were built by `ZSTDMT_createCompressionJob`
+        // over the round buffer / `prefixDict` / the slot's `srcBuff` of a
+        // live MT context, which keeps them alive and unwritten until this
+        // job is joined (the join waits for the `send` below).
+        unsafe { ZSTDMT_compressionJob(&mut job, &mut cctx) };
+        if let Some(store) = cctx.externalMatchStore.take() {
+            job.rawSeqStore = store;
+        }
+        let _ = queued.tx.send(ZSTDMT_completedJob { job, cctx });
+    }
+
     let pool = mtctx.threadPool.as_deref().or(mtctx.threadPoolRef.as_ref());
     if wJobID >= mtctx.jobs.len() || (pool.is_none() && mtctx.rayonThreadPoolRef.is_none()) {
         return Err(ERROR(ErrorCode::Generic));
@@ -1210,6 +1269,35 @@ fn ZSTDMT_spawnCompressionJob(
     Ok(true)
 }
 
+/// Rust-only helper: waits for a job's completion. On a thread of the
+/// rayon pool the job was queued on, blocking could hold the thread the
+/// job needs (all of the pool's threads, with one thread): run the pool's
+/// pending work there while waiting instead (audit round 10; the dispatch
+/// side runs jobs inline on such a thread, see `ZSTDMT_spawnCompressionJob`).
+fn ZSTDMT_recvCompletion(
+    rayonPool: Option<&std::sync::Arc<rayon::ThreadPool>>,
+    rx: &Receiver<ZSTDMT_completedJob>,
+) -> Result<ZSTDMT_completedJob, mpsc::RecvError> {
+    if !rayonPool.is_some_and(|pool| pool.current_thread_index().is_some()) {
+        return rx.recv();
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(completed) => return Ok(completed),
+            Err(TryRecvError::Disconnected) => return Err(mpsc::RecvError),
+            Err(TryRecvError::Empty) => {}
+        }
+        if rayon::yield_now() != Some(rayon::Yield::Executed) {
+            // Nothing queued: the job runs on another thread of the pool.
+            match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                Ok(completed) => return Ok(completed),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(mpsc::RecvError),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
 /// Rust-only helper: blocks on the completion channel for job
 /// `wJobID`, copies the completed `ZSTDMT_jobDescription` back into
 /// the job table, and returns the worker CCtx to the CCtx pool.
@@ -1221,7 +1309,10 @@ fn ZSTDMT_joinPendingJob(mtctx: &mut ZSTDMT_CCtx, wJobID: usize) -> usize {
         return 0;
     };
     let completion = completion.into_inner().expect("MT completion mutex");
-    let result = completion.completed.map_or_else(|| completion.rx.recv(), Ok);
+    let rayonPool = mtctx.rayonThreadPoolRef.as_ref();
+    let result = completion
+        .completed
+        .map_or_else(|| ZSTDMT_recvCompletion(rayonPool, &completion.rx), Ok);
     match result {
         Ok(completed) => {
             if mtctx.jobs.len() <= wJobID {
@@ -1461,14 +1552,23 @@ pub fn ZSTDMT_tryGetInputRange(mtctx: &mut ZSTDMT_CCtx) -> i32 {
             if let Some(srcOffset) = srcOffset {
                 assert!(srcOffset + prefix.size <= data.len());
                 // SAFETY: both ranges are in bounds (checked above);
-                // `ptr::copy` allows them to overlap.
+                // `ptr::copy` allows them to overlap. The destination
+                // `[0, prefix.size)` does not overlap the oldest data still in
+                // use (`ZSTDMT_isOverlapped` check above); everything newer
+                // lies after it, so no worker reads the written bytes. Workers
+                // may read the source bytes concurrently: read/read only.
                 unsafe {
                     let p = data.as_mut_ptr();
                     core::ptr::copy(p.add(srcOffset), p, prefix.size);
                 }
             } else {
-                // SAFETY: the saved prefix is still live. The destination
-                // has room for it, and ptr::copy allows any overlap.
+                // SAFETY: a prefix outside the round buffer is the
+                // `prefixDict` copy (or, should the offset lookup fail, a
+                // range of the live round buffer itself); both stay live
+                // until the next `ZSTDMT_initCStream_internal`, which waits
+                // for all jobs first. The destination has room for it
+                // (asserted above) and is not in use by workers (overlap check
+                // above); `ptr::copy` allows any overlap.
                 unsafe {
                     core::ptr::copy(
                         prefix.start as *const u8,
@@ -1585,7 +1685,15 @@ pub fn ZSTDMT_createCompressionJob(
 ) -> usize {
     use crate::common::error::{ERR_isError, ErrorCode, ERROR};
     debug_assert_eq!(mtctx.jobReady, 0);
-    if mtctx.nextJobID > mtctx.doneJobID + mtctx.jobIDMask {
+    // Job IDs also delimit the jobs to join before freeing the ring.
+    // Reject overflow before dispatch, while every worker is still tracked.
+    if mtctx.nextJobID == u32::MAX {
+        return ERROR(ErrorCode::FrameIndexTooLarge);
+    }
+    if srcSize != mtctx.inBuff.filled || srcSize > mtctx.inBuff.buffer.capacity() {
+        return ERROR(ErrorCode::SrcSizeWrong);
+    }
+    if mtctx.nextJobID - mtctx.doneJobID > mtctx.jobIDMask {
         return 0;
     }
     let mut dst = if let Some(bufPool) = mtctx.bufPool.as_mut() {
@@ -1629,7 +1737,12 @@ pub fn ZSTDMT_createCompressionJob(
         job.frameChecksumNeeded =
             (mtctx.params.fParams.checksumFlag != 0 && endFrame && mtctx.nextJobID > 0) as u32;
         if mtctx.params.fParams.checksumFlag != 0 && srcSize != 0 {
-            crate::common::xxhash::XXH64_update(&mut mtctx.xxhState, range_as_slice(job.src));
+            // SAFETY: `job.src` is the view of `srcBuff` just moved into the
+            // job slot (a window of the live round buffer, or the slot's own
+            // `srcBuff.data`); `filled == srcSize <= capacity`. The job is not
+            // dispatched yet, so nothing writes these bytes during the hash.
+            let src = unsafe { range_as_slice(job.src) };
+            crate::common::xxhash::XXH64_update(&mut mtctx.xxhState, src);
         }
         job.dstBuff = dst;
         if srcSize == 0 && mtctx.nextJobID > 0 && endFrame {
@@ -1922,6 +2035,10 @@ pub fn ZSTDMT_initCStream_internal(
     mtctx.consumed = 0;
     mtctx.produced = 0;
     crate::common::xxhash::XXH64_reset(&mut mtctx.xxhState, 0);
+    // Upstream resets the input buffer here too (zstdmt_compress.c:1357).
+    // A borrowed view must not survive the round-buffer reallocation above.
+    mtctx.inBuff.buffer = Buffer::default();
+    mtctx.inBuff.filled = 0;
     mtctx.inBuff.prefix = Range::default();
     mtctx.inBuff.prefixInRoundBuffer = false;
     mtctx.roundBuff.pos = 0;
@@ -1982,7 +2099,15 @@ pub fn ZSTDMT_initCStream_internal(
 }
 
 /// Port of `ZSTDMT_compressionJob`.
-pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZSTD_CCtx>) {
+///
+/// # Safety
+///
+/// `job.src` and `job.prefix` must be readable, live ranges (see
+/// `range_as_slice`) that nobody writes until this call returns. Jobs
+/// built by `ZSTDMT_createCompressionJob` satisfy this until they are
+/// joined; a stale clone of a job whose MT context has since moved on
+/// does not.
+pub unsafe fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZSTD_CCtx>) {
     use crate::common::error::{ErrorCode, ERROR};
     // The worker's copy is only published on return. Like upstream, a
     // finished job accounts for its input even when compression failed.
@@ -2026,20 +2151,27 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
     // Not adjacent (the first job's prefix is a raw-content dictionary):
     // compress the input alone, with the prefix as a separate (copied)
     // dictionary; the window then holds it as extDict, as upstream's.
+    // SAFETY (both arms): by this function's contract `job.src` and
+    // `job.prefix` are live and unwritten until it returns. In the adjacent
+    // case the prefix ends exactly where the source starts inside the round
+    // buffer (`has_contiguous_prefix`), so `prefix.start..src.end()` is one
+    // live range of the same allocation.
     let (mem, prefixSize) = if adjacent {
         (
-            range_as_slice(Range {
-                start: if job.prefix.size != 0 {
-                    job.prefix.start
-                } else {
-                    job.src.start
-                },
-                size: job.prefix.size + job.src.size,
-            }),
+            unsafe {
+                range_as_slice(Range {
+                    start: if job.prefix.size != 0 {
+                        job.prefix.start
+                    } else {
+                        job.src.start
+                    },
+                    size: job.prefix.size + job.src.size,
+                })
+            },
             job.prefix.size,
         )
     } else {
-        (range_as_slice(job.src), 0)
+        (unsafe { range_as_slice(job.src) }, 0)
     };
     let srcSize = job.src.size;
 
@@ -2073,7 +2205,9 @@ pub fn ZSTDMT_compressionJob(job: &mut ZSTDMT_jobDescription, cctx: &mut Box<ZST
     } else {
         crate::compress::zstd_compress::ZSTD_compressBegin_ownDict(
             cctx,
-            range_as_slice(job.prefix),
+            // SAFETY: `job.prefix` is live and unwritten for this call (the
+            // function's contract); here it is the `prefixDict` copy.
+            unsafe { range_as_slice(job.prefix) },
             ZSTD_dictContentType_e::ZSTD_dct_rawContent,
             crate::compress::zstd_fast::ZSTD_dictTableLoadMethod_e::ZSTD_dtlm_fast,
             None,
@@ -2559,7 +2693,8 @@ mod tests {
         };
         let borrowed = Buffer::borrowed(backing.as_ptr() as usize, backing.len());
 
-        let resized = ZSTDMT_resizeBuffer(&pool, borrowed);
+        // SAFETY: `backing` outlives the call and is not written during it.
+        let resized = unsafe { ZSTDMT_resizeBuffer(&pool, borrowed) };
 
         assert_eq!(resized.capacity(), 8);
         assert_eq!(&resized.data[..backing.len()], &backing);
@@ -2761,7 +2896,8 @@ mod tests {
         let job = &mt.jobs[0];
         assert!(job.srcBuff.is_borrowed());
         assert_eq!(job.src.start, round_start);
-        assert_eq!(range_as_slice(job.src), src);
+        // SAFETY: `job.src` views `mt`'s live round buffer; nothing writes it.
+        assert_eq!(unsafe { range_as_slice(job.src) }, src);
     }
 
     #[test]
@@ -2876,6 +3012,28 @@ mod tests {
     }
 
     #[test]
+    fn job_creation_checks_input_and_job_id_before_dispatch() {
+        use crate::common::error::{ERR_getErrorCode, ErrorCode};
+
+        let mut mt = ZSTDMT_createCCtx(1).unwrap();
+        let end = ZSTD_EndDirective::ZSTD_e_end;
+        let rc = ZSTDMT_createCompressionJob(&mut mt, 1, end);
+        assert_eq!(ERR_getErrorCode(rc), ErrorCode::SrcSizeWrong);
+        assert_eq!(mt.jobReady, 0);
+
+        mt.doneJobID = u32::MAX - 1;
+        mt.nextJobID = mt.doneJobID;
+        assert_eq!(ZSTDMT_createCompressionJob(&mut mt, 0, end), 0);
+        assert_eq!(mt.jobReady, 1);
+
+        mt.jobReady = 0;
+        mt.nextJobID = u32::MAX;
+        let rc = ZSTDMT_createCompressionJob(&mut mt, 0, end);
+        assert_eq!(ERR_getErrorCode(rc), ErrorCode::FrameIndexTooLarge);
+        assert_eq!(mt.jobReady, 0);
+    }
+
+    #[test]
     fn zstdmt_failed_jobs_table_growth_keeps_existing_state() {
         use crate::common::error::{ERR_getErrorCode, ErrorCode};
 
@@ -2884,8 +3042,10 @@ mod tests {
         mt.jobReady = 1;
         mt.jobs[0].src.size = 17;
 
-        let rc = ZSTDMT_expandJobsTable(&mut mt, 1 << 31);
-        assert_eq!(ERR_getErrorCode(rc), ErrorCode::MemoryAllocation);
+        for workers in [1 << 31, u32::MAX] {
+            let rc = ZSTDMT_expandJobsTable(&mut mt, workers);
+            assert_eq!(ERR_getErrorCode(rc), ErrorCode::MemoryAllocation);
+        }
         assert_eq!(mt.jobs.len(), table_len);
         assert_eq!(mt.jobReceivers.len(), table_len);
         assert_eq!(mt.jobIDMask as usize + 1, table_len);
@@ -3250,7 +3410,8 @@ mod tests {
             params,
             ..ZSTDMT_jobDescription::default()
         };
-        ZSTDMT_compressionJob(&mut job, &mut cctx);
+        // SAFETY: the test's ranges point into locals that outlive the call.
+        unsafe { ZSTDMT_compressionJob(&mut job, &mut cctx) };
         assert_eq!(
             crate::common::error::ERR_getErrorCode(job.cSize),
             crate::common::error::ErrorCode::SrcSizeWrong,
@@ -3554,5 +3715,198 @@ mod tests {
         assert!(ok(ZSTD_compress2(&mut cctx, &mut dst, &src)));
         let mt = cctx.mtctx.as_ref().unwrap();
         assert!(mt.threadPoolRef.is_none() && mt.threadPool.is_some());
+    }
+
+    /// Round 10 (Miri/TSan driver): a ring buffer shrunk to a few small
+    /// sections, so jobs wrap it several times within a few KB of input
+    /// and the main thread copies the next prefix and fills new sections
+    /// while workers still read older ones. Small enough for Miri
+    /// (`cargo +nightly miri test --features mt --lib r10_small_ring`).
+    fn r10_small_ring_frame(nbWorkers: i32, src: &[u8], ldm: bool, chunk: usize, flush: bool) -> Vec<u8> {
+        use crate::prelude::*;
+        use ZSTD_cParameter::*;
+        let section = 1024usize;
+        let mut cctx = ZSTD_createCCtx().unwrap();
+        for (p, v) in [
+            (ZSTD_c_compressionLevel, 1),
+            (ZSTD_c_nbWorkers, nbWorkers),
+            (ZSTD_c_windowLog, 10),
+            (ZSTD_c_checksumFlag, 1),
+            (ZSTD_c_enableLongDistanceMatching, ldm as i32),
+        ] {
+            assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(&mut cctx, p, v)));
+        }
+        let mut dst = vec![0u8; ZSTD_compressBound(src.len()) + 64];
+        let (mut ip, mut op) = (0usize, 0usize);
+        // Initializes the MT context (no input yet).
+        let r = ZSTD_compressStream2(&mut cctx, &mut dst, &mut op, &src[..0], &mut ip, ZSTD_EndDirective::ZSTD_e_continue);
+        assert!(!ZSTD_isError(r));
+        {
+            // No job has run yet: replace the ring and the job buffers by
+            // ones sized for the small sections.
+            let mt = cctx.mtctx.as_mut().expect("mt context");
+            assert!(mt.targetPrefixSize < section && mt.nextJobID == 0);
+            mt.targetSectionSize = section;
+            let window = if ldm { 1usize << 10 } else { 0 };
+            let capacity = window.max(section * nbWorkers as usize) + 3 * section;
+            mt.roundBuff.buffer = Buffer::from_vec(vec![0u8; capacity]);
+            mt.roundBuff.capacity = capacity;
+            ZSTDMT_setBufferSize(mt.bufPool.as_mut().unwrap(), ZSTD_compressBound(section));
+        }
+        let mut avail = 0usize;
+        loop {
+            avail = (avail + chunk).min(src.len());
+            let end = avail == src.len();
+            let mode = if end {
+                ZSTD_EndDirective::ZSTD_e_end
+            } else if flush {
+                ZSTD_EndDirective::ZSTD_e_flush
+            } else {
+                ZSTD_EndDirective::ZSTD_e_continue
+            };
+            loop {
+                let r = ZSTD_compressStream2(&mut cctx, &mut dst, &mut op, &src[..avail], &mut ip, mode);
+                assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+                if mode == ZSTD_EndDirective::ZSTD_e_continue || (r == 0 && ip == avail) {
+                    break;
+                }
+            }
+            if end {
+                break;
+            }
+        }
+        dst.truncate(op);
+        dst
+    }
+
+    fn r10_corpus(n: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491u32;
+        let mut v = Vec::with_capacity(n);
+        while v.len() < n {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let len = (x >> 24) as usize % 40 + 4;
+            if x & 3 == 0 && v.len() > 600 {
+                // repeat from far back: matches across sections and wraps
+                let from = v.len() - 600 + (x >> 8) as usize % 300;
+                for i in 0..len {
+                    let b = v[from + i];
+                    v.push(b);
+                }
+            } else {
+                v.extend((0..len).map(|i| b"zstd ring buffer "[(i + (x as usize >> 4)) % 17]));
+            }
+        }
+        v.truncate(n);
+        v
+    }
+
+    #[test]
+    fn r10_small_ring_wraps_match_across_worker_counts() {
+        let src = r10_corpus(if cfg!(miri) { 7000 } else { 9000 });
+        let workers: &[i32] = if cfg!(miri) { &[3] } else { &[2, 3] };
+        for (ldm, chunk, flush) in [(false, 700, false), (true, 1500, true)] {
+            let reference = r10_small_ring_frame(1, &src, ldm, chunk, flush);
+            let mut back = vec![0u8; src.len()];
+            assert_eq!(crate::prelude::ZSTD_decompress(&mut back, &reference), src.len());
+            assert_eq!(back, src);
+            for &workers in workers {
+                assert_eq!(
+                    r10_small_ring_frame(workers, &src, ldm, chunk, flush),
+                    reference,
+                    "workers {workers} ldm {ldm}"
+                );
+            }
+        }
+    }
+
+    /// Pledged size that makes job 1 of a frame panic on its worker.
+    pub(super) const R10_PANIC_PLEDGE: u64 = 3_000_017;
+
+    /// A panic in a worker job fails the frame with an error (no hang, no
+    /// abort) on the native pool (owned or shared) and on a rayon pool;
+    /// the context and the pools stay usable and produce the same frames.
+    #[test]
+    fn r10_worker_panic_fails_frame_and_context_recovers() {
+        use crate::prelude::*;
+        use ZSTD_cParameter::*;
+        let src: Vec<u8> = (0..R10_PANIC_PLEDGE as usize)
+            .map(|i| (i % 251) as u8 ^ (i >> 11) as u8)
+            .collect();
+        let setup = |c: &mut ZSTD_CCtx| {
+            for (p, v) in [(ZSTD_c_compressionLevel, 1), (ZSTD_c_nbWorkers, 2), (ZSTD_c_jobSize, 512 * 1024)] {
+                assert!(!ZSTD_isError(ZSTD_CCtx_setParameter(c, p, v)));
+            }
+        };
+        // Without a pledged size (a first ZSTD_e_continue call): no panic.
+        let stream = |c: &mut ZSTD_CCtx| {
+            let mut dst = vec![0u8; ZSTD_compressBound(src.len())];
+            let (mut ip, mut op) = (0, 0);
+            let r = ZSTD_compressStream2(c, &mut dst, &mut op, &src[..1000], &mut ip, ZSTD_EndDirective::ZSTD_e_continue);
+            assert!(!ZSTD_isError(r));
+            loop {
+                let r = ZSTD_compressStream2(c, &mut dst, &mut op, &src, &mut ip, ZSTD_EndDirective::ZSTD_e_end);
+                assert!(!ZSTD_isError(r), "{}", ZSTD_getErrorName(r));
+                if r == 0 {
+                    break;
+                }
+            }
+            dst.truncate(op);
+            dst
+        };
+        let mut fresh = ZSTD_createCCtx().unwrap();
+        setup(&mut fresh);
+        // ZSTD_compress2 pledges src.len(): job 1 panics.
+        let mut dst = vec![0u8; ZSTD_compressBound(src.len())];
+        assert!(ZSTD_isError(ZSTD_compress2(&mut fresh, &mut dst, &src)));
+        assert!(ZSTD_isError(ZSTD_compress2(&mut fresh, &mut dst, &src)));
+        let reference = {
+            let mut c = ZSTD_createCCtx().unwrap();
+            setup(&mut c);
+            stream(&mut c)
+        };
+        let mut back = vec![0u8; src.len()];
+        assert_eq!(ZSTD_decompress(&mut back, &reference), src.len());
+        assert_eq!(back, src);
+        let native = ZSTD_createThreadPool(1).unwrap();
+        let rayon = std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+        for pool in 0..3 {
+            let mut c = ZSTD_createCCtx().unwrap();
+            setup(&mut c);
+            match pool {
+                1 => assert_eq!(ZSTD_CCtx_refThreadPool(&mut c, Some(&native)), 0),
+                2 => assert_eq!(ZSTD_CCtx_refRayonThreadPool(&mut c, Some(&rayon)), 0),
+                _ => {}
+            }
+            for _ in 0..2 {
+                assert!(ZSTD_isError(ZSTD_compress2(&mut c, &mut dst, &src)), "pool {pool}");
+                // Streaming the same input with an unknown size works.
+                assert_eq!(stream(&mut c), reference, "pool {pool}");
+            }
+            // Abandon a frame whose panicked job is still unjoined.
+            let (mut ip, mut op) = (0, 0);
+            assert_eq!(ZSTD_CCtx_setPledgedSrcSize(&mut c, R10_PANIC_PLEDGE), 0);
+            let _ = ZSTD_compressStream2(&mut c, &mut dst[..10], &mut op, &src, &mut ip, ZSTD_EndDirective::ZSTD_e_continue);
+            let _ = ZSTD_compressStream2(&mut c, &mut dst[..10], &mut op, &src, &mut ip, ZSTD_EndDirective::ZSTD_e_continue);
+            assert_eq!(ZSTD_CCtx_reset(&mut c, ZSTD_ResetDirective::ZSTD_reset_session_only), 0);
+            assert_eq!(stream(&mut c), reference, "pool {pool}");
+        }
+        // The shared pools still run other contexts' jobs.
+        let mut c = ZSTD_createCCtx().unwrap();
+        setup(&mut c);
+        assert_eq!(ZSTD_CCtx_refThreadPool(&mut c, Some(&native)), 0);
+        let half = &src[..2_000_000];
+        let expect = {
+            let mut d = ZSTD_createCCtx().unwrap();
+            setup(&mut d);
+            let mut out = vec![0u8; ZSTD_compressBound(half.len())];
+            let n = ZSTD_compress2(&mut d, &mut out, half);
+            out.truncate(n);
+            out
+        };
+        let mut out = vec![0u8; ZSTD_compressBound(half.len())];
+        let n = ZSTD_compress2(&mut c, &mut out, half);
+        assert_eq!(out[..n], expect[..]);
     }
 }

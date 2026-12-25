@@ -4,9 +4,9 @@
 //!
 //! Each test re-runs itself in a child process whose address space is
 //! limited (`ulimit -v`), so the large tables cannot be allocated there.
-//! Linux only; skipped when `sh` is unavailable.
+//! 64-bit Linux only; skipped when `sh` is unavailable.
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", target_pointer_width = "64"))]
 
 use std::process::Command;
 use zstd_pure_rs::prelude::*;
@@ -82,7 +82,6 @@ fn set(cctx: &mut ZSTD_CCtx, param: ZSTD_cParameter, value: i32) {
 
 /// Streaming input buffer of `windowSize + blockSize` (2 GiB with
 /// windowLog 31).
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn stream_input_buffer_allocation_failure_returns_error() {
     in_limited_child("stream_input_buffer_allocation_failure_returns_error", || {
@@ -94,7 +93,6 @@ fn stream_input_buffer_allocation_failure_returns_error() {
 }
 
 /// Match-finder hash table of `4 << hashLog` bytes.
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn match_state_table_allocation_failure_returns_error() {
     in_limited_child("match_state_table_allocation_failure_returns_error", || {
@@ -107,7 +105,6 @@ fn match_state_table_allocation_failure_returns_error() {
 }
 
 /// Long-distance-matching hash table of `8 << ldmHashLog` bytes.
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn ldm_table_allocation_failure_returns_error() {
     in_limited_child("ldm_table_allocation_failure_returns_error", || {
@@ -122,7 +119,6 @@ fn ldm_table_allocation_failure_returns_error() {
 /// A bufferless frame whose context reset fails cannot continue with the
 /// previous frame's (smaller) tables: the context is left in the `created`
 /// stage (upstream frees its workspace and would continue on freed memory).
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn failed_bufferless_reset_leaves_context_unusable() {
     in_limited_child("failed_bufferless_reset_leaves_context_unusable", || {
@@ -152,7 +148,6 @@ fn failed_bufferless_reset_leaves_context_unusable() {
 /// CDict tables (`4 << hashLog` + `4 << chainLog` bytes; a large dictionary
 /// keeps the adjusted logs at 30): upstream's `ZSTD_createCDict_advanced`
 /// returns NULL.
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn cdict_table_allocation_failure_returns_none() {
     in_limited_child("cdict_table_allocation_failure_returns_none", || {
@@ -174,7 +169,7 @@ fn cdict_table_allocation_failure_returns_none() {
 
 /// Multi-threaded round buffer: with LDM it holds a window of
 /// `1 << windowLog` bytes plus the jobs.
-#[cfg(all(feature = "mt", target_pointer_width = "64"))]
+#[cfg(feature = "mt")]
 #[test]
 fn mt_round_buffer_allocation_failure_returns_error() {
     in_limited_child("mt_round_buffer_allocation_failure_returns_error", || {
@@ -188,7 +183,7 @@ fn mt_round_buffer_allocation_failure_returns_error() {
 }
 
 /// Multi-threaded serial LDM state (`ZSTDMT_serialState_reset`).
-#[cfg(all(feature = "mt", target_pointer_width = "64"))]
+#[cfg(feature = "mt")]
 #[test]
 fn mt_ldm_table_allocation_failure_returns_error() {
     in_limited_child("mt_ldm_table_allocation_failure_returns_error", || {

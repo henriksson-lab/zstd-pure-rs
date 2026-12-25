@@ -8,7 +8,8 @@ const SKIPPABLE_MAGIC_BASE: u32 = 0x184D2A50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Block {
-    index: usize,
+    // For RLE this is the repeat count, while the payload is one byte.
+    block_size: usize,
     header_offset: usize,
     payload_offset: usize,
     payload_size: usize,
@@ -80,7 +81,9 @@ fn parse_blocks(buf: &[u8]) -> Result<Vec<Block>, String> {
             return Err(format!("bad magic 0x{magic:08x} at offset {pos}"));
         }
 
-        pos += frame_header_size(buf, pos)?;
+        let header_size = frame_header_size(buf, pos)?;
+        let has_checksum = buf[pos + 4] & 0x04 != 0;
+        pos += header_size;
         loop {
             let header_offset = pos;
             let header =
@@ -100,7 +103,7 @@ fn parse_blocks(buf: &[u8]) -> Result<Vec<Block>, String> {
                 ));
             }
             blocks.push(Block {
-                index: blocks.len(),
+                block_size,
                 header_offset,
                 payload_offset,
                 payload_size,
@@ -111,9 +114,19 @@ fn parse_blocks(buf: &[u8]) -> Result<Vec<Block>, String> {
                 break;
             }
         }
+        if has_checksum {
+            if buf.len() - pos < 4 {
+                return Err(format!("truncated frame checksum at {pos}"));
+            }
+            pos += 4;
+        }
     }
 
     Ok(blocks)
+}
+
+fn same_header(a: Block, b: Block) -> bool {
+    a.block_type == b.block_type && a.last == b.last && a.block_size == b.block_size
 }
 
 fn first_payload_diff(left: &[u8], right: &[u8], a: Block, b: Block) -> Option<usize> {
@@ -171,11 +184,8 @@ fn main() {
     for i in 0..common {
         let a = left_blocks[i];
         let b = right_blocks[i];
-        if a.block_type != b.block_type
-            || a.last != b.last
-            || a.payload_size != b.payload_size
-            || first_payload_diff(&left, &right, a, b).is_some()
-        {
+        let delta = first_payload_diff(&left, &right, a, b);
+        if !same_header(a, b) || delta.is_some() {
             println!(
                 "first_different_block={} left={{header:{}, payload:{}, type:{}, last:{}, size:{}}} right={{header:{}, payload:{}, type:{}, last:{}, size:{}}}",
                 i,
@@ -183,14 +193,14 @@ fn main() {
                 a.payload_offset,
                 a.block_type,
                 a.last,
-                a.payload_size,
+                a.block_size,
                 b.header_offset,
                 b.payload_offset,
                 b.block_type,
                 b.last,
-                b.payload_size
+                b.block_size
             );
-            if let Some(delta) = first_payload_diff(&left, &right, a, b) {
+            if let Some(delta) = delta {
                 println!("first_payload_delta={delta}");
             }
             return;
@@ -201,5 +211,35 @@ fn main() {
         println!("block_count_diff_at={common}");
     } else {
         println!("blocks_identical");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksums_separate_concatenated_frames() {
+        let frame = include_bytes!("../../tests/fixtures/arch/l3_stream.zst");
+        let blocks = parse_blocks(frame).unwrap();
+        let both = parse_blocks(&frame.repeat(2)).unwrap();
+        assert_eq!(both.len(), 2 * blocks.len());
+        assert_eq!(
+            both[blocks.len()].header_offset,
+            frame.len() + blocks[0].header_offset
+        );
+        assert!(parse_blocks(&frame[..frame.len() - 1])
+            .unwrap_err()
+            .contains("checksum"));
+    }
+
+    #[test]
+    fn rle_run_lengths_are_part_of_the_header() {
+        let four = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 4, 0x23, 0, 0, b'A'];
+        let five = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 5, 0x2b, 0, 0, b'A'];
+        let a = parse_blocks(&four).unwrap()[0];
+        let b = parse_blocks(&five).unwrap()[0];
+        assert_eq!(first_payload_diff(&four, &five, a, b), None);
+        assert!(!same_header(a, b));
     }
 }

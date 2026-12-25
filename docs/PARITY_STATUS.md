@@ -120,6 +120,12 @@ where upstream would keep referencing caller memory after a call:
   a frame whose blocks overrun a content size smaller than the window
   fails with `dstSize_tooSmall` at the same point as upstream.
 
+- Size estimates (`ZSTD_estimate*Size*`) and `ZSTD_sizeof_*` account for
+  Rust context and table layouts. The difference from upstream depends
+  on the target and enabled features. For example, enabling `mt` adds
+  fields to `ZSTD_CCtx`. The table, buffer and sequence calculations
+  follow upstream.
+
 Where upstream's result depends on where the caller's buffers sit in
 memory, the copies make Rust's output differ (it stays decodable):
 
@@ -131,6 +137,37 @@ memory, the copies make Rust's output differ (it stays decodable):
   history, Rust keeps its copy (and compresses better).
 
 ## Behaviour that differs from upstream on purpose
+
+- Block-level compression with an attached CDict
+  (`ZSTD_compressBegin_usingCDict` + `ZSTD_compressBlock`): after a
+  non-contiguous block, the dictionary is dropped when the window no longer
+  ends where it was loaded (`loadedDictEnd != dictLimit`), as frame
+  compression does in `ZSTD_matchState_checkDictValidity`. Upstream keeps
+  using it; when the previous segment was too small to stay as extDict, its
+  dictMatchState offsets then ignore that segment and the output decodes
+  wrongly (and upstream's own reads can go out of bounds). Output differs
+  only where upstream's is corrupt.
+- Decoder dictionaries given as a byte slice (`ZSTD_decompressBegin_usingDict`,
+  `ZSTD_decompress_usingDict`, `ZSTD_DCtx_refPrefix`) are copied once per
+  call: a slice can't be kept past the call in safe code, while upstream
+  keeps the pointer. A `ZSTD_DDict` is shared without a copy; use one to
+  decode many frames with the same large dictionary.
+- CLI: with `--rm`, an output name that is a symbolic link to a device or
+  pipe needs `-f` or confirmation, as an existing file does (upstream
+  writes through it silently, then deletes the source). Output that was
+  checked as absent is published with a no-replace rename, so a file
+  created under that name meanwhile is kept (upstream creates the
+  destination with `O_EXCL` up front). An input that is stdin under
+  another name (`/dev/stdin`) counts as stdin for the overwrite prompt
+when stdin is a pipe or terminal. Messages that can't be written to stderr
+are dropped (no panic). `xz`/`lz4` input is decoded by running those
+tools, found in absolute `PATH` entries only, without `XZ_OPT` /
+`XZ_DEFAULTS` (upstream links the libraries). A hidden temporary output
+is also removed on SIGTERM and SIGHUP (upstream handles only Ctrl-C, and
+leaves the visible partial output otherwise). A closed stdin or stdout
+reads as `/dev/null` (the Rust runtime reopens closed standard streams
+before `main`), where upstream fails with a read or write error. Forced
+`--sparse` is not applied to stdout or pipes.
 
 - Stable input buffer (`ZSTD_c_stableInBuffer`): `ZSTD_flushStream` /
   `ZSTD_endStream` cannot finish input that an earlier call reported as
@@ -149,7 +186,10 @@ memory, the copies make Rust's output differ (it stays decodable):
   and the context itself lives in a leaked allocation rather than in the
   caller's workspace (a typed write there would leave padding bytes
   uninitialized for safe code to read afterwards). The workspace still
-  gates creation and sets `staticSize`.
+  gates creation and sets `staticSize`. The context is freed when the same
+  workspace is initialized again; between frames it gives back its tables
+  and buffers, so each distinct workspace address leaves only the small
+  context itself behind (~100 KB) once the workspace is freed.
 - The dictionary trainers check caller-supplied lengths (`samplesSizes`,
   `dictBufferCapacity`) against the slices they describe.
 - `ZSTD_CCtx_refThreadPool` / `refRayonThreadPool` keep shared ownership of
@@ -170,8 +210,10 @@ memory, the copies make Rust's output differ (it stays decodable):
   multi-threaded job buffers, dictionary copies) still abort on failure.
 - Public functions return an error where upstream asserts or reads out of
   bounds on bad input:
-  - external sequences with an offset above `u32::MAX - 3` or a zero match
-    length with a non-zero offset, also without `ZSTD_c_validateSequences`
+  - external sequences with an offset above `u32::MAX - 3`, or a match
+    length below `MINMATCH` (3), including zero, with a non-zero offset (a
+    literal-only `noBlockDelimiters` sequence too; upstream asserts
+    against these), also without `ZSTD_c_validateSequences`
     (upstream rejects such offsets and a zero offset only with validation,
     since S186/S187), or two lengths over 16 bits in one block
     (`ExternalSequencesInvalid`);
@@ -263,9 +305,19 @@ memory, the copies make Rust's output differ (it stays decodable):
   it decode as upstream's do; a .lzma stream carries no size that could
   delimit it without decoding, so a frame concatenated after it reaches
   `xz` and fails (upstream decodes it). Error messages of these tools
-  differ from upstream's library messages. `-T0` uses the default worker
-  count where upstream counts physical cores (the compressed bytes do not
-  depend on the worker count once it is at least 1).
+  differ from upstream's library messages.
+- CLI output to a regular file is written to a temporary sibling
+  (`.NAME.zstd-tmp.PID`) that is renamed over the destination once the
+  file is complete. Upstream removes an existing destination
+  (`FIO_removeFile`) before writing, then removes the partial output when
+  the run fails. So a failed run (e.g. `zstd -d -f bad.zst -o out` on a
+  truncated frame) leaves an existing `out` unchanged in Rust and deletes
+  it upstream, and other readers of the destination see the old file until
+  the new one is complete. Exit codes and messages are the same. When no
+  temporary sibling can be created (no write permission in the directory,
+  or a name with no room for the suffix), the destination is opened
+  directly and removed on failure, as upstream does. Pinned by
+  `tests/audit_round10_cli.rs`.
 - `ZDICT_trainFromBuffer_legacy` stops comparing at the end of its buffer
   (upstream relies on the noise guard band and reads past it when the
   samples repeat that noise).
@@ -322,10 +374,9 @@ values (error codes included) and output.
 
 ## Other open items
 
-- Decoder error codes on invalid data: buffered and stable-output
-  streaming decode a block into the context's history with room for
-  `blockSizeMax` (upstream: the rest of its ring buffer, or the caller's
-  buffer), so a corrupted block can report `dstSize_tooSmall` where
+- Decoder error codes on invalid data: buffered streaming decodes a
+  block into the context's history with room for `blockSizeMax`
+  (upstream: the rest of its ring buffer), so a corrupted block can report `dstSize_tooSmall` where
   upstream reports `corruption_detected` or the reverse, and near the end
   of upstream's ring a block upstream rejects can decode. Valid frames are
   unaffected, except that a frame whose blocks exceed a smaller
@@ -351,12 +402,13 @@ values (error codes included) and output.
   bufferless decoding, its ring buffer or the caller's buffer when
   streaming). Streaming and bufferless decoding here keep `windowSize`
   bytes of history, so where upstream's history is a contiguous prefix
-  longer than the window (bufferless decoding into one buffer, stable
-  output), such a frame fails with `corruption_detected` where upstream can
+  longer than the window (bufferless decoding into one buffer), such a
+  frame fails with `corruption_detected` where upstream can
   decode it. A dictionary in front of the history matches upstream since
   S110: once `windowSize` bytes of the frame have been decoded, both keep
   only the part of it that fits in the window with the history and the
-  prefix (none, in practice). One-shot decoding matches upstream.
+  prefix (none, in practice). One-shot and stable-output decoding (which
+  decodes into the caller's buffer, as upstream) match upstream.
 - The prefetching sequence decoder is chosen after a dictionary change
   (`ddictIsCold`), which upstream decides by comparing the context's
   dictionary end with the DDict's address; Rust's copies live elsewhere, so

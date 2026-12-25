@@ -4724,6 +4724,8 @@ fn initStaticCCtx_accepts_header_sized_workspace_but_compression_can_fail() {
     // static workspace before returning a context.
     let cctx_size = core::mem::size_of::<ZSTD_CCtx>();
     let mut buf = vec![0u64; (cctx_size + 1).div_ceil(core::mem::size_of::<u64>())];
+    // SAFETY: byte view of a live `Vec<u64>` covering its whole length;
+    // u8 has no alignment/validity requirement and `buf` is not used again.
     let bytes = unsafe {
         core::slice::from_raw_parts_mut(
             buf.as_mut_ptr() as *mut u8,
@@ -4889,6 +4891,8 @@ fn zstd_public_api_surface_touches_every_entry_point() {
     {
         let bytes_needed = ZSTD_estimateCCtxSize(ZSTD_CLEVEL_DEFAULT).max(1 << 20);
         let mut buf = vec![0u64; bytes_needed.div_ceil(core::mem::size_of::<u64>())];
+        // SAFETY: byte view of a live `Vec<u64>` covering its whole length;
+        // u8 has no alignment/validity requirement and `buf` is not used again.
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
                 buf.as_mut_ptr() as *mut u8,

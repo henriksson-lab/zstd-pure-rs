@@ -190,7 +190,8 @@ pub fn symbolTT_read(ct: &[FSE_CTable], tableLog: u32, s: usize) -> FSE_symbolCo
 /// `base + 2 ≤ ct.len()` always holds. Eliminates the per-symbol
 /// `cmp/jb` bounds check pair (~3% of L1 cycles in encodeSequences).
 ///
-/// SAFETY: `symbolTT_offset(tableLog) + 2*s + 2 ≤ ct.len()`.
+/// # Safety
+/// `symbolTT_offset(tableLog) + 2*s + 2 ≤ ct.len()`.
 #[inline(always)]
 unsafe fn symbolTT_read_unchecked(
     ct: &[FSE_CTable],
@@ -198,7 +199,9 @@ unsafe fn symbolTT_read_unchecked(
     s: usize,
 ) -> FSE_symbolCompressionTransform {
     let base = symbolTT_offset(tableLog) + 2 * s;
+    // SAFETY: `base + 1 < ct.len()` (function contract).
     let p0 = unsafe { *ct.get_unchecked(base) };
+    // SAFETY: as above.
     let p1 = unsafe { *ct.get_unchecked(base + 1) };
     FSE_symbolCompressionTransform {
         deltaFindState: p0 as i32,
@@ -607,7 +610,8 @@ fn ct_u16_read(ct: &[FSE_CTable], i: usize) -> u16 {
 /// per-iter bounds check that LLVM can't elide because it doesn't
 /// track the FSE state-table invariants.
 ///
-/// SAFETY: `1 + i/2 < ct.len()`.
+/// # Safety
+/// `1 + i/2 < ct.len()`.
 #[inline(always)]
 unsafe fn ct_u16_read_unchecked(ct: &[FSE_CTable], i: usize) -> u16 {
     // Upstream reads `stateTable[i]` as a u16 array starting 4 bytes into
@@ -615,10 +619,14 @@ unsafe fn ct_u16_read_unchecked(ct: &[FSE_CTable], i: usize) -> u16 {
     #[cfg(target_endian = "little")]
     {
         debug_assert!(1 + i / 2 < ct.len());
+        // SAFETY: u16 index `2 + i` lies in u32 slot `1 + i/2 < ct.len()`
+        // (contract), so it is inside the slice; u32 alignment covers u16
+        // and every bit pattern is a valid u16.
         return unsafe { *(ct.as_ptr() as *const u16).add(2 + i) };
     }
     #[allow(unreachable_code)]
     let slot = 1 + (i / 2);
+    // SAFETY: `slot < ct.len()` (function contract).
     let w = unsafe { *ct.get_unchecked(slot) };
     if i % 2 == 0 {
         w as u16
@@ -649,17 +657,24 @@ pub fn FSE_CTable_coversSymbols(ct: &[FSE_CTable], maxSymbolValue: u32) -> bool 
 }
 
 /// Port of `FSE_initCState2` (first-symbol init optimization).
+///
+/// # Safety
+/// `FSE_CTable_coversSymbols(ct, symbol)` must hold. (`st` is fully
+/// re-initialized from `ct` here.)
 #[inline(always)]
-pub fn FSE_initCState2(st: &mut FSE_CState_t, ct: &[FSE_CTable], symbol: u32) {
+pub unsafe fn FSE_initCState2(st: &mut FSE_CState_t, ct: &[FSE_CTable], symbol: u32) {
     FSE_initCState(st, ct);
     let tableLog = st.stateLog;
     debug_assert!(FSE_CTable_coversSymbols(ct, symbol));
-    // SAFETY: as in `FSE_encodeSymbol` (caller contract
-    // `FSE_CTable_coversSymbols(ct, symbol)`; the state index is masked).
+    // SAFETY: `ct.len() >= FSE_CTABLE_SIZE_U32(tableLog, symbol) =
+    // symbolTT_offset(tableLog) + 2 * symbol + 2` (contract), with
+    // `tableLog` read from the same header by `FSE_initCState`.
     let tt = unsafe { symbolTT_read_unchecked(ct, tableLog, symbol as usize) };
     let nbBitsOut = (tt.deltaNbBits.wrapping_add(1 << 15)) >> 16;
     let v = ((nbBitsOut as isize) << 16) - (tt.deltaNbBits as isize);
     let idx = ((v >> (nbBitsOut & 63)) + tt.deltaFindState as isize) as usize & st.stateMask;
+    // SAFETY: `idx <= stateMask = (1 << tableLog) - 1`, so `1 + idx/2 <
+    // 1 + (1 << tableLog)/2 <= symbolTT_offset(tableLog) < ct.len()`.
     st.value = unsafe { ct_u16_read_unchecked(ct, idx) } as isize;
 }
 
@@ -674,16 +689,22 @@ pub fn FSE_initCState2(st: &mut FSE_CState_t, ct: &[FSE_CTable], symbol: u32) {
 /// reused (repeat-mode) table does not represent `symbol`: upstream
 /// relies on the repeat-mode bookkeeping for that, which spans blocks
 /// and dictionaries.
+///
+/// # Safety
+/// `FSE_CTable_coversSymbols(ct, symbol)` must hold, and `st` must have
+/// been initialized by `FSE_initCState` / `FSE_initCState2` from this
+/// same `ct` (its `symbolTT` / `stateMask` fields index into `ct`).
 #[inline(always)]
-pub fn FSE_encodeSymbol(
+pub unsafe fn FSE_encodeSymbol(
     bitC: &mut crate::common::bitstream::BIT_CStream_t,
     st: &mut FSE_CState_t,
     ct: &[FSE_CTable],
     symbol: u32,
 ) {
     debug_assert!(FSE_CTable_coversSymbols(ct, symbol));
-    // SAFETY: `symbolTT + 2 * symbol + 1 < FSE_CTABLE_SIZE_U32(tableLog,
-    // symbol) <= ct.len()` (caller contract, see above).
+    // SAFETY: `st.symbolTT == symbolTT_offset(tableLog)` for `ct`'s header
+    // tableLog, so `symbolTT + 2 * symbol + 1 < FSE_CTABLE_SIZE_U32(tableLog,
+    // symbol) <= ct.len()` (contract).
     let tt = unsafe {
         let base = st.symbolTT + 2 * symbol as usize;
         FSE_symbolCompressionTransform {
@@ -694,7 +715,8 @@ pub fn FSE_encodeSymbol(
     let nbBitsOut = ((st.value as isize + tt.deltaNbBits as isize) >> 16) as u32;
     crate::common::bitstream::BIT_addBits(bitC, st.value as usize, nbBitsOut);
     let idx = ((st.value >> (nbBitsOut & 63)) + tt.deltaFindState as isize) as usize & st.stateMask;
-    // SAFETY: `idx <= stateMask`, so `1 + idx / 2 < symbolTT <= ct.len()`.
+    // SAFETY: `idx <= stateMask = (1 << tableLog) - 1` (state from this
+    // `ct`), so `1 + idx / 2 < symbolTT <= ct.len()`.
     st.value = unsafe { ct_u16_read_unchecked(ct, idx) } as isize;
 }
 
@@ -747,69 +769,75 @@ fn FSE_compress_usingCTable_generic<const FAST: bool>(
         stateMask: 0,
     };
 
-    if srcSize % 2 == 0 {
-        ip -= 1;
-        FSE_initCState2(&mut state2, ct, src[ip] as u32);
-        ip -= 1;
-        FSE_initCState2(&mut state1, ct, src[ip] as u32);
-    } else {
-        ip -= 1;
-        FSE_initCState2(&mut state1, ct, src[ip] as u32);
-        ip -= 1;
-        FSE_initCState2(&mut state2, ct, src[ip] as u32);
-        ip -= 1;
-        FSE_encodeSymbol(&mut bitC, &mut state1, ct, src[ip] as u32);
-        if FAST {
-            BIT_flushBitsFast(&mut bitC);
+    // SAFETY: every symbol passed below is a byte of `src`, all of which
+    // are <= `maxSymbol`, and `ct` covers `maxSymbol` (asserted above), so
+    // the table covers each one; both states are initialized from `ct` by
+    // `FSE_initCState2` before any `FSE_encodeSymbol` on them.
+    unsafe {
+        if srcSize % 2 == 0 {
+            ip -= 1;
+            FSE_initCState2(&mut state2, ct, src[ip] as u32);
+            ip -= 1;
+            FSE_initCState2(&mut state1, ct, src[ip] as u32);
         } else {
-            BIT_flushBits(&mut bitC);
-        }
-    }
-
-    // Join to mod 4 on 64-bit (upstream's static test).
-    let mut remaining = srcSize - 2;
-    if container_bits > FSE_MAX_TABLELOG * 4 + 7 && remaining & 2 != 0 {
-        ip -= 1;
-        FSE_encodeSymbol(&mut bitC, &mut state2, ct, src[ip] as u32);
-        ip -= 1;
-        FSE_encodeSymbol(&mut bitC, &mut state1, ct, src[ip] as u32);
-        if FAST {
-            BIT_flushBitsFast(&mut bitC);
-        } else {
-            BIT_flushBits(&mut bitC);
-        }
-        remaining -= 2;
-    }
-
-    // 2 or 4 encodings per loop.
-    while ip > 0 {
-        ip -= 1;
-        FSE_encodeSymbol(&mut bitC, &mut state2, ct, src[ip] as u32);
-        if container_bits < FSE_MAX_TABLELOG * 2 + 7 {
+            ip -= 1;
+            FSE_initCState2(&mut state1, ct, src[ip] as u32);
+            ip -= 1;
+            FSE_initCState2(&mut state2, ct, src[ip] as u32);
+            ip -= 1;
+            FSE_encodeSymbol(&mut bitC, &mut state1, ct, src[ip] as u32);
             if FAST {
                 BIT_flushBitsFast(&mut bitC);
             } else {
                 BIT_flushBits(&mut bitC);
             }
         }
-        ip -= 1;
-        FSE_encodeSymbol(&mut bitC, &mut state1, ct, src[ip] as u32);
-        if container_bits > FSE_MAX_TABLELOG * 4 + 7 {
+
+        // Join to mod 4 on 64-bit (upstream's static test).
+        let mut remaining = srcSize - 2;
+        if container_bits > FSE_MAX_TABLELOG * 4 + 7 && remaining & 2 != 0 {
             ip -= 1;
             FSE_encodeSymbol(&mut bitC, &mut state2, ct, src[ip] as u32);
             ip -= 1;
             FSE_encodeSymbol(&mut bitC, &mut state1, ct, src[ip] as u32);
+            if FAST {
+                BIT_flushBitsFast(&mut bitC);
+            } else {
+                BIT_flushBits(&mut bitC);
+            }
+            remaining -= 2;
         }
-        if FAST {
-            BIT_flushBitsFast(&mut bitC);
-        } else {
-            BIT_flushBits(&mut bitC);
+
+        // 2 or 4 encodings per loop.
+        while ip > 0 {
+            ip -= 1;
+            FSE_encodeSymbol(&mut bitC, &mut state2, ct, src[ip] as u32);
+            if container_bits < FSE_MAX_TABLELOG * 2 + 7 {
+                if FAST {
+                    BIT_flushBitsFast(&mut bitC);
+                } else {
+                    BIT_flushBits(&mut bitC);
+                }
+            }
+            ip -= 1;
+            FSE_encodeSymbol(&mut bitC, &mut state1, ct, src[ip] as u32);
+            if container_bits > FSE_MAX_TABLELOG * 4 + 7 {
+                ip -= 1;
+                FSE_encodeSymbol(&mut bitC, &mut state2, ct, src[ip] as u32);
+                ip -= 1;
+                FSE_encodeSymbol(&mut bitC, &mut state1, ct, src[ip] as u32);
+            }
+            if FAST {
+                BIT_flushBitsFast(&mut bitC);
+            } else {
+                BIT_flushBits(&mut bitC);
+            }
         }
+        let _ = remaining;
     }
 
     FSE_flushCState(&mut bitC, &state2);
     FSE_flushCState(&mut bitC, &state1);
-    let _ = remaining;
     BIT_closeCStream(&mut bitC)
 }
 

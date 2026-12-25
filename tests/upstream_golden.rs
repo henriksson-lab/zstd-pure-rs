@@ -2,6 +2,9 @@
 //! decompression checks. These fixtures are copied into
 //! `tests/fixtures/upstream-zstd`, so the tests stay self-contained.
 
+#[path = "support/upstream.rs"]
+mod reference;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,61 +70,55 @@ fn expected_golden_error_content_size(path: &Path) -> u64 {
     }
 }
 
-fn upstream_zstd() -> Option<PathBuf> {
-    let out = Command::new("which").arg("zstd").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8(out.stdout).ok()?;
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(trimmed))
+fn upstream_decoder() -> Option<Command> {
+    let mut cmd = Command::new(reference::upstream()?);
+    cmd.args(["-d", "-c", "-q"])
+        .env_remove("ZSTD_CLEVEL")
+        .env_remove("ZSTD_NBTHREADS");
+    Some(cmd)
 }
 
 fn decode_with_upstream(path: &Path) -> Option<Vec<u8>> {
-    let upstream = upstream_zstd()?;
-    let out = Command::new(upstream)
-        .args(["-d", "-c", "-q"])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let out = upstream_decoder()?.arg(path).output().expect("run upstream zstd");
+    assert!(
+        out.status.success(),
+        "upstream rejected {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Some(out.stdout)
 }
 
 fn upstream_rejects(path: &Path) -> Option<bool> {
-    let upstream = upstream_zstd()?;
-    let out = Command::new(upstream)
-        .args(["-d", "-c", "-q"])
+    let status = upstream_decoder()?
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .ok()?;
-    Some(!out.success())
+        .expect("run upstream zstd");
+    Some(status.code().expect("upstream terminated by signal") != 0)
 }
 
 fn decode_frame_with_upstream(frame: &[u8]) -> Option<Vec<u8>> {
-    let upstream = upstream_zstd()?;
-    let mut child = Command::new(upstream)
-        .args(["-d", "-c", "-q"])
+    let mut child = upstream_decoder()?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(frame).ok()?;
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(out.stdout)
+        .expect("start upstream zstd");
+    let mut stdin = child.stdin.take().unwrap();
+    // Drain output while submitting the frame, even on small pipes.
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(frame));
+        let out = child.wait_with_output().expect("wait for upstream zstd");
+        assert!(
+            out.status.success(),
+            "upstream rejected Rust frame: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        writer.join().unwrap().expect("write frame to upstream zstd");
+        Some(out.stdout)
+    })
 }
 
 fn compress_with_rust(src: &[u8]) -> Result<Vec<u8>, String> {

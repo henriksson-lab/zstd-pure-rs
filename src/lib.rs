@@ -72,22 +72,32 @@
 //!
 //! let src = b"streaming compression demo ".repeat(30);
 //! let mut cctx = ZSTD_createCCtx().expect("alloc");
-//! ZSTD_initCStream(&mut cctx, 3);
+//! let rc = ZSTD_initCStream(&mut cctx, 3);
+//! assert!(!ZSTD_isError(rc), "{}", ZSTD_getErrorName(rc));
 //!
-//! // Stage input, then drive endStream until fully drained.
-//! let mut dst = vec![0u8; ZSTD_compressBound(src.len())];
-//! let mut dst_pos = 0usize;
-//! let mut src_pos = 0usize;
-//! ZSTD_compressStream(&mut cctx, &mut dst, &mut dst_pos, &src, &mut src_pos);
-//! loop {
-//!     let rc = ZSTD_endStream(&mut cctx, &mut dst, &mut dst_pos);
-//!     if rc == 0 || ERR_isError(rc) { break; }
+//! let mut dst = Vec::new();
+//! let mut chunk = [0u8; 16];
+//! let mut src_pos = 0;
+//! while src_pos < src.len() {
+//!     let mut written = 0;
+//!     let rc = ZSTD_compressStream(&mut cctx, &mut chunk, &mut written, &src, &mut src_pos);
+//!     assert!(!ZSTD_isError(rc), "{}", ZSTD_getErrorName(rc));
+//!     dst.extend_from_slice(&chunk[..written]);
 //! }
 //!
-//! // Decompress via the public one-shot entry.
-//! let mut out = vec![0u8; src.len() + 64];
-//! let d = ZSTD_decompress(&mut out, &dst[..dst_pos]);
-//! assert_eq!(&out[..d], &src[..]);
+//! // Keep providing output space until the frame is complete.
+//! loop {
+//!     let mut written = 0;
+//!     let rc = ZSTD_endStream(&mut cctx, &mut chunk, &mut written);
+//!     assert!(!ZSTD_isError(rc), "{}", ZSTD_getErrorName(rc));
+//!     dst.extend_from_slice(&chunk[..written]);
+//!     if rc == 0 { break; }
+//! }
+//!
+//! let mut out = vec![0u8; src.len()];
+//! let d = ZSTD_decompress(&mut out, &dst);
+//! assert_eq!(d, src.len());
+//! assert_eq!(out, src);
 //! ```
 //!
 //! # Parametric API (advanced)

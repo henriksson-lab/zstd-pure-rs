@@ -310,11 +310,10 @@ pub mod fastcover_c {
         if f > FASTCOVER_MAX_F {
             return ERROR(ErrorCode::ParameterOutOfBound);
         }
-        let frequency_count = 1usize << f;
-        if ctx.freqs.try_reserve_exact(frequency_count).is_err() {
-            return ERROR(ErrorCode::MemoryAllocation);
-        }
-        ctx.freqs.resize(frequency_count, 0);
+        ctx.freqs = match crate::dict_builder::training_zeroed(1usize << f) {
+            Ok(buffer) => buffer,
+            Err(error) => return error,
+        };
 
         /* Compute frequencies. `freqs` aliases `ctx.freqs` in C; move it out so
          * `&ctx` + `&mut freqs` don't conflict, then put it back. */
@@ -479,12 +478,11 @@ pub mod fastcover_c {
         }
         COVER_warnOnSmallCorpus(dictBufferCapacity, ctx.nbDmers, displayLevel);
         /* Build the dictionary */
-        let frequency_count = 1usize << parameters.f;
-        let mut segmentFreqs = Vec::new();
-        if segmentFreqs.try_reserve_exact(frequency_count).is_err() {
-            return ERROR(ErrorCode::MemoryAllocation);
-        }
-        segmentFreqs.resize(frequency_count, 0u16);
+        let mut segmentFreqs: Vec<u16> =
+            match crate::dict_builder::training_zeroed(1usize << parameters.f) {
+                Ok(buffer) => buffer,
+                Err(error) => return error,
+            };
         let dictionarySize;
         {
             // freqs aliases ctx.freqs; move out / restore.
@@ -534,16 +532,13 @@ pub mod fastcover_c {
         };
 
         let totalCompressedSize = ERROR(ErrorCode::Generic);
-        let frequency_count = 1usize << ctx.f;
-        let mut segmentFreqs = Vec::new();
-        if segmentFreqs.try_reserve_exact(frequency_count).is_err() {
+        let Ok(mut segmentFreqs) = crate::dict_builder::training_zeroed::<u16>(1usize << ctx.f) else {
             let error = crate::dict_builder::cover::COVER_dictSelectionError(
                 ERROR(ErrorCode::MemoryAllocation),
             );
             COVER_best_finish(best, parameters, error);
             return;
-        }
-        segmentFreqs.resize(frequency_count, 0u16);
+        };
         let Ok(mut dict) = crate::dict_builder::training_vec(dictBufferCapacity, 0u8) else {
             let error = crate::dict_builder::cover::COVER_dictSelectionError(
                 ERROR(ErrorCode::MemoryAllocation),

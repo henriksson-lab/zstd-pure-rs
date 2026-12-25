@@ -53,6 +53,11 @@ pub enum ZSTD_FrameType_e {
 }
 
 /// Mirror of `ZSTD_FrameHeader` (upstream public struct).
+///
+/// For skippable frames, `frameContentSize` is the payload length and
+/// `dictID` is the magic variant (0–15). The convenience functions
+/// `ZSTD_getFrameContentSize` and `ZSTD_getDictID_fromFrame` both return
+/// zero for these frames.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZSTD_FrameHeader {
     pub frameContentSize: u64,
@@ -502,6 +507,24 @@ mod tests {
         assert!(sz > 4096, "sizeof_DCtx unexpectedly small: {sz}");
         // DStream alias is the same.
         assert_eq!(ZSTD_sizeof_DStream(&dctx), sz);
+    }
+
+    #[test]
+    fn zstd_sizeof_dctx_counts_owned_ddict_slots_only() {
+        use crate::decompress::zstd_ddict::{ZSTD_DDict, ZSTD_createDDict};
+        let mut dctx = ZSTD_DCtx::new();
+        let mode = ZSTD_dParameter::ZSTD_d_refMultipleDDicts;
+        assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, mode, 1), 0);
+        let before = ZSTD_sizeof_DCtx(&dctx);
+        let dict = ZSTD_createDDict(b"shared dictionary").unwrap();
+        assert_eq!(ZSTD_DCtx_refDDict(&mut dctx, &dict), 0);
+        let slots = dctx.ddictSet.as_ref().unwrap().ddictPtrTable.capacity();
+        assert_eq!(
+            ZSTD_sizeof_DStream(&dctx),
+            before + slots * core::mem::size_of::<Option<ZSTD_DDict>>()
+        );
+        assert_eq!(ZSTD_DCtx_setParameter(&mut dctx, mode, 0), 0);
+        assert_eq!(ZSTD_sizeof_DCtx(&dctx), before);
     }
 
     #[test]
@@ -3355,7 +3378,7 @@ mod tests {
         let mut dctx = ZSTD_DCtx::new();
         dctx.streamStage = ZSTD_dStreamStage::zdss_flush;
         dctx.noForwardProgress = 3;
-        dctx.stream_dict = b"sticky-dict".to_vec();
+        dctx.stream_dict = b"sticky-dict".to_vec().into();
 
         let hint = ZSTD_resetDStream(&mut dctx);
         assert_eq!(hint, ZSTD_startingInputLength(ZSTD_format_e::ZSTD_f_zstd1));
@@ -4497,7 +4520,9 @@ mod tests {
             }
         }
         assert_eq!(out, src);
-        assert_eq!(dctx.historyDictLen, dict.len());
+        // Streaming decodes after the frame's output as a prefix and reads
+        // the dictionary in place: no copy of it joins the history.
+        assert_eq!(dctx.historyDictLen, 0);
 
         // Bufferless, contiguous output.
         let mut dctx = ZSTD_DCtx::default();
@@ -5118,6 +5143,7 @@ mod tests {
         // Seed a dctx with a bogus dictID to prove decompressBegin
         // actually runs (it resets dictID to 0).
         let mut dctx = ZSTD_DCtx::new();
+        assert_eq!(ZSTD_getBlockSize(&dctx), 128 * 1024);
         dctx.dictID = 0xDEAD_BEEF;
         let mut out = vec![0u8; src_bytes.len() + 64];
         let rc = ZSTD_decompress_usingDict(&mut dctx, &mut out, &frame[..n], &[]);
@@ -5127,7 +5153,7 @@ mod tests {
         assert_eq!(dctx.dictID, 0);
         // The frame-level fields land on the caller's dctx.
         assert_eq!(dctx.isFrameDecompression, 1);
-        assert!(dctx.blockSizeMax > 0);
+        assert_eq!(ZSTD_getBlockSize(&dctx), src_bytes.len());
     }
 
     #[test]
@@ -5427,6 +5453,9 @@ mod tests {
             crate::decompress::zstd_ddict::ZSTD_dictContentType_e::ZSTD_dct_rawContent,
         )
         .expect("raw-content static ddict");
+        let expected = dict.clone();
+        drop(dict);
+        assert_eq!(crate::decompress::zstd_ddict::ZSTD_DDict_dictContent(ddict), expected);
         assert_eq!(crate::decompress::zstd_ddict::ZSTD_getDictID_fromDDict(ddict), 0);
         // ... and fullDict rejects a buffer without the magic.
         let mut buf2 = vec![0u64; 8192];
@@ -6348,6 +6377,13 @@ fn ZSTD_decompressMultiFrame_internal(
     let mut op = 0usize;
 
     debug_assert!(dict.is_empty() || ddict.is_none()); // either dict or ddict set, not both
+    // Rust-only: the frames of this call share `dict`, borrowed for the
+    // whole call, so each can reuse the previous frame's copy of it.
+    let callDictKey = if dict.is_empty() {
+        0
+    } else {
+        crate::decompress::zstd_decompress_block::ZSTD_dictKey::next_call_key()
+    };
     debug_assert!(
         !useDDictSet
             || (dctx.refMultipleDDicts
@@ -6395,8 +6431,14 @@ fn ZSTD_decompressMultiFrame_internal(
             // Use either the explicit DDict or the one selected from the set.
             Some(dd) => ZSTD_decompressBegin_usingDDict(dctx, dd),
             // this will initialize correctly with no dict if dict is empty
-            None => ZSTD_decompressBegin_usingDict(dctx, dict),
+            None => {
+                dctx.pending_dict_key = callDictKey;
+                let rc = ZSTD_decompressBegin_usingDict(dctx, dict);
+                dctx.pending_dict_key = 0;
+                rc
+            }
         };
+        dctx.bufferlessFrame = false;
         if crate::common::error::ERR_isError(rc) {
             return rc;
         }
@@ -6504,15 +6546,52 @@ pub fn ZSTD_DCtx_trace_end(
 /// The decoding state of a frame in progress is not touched; every frame
 /// starts from `ZSTD_decompressBegin_usingDDict`.
 pub fn ZSTD_clearDict(dctx: &mut ZSTD_DCtx) {
+    // Rust-only: release the DDict handles (a bufferless frame in progress
+    // keeps the one it reads), then the dictionary copies kept for the next
+    // frame. The Huffman table of a DDict that the literal decoder still
+    // refers to is copied into the context, as a session reset does.
+    ZSTD_releaseSharedStreamDict(dctx);
+    ZSTD_DCtx_resetFrameState_huf(dctx);
+    dctx.dict_cache = Vec::new();
+    dctx.dict_cache_key = crate::decompress::zstd_decompress_block::ZSTD_dictKey::None;
+    dctx.history_dict_cache = Vec::new();
+    dctx.history_dict_cache_key = crate::decompress::zstd_decompress_block::ZSTD_dictKey::None;
     dctx.ddict = None;
     dctx.ddictLocal = false;
     dctx.dictUses = ZSTD_dictUses_e::ZSTD_dont_use;
+}
+
+/// Rust-only: drops the handle `stream_dict` holds on a DDict, which
+/// upstream's per-frame pointers into it don't keep alive (as the
+/// dictionary is cleared); a bufferless frame in progress keeps it.
+fn ZSTD_releaseSharedStreamDict(dctx: &mut ZSTD_DCtx) {
+    if matches!(
+        dctx.stream_dict,
+        crate::decompress::zstd_decompress_block::ZSTD_dictBytes::Shared { .. }
+    ) {
+        // A frame begun with the bufferless or block-level API and not
+        // finished (the caller may change the dictionary after
+        // `ZSTD_decompressBegin_usingDDict` or between blocks) keeps reading
+        // the one it began with, as upstream's pointers do: it keeps the
+        // handle until the next frame begins. A finished frame leaves
+        // `expected == 0` at the frame-header stage; a begun one expects its
+        // header (or, block-level, never moves on). The one-shot and
+        // streaming decoders never need this.
+        if dctx.bufferlessFrame
+            && (dctx.stage != ZSTD_dStage::ZSTDds_getFrameHeaderSize || dctx.expected != 0)
+        {
+            return;
+        }
+        dctx.stream_dict.clear();
+        dctx.stream_dict_key = crate::decompress::zstd_decompress_block::ZSTD_dictKey::None;
+    }
 }
 
 /// Port of `ZSTD_clearDDictSet` (`zstd_decompress.c`): discard the
 /// referenced DDicts (`ZSTD_d_refMultipleDDicts`) without freeing them.
 /// Rust: the set holds shared handles, which are dropped with it.
 fn ZSTD_clearDDictSet(dctx: &mut ZSTD_DCtx) {
+    ZSTD_releaseSharedStreamDict(dctx);
     if let Some(set) = dctx.ddictSet.take() {
         debug_assert!(dctx.staticSize == 0);
         ZSTD_freeDDictHashSet(set, dctx.customMem);
@@ -6743,13 +6822,7 @@ pub fn ZSTD_initDCtx_internal(
     ZSTD_DCtx_resetParameters(dctx);
 }
 
-/// Port of `ZSTD_DCtx_resetParameters` (zstd_decompress.c:240).
-/// Resets the DCtx's decoder-parameter slots back to upstream
-/// defaults: `maxWindowSize = (1 << ZSTD_WINDOWLOG_LIMIT_DEFAULT) + 1`,
-/// leaving session state untouched. Several upstream DCtx fields
-/// (format, outBufferMode, forceIgnoreChecksum, refMultipleDDicts,
-/// disableHufAsm, maxBlockSizeParam) aren't tracked in v0.1 — the
-/// ones we do carry are reset here.
+/// Restores decoder parameters to their defaults without starting a new session.
 pub fn ZSTD_DCtx_resetParameters(dctx: &mut ZSTD_DCtx) {
     dctx.d_windowLogMax = ZSTD_WINDOWLOG_LIMIT_DEFAULT;
     dctx.d_maxWindowSize = ZSTD_maxWindowSize_default();
@@ -6876,6 +6949,25 @@ fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
     ZSTD_DCtx_resetFrameState(dctx);
 }
 
+/// Rust-only: a static context (`ZSTD_initStaticDCtx`) lives in a heap
+/// allocation that is only freed when the same workspace is initialized
+/// again (see `common::static_ctx`), so after a streamed frame it gives
+/// back its history buffer: a caller that frees the workspace then leaves
+/// only the context itself behind. The bufferless API keeps its history
+/// (a frame can continue there after the stream ends).
+fn ZSTD_releaseStaticBuffers(dctx: &mut ZSTD_DCtx) {
+    if dctx.staticSize == 0 {
+        return;
+    }
+    dctx.historyBuffer = Vec::new();
+    dctx.historyInit.reset();
+    dctx.historyDictLen = 0;
+    dctx.history_dict_cache = Vec::new();
+    dctx.history_dict_cache_key = crate::decompress::zstd_decompress_block::ZSTD_dictKey::None;
+    dctx.outStart = 0;
+    dctx.outEnd = 0;
+}
+
 /// Rust-only part of a session reset. As upstream, the bufferless-API
 /// state (stage, expected size, history, `fParams`) is left alone:
 /// `ZSTD_DCtx_reset()` does not replace `ZSTD_decompressBegin()`, and an
@@ -6885,6 +6977,12 @@ fn ZSTD_DCtx_resetSession(dctx: &mut ZSTD_DCtx) {
 /// `litEntropy` alone, so treeless literals still decode afterwards.
 fn ZSTD_DCtx_resetFrameState(dctx: &mut ZSTD_DCtx) {
     dctx.isFrameDecompression = 1;
+    ZSTD_DCtx_resetFrameState_huf(dctx);
+}
+
+/// Rust-only: the literal decoder's reference to a DDict's Huffman table
+/// (`hufDict`) becomes a copy in `hufTable`, releasing the handle.
+fn ZSTD_DCtx_resetFrameState_huf(dctx: &mut ZSTD_DCtx) {
     if let Some(ddict) = dctx.hufDict.take() {
         match ddict.huffman_table() {
             Some(table) if table.len() == dctx.hufTable.len() => {
@@ -7279,6 +7377,11 @@ pub fn ZSTD_DCtx_reset(dctx: &mut ZSTD_DCtx, reset: ZSTD_DResetDirective) -> usi
     if clear_session {
         ZSTD_DCtx_resetSession(dctx);
     }
+    if reset == ZSTD_DResetDirective::ZSTD_reset_session_and_parameters {
+        // Rust-only: a full reset abandons a bufferless frame in progress,
+        // so the dictionary below is released rather than kept for it.
+        dctx.bufferlessFrame = false;
+    }
     if clear_params {
         // The combined variant cleared the session first, so the gate
         // only fires for `reset_parameters` alone.
@@ -7325,6 +7428,13 @@ pub fn ZSTD_sizeof_DCtx(dctx: &ZSTD_DCtx) -> usize {
         + dctx.stream_in_buffer.capacity()
         + dctx.historyBuffer.capacity()
         + dctx.stream_dict.capacity()
+        + dctx.dict_cache.capacity()
+        + dctx.history_dict_cache.capacity()
+        // The context owns the lookup table, but shares its DDicts.
+        + dctx.ddictSet.as_ref().map_or(0, |set| {
+            set.ddictPtrTable.capacity()
+                * core::mem::size_of::<Option<crate::decompress::zstd_ddict::ZSTD_DDict>>()
+        })
         + if dctx.ddictLocal {
             crate::decompress::zstd_ddict::ZSTD_sizeof_DDict(dctx.ddict.as_ref())
         } else {
@@ -7433,13 +7543,25 @@ fn ZSTD_historyEmbedDict(dctx: &mut ZSTD_DCtx) {
     let Some(size) = dictLen.checked_add(dctx.historyBuffer.len()) else {
         return;
     };
-    let mut buffer = Vec::new();
-    if buffer.try_reserve(size).is_err() {
+    // The previous frame's copy of the same dictionary saves copying it
+    // again (once per frame, for any number of frames).
+    let cached = dctx.history_dict_cache_key.same(&dctx.stream_dict_key)
+        && dctx.history_dict_cache.len() == dictLen;
+    dctx.history_dict_cache_key = crate::decompress::zstd_decompress_block::ZSTD_dictKey::None;
+    let mut buffer = core::mem::take(&mut dctx.history_dict_cache);
+    if !cached {
+        buffer.clear();
+    }
+    if buffer.try_reserve(size - buffer.len()).is_err() {
         return;
     }
-    buffer.extend_from_slice(&dctx.stream_dict);
+    if !cached {
+        buffer.extend_from_slice(&dctx.stream_dict);
+    }
+    debug_assert!(buffer[..] == dctx.stream_dict[..]);
     buffer.extend_from_slice(&dctx.historyBuffer);
     dctx.historyBuffer = buffer;
+    dctx.historyInit.reset();
     dctx.historyDictLen = dictLen;
     // The streaming output range indexes into `historyBuffer`.
     dctx.outStart += dictLen;
@@ -7451,7 +7573,24 @@ fn ZSTD_historyEmbedDict(dctx: &mut ZSTD_DCtx) {
 fn ZSTD_historyDropDict(dctx: &mut ZSTD_DCtx) {
     let dictLen = dctx.historyDictLen;
     if dictLen != 0 {
-        dctx.historyBuffer.drain(..dictLen);
+        if dictLen == dctx.stream_dict.len() && !dctx.stream_dict_key.is_none() {
+            // Keep the dictionary copy for the next `ZSTD_historyEmbedDict`
+            // with the same dictionary; the output history (at most a
+            // window and its slack) moves to a buffer of its own.
+            let mut rest = Vec::new();
+            if rest.try_reserve_exact(dctx.historyBuffer.len() - dictLen).is_ok() {
+                rest.extend_from_slice(&dctx.historyBuffer[dictLen..]);
+                let mut cache = core::mem::replace(&mut dctx.historyBuffer, rest);
+                cache.truncate(dictLen);
+                dctx.history_dict_cache = cache;
+                dctx.history_dict_cache_key = dctx.stream_dict_key.clone();
+                dctx.historyInit.reset();
+            } else {
+                dctx.historyBuffer.drain(..dictLen);
+            }
+        } else {
+            dctx.historyBuffer.drain(..dictLen);
+        }
         dctx.historyDictLen = 0;
         dctx.outStart = dctx.outStart.saturating_sub(dictLen);
         dctx.outEnd = dctx.outEnd.saturating_sub(dictLen);
@@ -7460,23 +7599,81 @@ fn ZSTD_historyDropDict(dctx: &mut ZSTD_DCtx) {
 
 /// Rust-only: empties `historyBuffer` (the dictionary copy included).
 fn ZSTD_historyClear(dctx: &mut ZSTD_DCtx) {
+    // Keep the dictionary copy for the next frame's `ZSTD_historyEmbedDict`.
+    if dctx.historyDictLen != 0
+        && dctx.historyDictLen == dctx.stream_dict.len()
+        && !dctx.stream_dict_key.is_none()
+    {
+        dctx.historyBuffer.truncate(dctx.historyDictLen);
+        dctx.history_dict_cache = core::mem::take(&mut dctx.historyBuffer);
+        dctx.historyInit.reset();
+        dctx.history_dict_cache_key = dctx.stream_dict_key.clone();
+    }
     dctx.historyBuffer.clear();
     dctx.historyDictLen = 0;
 }
 
+/// Rust-only: how far the history may grow past the window before
+/// `ZSTD_historyCompact` drops the oldest part.
+fn ZSTD_historySlack(cap: usize) -> usize {
+    (crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX * ZSTD_HISTORY_COMPACT_SLACK_BLOCKS)
+        .max(cap / 4)
+}
+
+/// Rust-only: reserves room for `additional` more bytes of history. The
+/// capacity grows geometrically, but never past what the history can
+/// hold before `ZSTD_historyCompact` (the window, its slack, a block and
+/// the wildcopy margin, after any dictionary copy), so a full buffer
+/// doesn't round up to twice that.
+fn ZSTD_historyReserve(dctx: &mut ZSTD_DCtx, additional: usize) -> bool {
+    use crate::decompress::zstd_decompress_block::{ZSTD_BLOCKSIZE_MAX, WILDCOPY_OVERLENGTH};
+    let len = dctx.historyBuffer.len();
+    let Some(needed) = len.checked_add(additional) else {
+        return false;
+    };
+    let capacity = dctx.historyBuffer.capacity();
+    if capacity >= needed {
+        return true;
+    }
+    let cap = dctx.history_window_size();
+    let limit = cap
+        .saturating_add(ZSTD_historySlack(cap))
+        .saturating_add(ZSTD_BLOCKSIZE_MAX + WILDCOPY_OVERLENGTH)
+        .saturating_add(dctx.historyDictLen);
+    let target = needed.max(capacity.saturating_mul(2).min(limit));
+    dctx.historyBuffer.try_reserve_exact(target - len).is_ok()
+}
+
 /// Rust-only: drops the history older than the window once `historyBuffer`
-/// holds more than `ZSTD_HISTORY_COMPACT_SLACK_BLOCKS` blocks beyond it (the
-/// block decoder exposes only the window; the slack avoids shifting the
+/// holds more than `ZSTD_HISTORY_COMPACT_SLACK_BLOCKS` blocks, or a quarter
+/// of the window, beyond it (the block decoder exposes only the window; the slack avoids shifting the
 /// retained window on every block). The history then covers the window, so
 /// a dictionary copy in front of it is out of reach and goes too.
 fn ZSTD_historyCompact(dctx: &mut ZSTD_DCtx) {
     let cap = dctx.history_window_size();
-    let compact_at = cap.saturating_add(
-        crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX
-            * ZSTD_HISTORY_COMPACT_SLACK_BLOCKS,
-    );
+    // The slack grows with the window: each compaction moves `cap` bytes,
+    // so a slack of at least `cap / 4` bounds that to 4 bytes moved per
+    // byte decoded, whatever the window (upstream's ring buffer moves
+    // none; a fixed slack moved `cap / slack`, ~85x at windowLog 27), for
+    // a quarter of a window more memory than upstream's buffer.
+    let compact_at = cap.saturating_add(ZSTD_historySlack(cap));
     let historyLen = dctx.historyBuffer.len() - dctx.historyDictLen;
     if historyLen > compact_at {
+        // Keep the dictionary copy for the next frame with the same
+        // dictionary (`ZSTD_historyEmbedDict`); this frame has produced
+        // more than a window of output meanwhile.
+        if dctx.historyDictLen != 0
+            && dctx.historyDictLen == dctx.stream_dict.len()
+            && !dctx.stream_dict_key.is_none()
+            && dctx.history_dict_cache.is_empty()
+        {
+            let mut cache = Vec::new();
+            if cache.try_reserve_exact(dctx.historyDictLen).is_ok() {
+                cache.extend_from_slice(&dctx.historyBuffer[..dctx.historyDictLen]);
+                dctx.history_dict_cache = cache;
+                dctx.history_dict_cache_key = dctx.stream_dict_key.clone();
+            }
+        }
         let drop = dctx.historyDictLen + (historyLen - cap);
         dctx.historyBuffer.drain(..drop);
         dctx.historyDictLen = 0;
@@ -7496,17 +7693,25 @@ fn ZSTD_blockHistory_checkContinuity(dctx: &mut ZSTD_DCtx, dst: &[u8], dstSize: 
     let contiguous = dstSize == 0 || dctx.previousDstEnd == Some(dst.as_ptr() as usize);
     if !contiguous {
         ZSTD_historyDropDict(dctx);
+        // A `stream_dict` cut below no longer matches its source (its key
+        // goes); a whole one keeps it, so the next frame's copy can be
+        // reused (the first block of every frame lands here: its `dst`
+        // doesn't follow the dictionary).
         if let (Some(end), Some(start)) = (dctx.previousDstEnd, dctx.prefixStart) {
             let segment = end.wrapping_sub(start);
             let len = dctx.historyBuffer.len();
             if segment < len {
                 dctx.historyBuffer.drain(..len - segment);
-                dctx.stream_dict.clear();
+                if !dctx.stream_dict.is_empty() {
+                    dctx.stream_dict.clear();
+                    dctx.stream_dict_key = crate::decompress::zstd_decompress_block::ZSTD_dictKey::None;
+                }
             } else {
                 let keep = segment - len;
                 let dict_len = dctx.stream_dict.len();
                 if keep < dict_len {
-                    dctx.stream_dict.drain(..dict_len - keep);
+                    dctx.stream_dict.drop_front(dict_len - keep);
+                    dctx.stream_dict_key = crate::decompress::zstd_decompress_block::ZSTD_dictKey::None;
                 }
             }
         }
@@ -7530,15 +7735,59 @@ pub fn ZSTD_decompressBlock(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8]) ->
     if dctx.ddict_rep == [0; 3] {
         dctx.ddict_rep = [1, 4, 8];
     }
-    // The history is passed to the block decoder on its own below.
-    ZSTD_historyDropDict(dctx);
     ZSTD_blockHistory_checkContinuity(dctx, dst, dst.len());
+    // The dictionary precedes the history: keep one copy of it at the front
+    // of `historyBuffer` (made once, not per block), so that the decoder
+    // reads `[dictionary][history]` as one slice.
+    // Without history the dictionary is read in place (below).
+    if dctx.historyDictLen == 0 && !dctx.stream_dict.is_empty() && !dctx.historyBuffer.is_empty() {
+        let dictLen = dctx.stream_dict.len();
+        let Some(size) = dictLen.checked_add(dctx.historyBuffer.len()) else {
+            return ERROR(ErrorCode::MemoryAllocation);
+        };
+        // The previous message's copy of the same dictionary saves copying
+        // it again (see `ZSTD_historyClear`).
+        let cached = dctx.history_dict_cache_key.same(&dctx.stream_dict_key)
+            && dctx.history_dict_cache.len() == dictLen;
+        dctx.history_dict_cache_key = crate::decompress::zstd_decompress_block::ZSTD_dictKey::None;
+        let mut buffer = core::mem::take(&mut dctx.history_dict_cache);
+        if !cached {
+            buffer.clear();
+        }
+        if buffer.try_reserve(size - buffer.len()).is_err() {
+            return ERROR(ErrorCode::MemoryAllocation);
+        }
+        if !cached {
+            buffer.extend_from_slice(&dctx.stream_dict);
+        }
+        buffer.extend_from_slice(&dctx.historyBuffer);
+        dctx.historyBuffer = buffer;
+        dctx.historyInit.reset();
+        dctx.historyDictLen = dictLen;
+    }
     let mut entropy_rep = ZSTD_decoder_entropy_rep {
         rep: dctx.ddict_rep,
     };
+    if dctx.historyBuffer.is_empty() {
+        let decoded = ZSTD_decompressBlock_internal_with_ext_history(
+            dctx,
+            &mut entropy_rep,
+            dst,
+            0,
+            src,
+            streaming_operation::not_streaming,
+            Some(&[]),
+        );
+        return ZSTD_decompressBlock_finish(dctx, dst, entropy_rep, decoded);
+    }
+    debug_assert!(dctx.historyDictLen == dctx.stream_dict.len());
     // Earlier blocks (and inserted blocks) are history, held in
-    // `historyBuffer` (see `ZSTD_blockHistory_checkContinuity`).
+    // `historyBuffer` (see `ZSTD_blockHistory_checkContinuity`). The block
+    // API has no window, so all of it is passed, the dictionary included
+    // (taken out of `stream_dict` for the call so it isn't counted twice).
     let history = core::mem::take(&mut dctx.historyBuffer);
+    let stream_dict = core::mem::take(&mut dctx.stream_dict);
+    let historyDictLen = core::mem::take(&mut dctx.historyDictLen);
     let decoded = ZSTD_decompressBlock_internal_with_ext_history(
         dctx,
         &mut entropy_rep,
@@ -7549,6 +7798,20 @@ pub fn ZSTD_decompressBlock(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src: &[u8]) ->
         Some(&history),
     );
     dctx.historyBuffer = history;
+    dctx.historyInit.reset();
+    dctx.stream_dict = stream_dict;
+    dctx.historyDictLen = historyDictLen;
+    ZSTD_decompressBlock_finish(dctx, dst, entropy_rep, decoded)
+}
+
+/// Rust-only tail of `ZSTD_decompressBlock`: keeps the repcodes and
+/// appends the decoded block to the history.
+fn ZSTD_decompressBlock_finish(
+    dctx: &mut ZSTD_DCtx,
+    dst: &[u8],
+    entropy_rep: crate::decompress::zstd_decompress_block::ZSTD_decoder_entropy_rep,
+    decoded: usize,
+) -> usize {
     // Upstream keeps the repcodes in the context: the sequence decoder
     // saves them before its last checks (trailing literals, block size),
     // so they stick even when the block then fails.
@@ -7574,11 +7837,10 @@ pub fn ZSTD_decompressBlock_deprecated(dctx: &mut ZSTD_DCtx, dst: &mut [u8], src
     ZSTD_decompressBlock(dctx, dst, src)
 }
 
-/// Port of `ZSTD_getBlockSize`. Returns the maximum block size the
-/// DCtx will accept — `ZSTD_BLOCKSIZE_MAX` unless a frame header
-/// narrowed it.
-pub fn ZSTD_getBlockSize(_dctx: &ZSTD_DCtx) -> usize {
-    crate::decompress::zstd_decompress_block::ZSTD_BLOCKSIZE_MAX
+/// Returns the decoder's current block size limit. A frame header can
+/// lower this limit below the standalone block maximum of 128 KiB.
+pub fn ZSTD_getBlockSize(dctx: &ZSTD_DCtx) -> usize {
+    crate::decompress::zstd_decompress_block::ZSTD_blockSizeMax(dctx)
 }
 
 /// Port of `ZSTD_isFrame`. Returns 1 if `src` starts with a zstd
@@ -7772,9 +8034,14 @@ pub fn ZSTD_decompress_insertDictionary(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> us
 /// also copies the bytes into `stream_dict`, which is the owned backing
 /// used by the safe dictionary decompression paths.
 pub fn ZSTD_refDictContent(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> usize {
-    let additional = dict.len().saturating_sub(dctx.stream_dict.len());
-    if dctx.stream_dict.try_reserve_exact(additional).is_err() {
-        return ERROR(ErrorCode::MemoryAllocation);
+    use crate::decompress::zstd_decompress_block::{ZSTD_dictKey, ZSTD_setStreamDict};
+    let key = match core::mem::take(&mut dctx.pending_dict_key) {
+        0 => ZSTD_dictKey::None,
+        k => ZSTD_dictKey::Call(k),
+    };
+    let rc = ZSTD_setStreamDict(dctx, dict, key);
+    if crate::common::error::ERR_isError(rc) {
+        return rc;
     }
     let dict_start = dict.as_ptr() as usize;
     let dict_end = dict_start + dict.len();
@@ -7785,8 +8052,6 @@ pub fn ZSTD_refDictContent(dctx: &mut ZSTD_DCtx, dict: &[u8]) -> usize {
     dctx.virtualStart = Some(dict_start.wrapping_sub(previous_dst_end.wrapping_sub(prefix_start)));
     dctx.prefixStart = Some(dict_start);
     dctx.previousDstEnd = Some(dict_end);
-    dctx.stream_dict.clear();
-    dctx.stream_dict.extend_from_slice(dict);
     0
 }
 
@@ -8344,13 +8609,12 @@ pub fn ZSTD_initStaticDCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_DCtx> {
 
     // Soundness divergence: the context is not constructed inside the
     // caller's bytes, where a typed write would leave padding bytes
-    // uninitialized for safe code to read once the borrow ends. Like
-    // upstream, a static context is never freed.
-    let dctx = Box::leak(ZSTD_createDCtx_internal(
-        crate::compress::zstd_compress::ZSTD_customMem::default(),
-    )?);
+    // uninitialized for safe code to read once the borrow ends. It is
+    // dropped when the same workspace is initialized again.
+    let mut dctx =
+        ZSTD_createDCtx_internal(crate::compress::zstd_compress::ZSTD_customMem::default())?;
     dctx.staticSize = workspace.len();
-    Some(dctx)
+    Some(crate::common::static_ctx::ZSTD_staticObject(workspace, dctx))
 }
 
 /// Port of `ZSTD_initStaticDStream`. Alias for `ZSTD_initStaticDCtx`.
@@ -8358,11 +8622,13 @@ pub fn ZSTD_initStaticDStream(workspace: &mut [u8]) -> Option<&mut ZSTD_DStream>
     ZSTD_initStaticDCtx(workspace)
 }
 
-/// Port of `ZSTD_initStaticDDict`. Validates the workspace and creates an
-/// owned dictionary with the same lifetime as the workspace borrow.
+/// Checks the workspace size and alignment. Both load methods copy the
+/// dictionary bytes, so the input can be dropped as soon as this returns.
+/// The result borrows the workspace for its lifetime. It is a heap
+/// allocation, dropped when the same workspace is initialized again.
 pub fn ZSTD_initStaticDDict<'a>(
     workspace: &'a mut [u8],
-    dict: &'a [u8],
+    dict: &[u8],
     dictLoadMethod: crate::decompress::zstd_ddict::ZSTD_dictLoadMethod_e,
     dictContentType: crate::decompress::zstd_ddict::ZSTD_dictContentType_e,
 ) -> Option<&'a mut crate::decompress::zstd_ddict::ZSTD_DDict> {
@@ -8378,9 +8644,8 @@ pub fn ZSTD_initStaticDDict<'a>(
     }
 
     // Soundness divergence, as in `ZSTD_initStaticDCtx`.
-    // Leak only on success: a failed load drops the box.
     let ddict = ZSTD_createDDict_advanced(dict, dictLoadMethod, dictContentType)?;
-    Some(Box::leak(ddict))
+    Some(crate::common::static_ctx::ZSTD_staticObject(workspace, ddict))
 }
 
 /// Port of `ZSTD_nextInputType_e`. Tells `ZSTD_decompressContinue`
@@ -8475,18 +8740,32 @@ pub fn ZSTD_decompressBegin(dctx: &mut ZSTD_DCtx) -> usize {
     dctx.virtualStart = None;
     dctx.dictEnd = None;
     // No dictionary content in front of the frame (upstream: the
-    // `prefixStart` / `virtualStart` / `dictEnd` pointers above).
-    dctx.stream_dict.clear();
+    // `prefixStart` / `virtualStart` / `dictEnd` pointers above). The
+    // previous frame's dictionary is set aside for a frame that uses the
+    // same one (`ZSTD_setStreamDict`).
+    ZSTD_historyClear(dctx);
+    let key = core::mem::take(&mut dctx.stream_dict_key);
+    match &mut dctx.stream_dict {
+        crate::decompress::zstd_decompress_block::ZSTD_dictBytes::Owned(bytes)
+            if !key.is_none() =>
+        {
+            dctx.dict_cache = core::mem::take(bytes);
+            dctx.dict_cache_key = key;
+        }
+        _ => dctx.stream_dict.clear(),
+    }
     // `repStartValue = {1, 4, 8}`.
     dctx.ddict_rep = [1, 4, 8];
-    // Seed default FSE DTables so that `set_basic` blocks (the
-    // very first sequence block of a fresh frame) have a valid
-    // table to read from. Previously we relied on DCtx::new() to
-    // have done this, but session resets (`reset_session_only`)
-    // also need to re-seed without re-creating the whole DCtx.
-    crate::decompress::zstd_decompress_block::ZSTD_buildDefaultSeqTables(dctx);
+    // Point the sequence decoder at the static default FSE DTables (what
+    // `ZSTD_buildDefaultSeqTables` leaves active), without rebuilding the
+    // context's own tables for every frame: with `fseEntropy == 0` they
+    // are not read until a block header rebuilds them.
+    dctx.ll_default_active = true;
+    dctx.of_default_active = true;
+    dctx.ml_default_active = true;
     dctx.expected = ZSTD_startingInputLength(dctx.format);
     dctx.stage = ZSTD_dStage::ZSTDds_getFrameHeaderSize;
+    dctx.bufferlessFrame = true;
     dctx.processedCSize = 0;
     dctx.decodedSize = 0;
     dctx.headerSize = 0;
@@ -8832,7 +9111,7 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
     use crate::common::xxhash::XXH64_update;
     use crate::decompress::zstd_decompress_block::{
         blockType_e, streaming_operation, ZSTD_blockHeaderSize, ZSTD_decoder_entropy_rep,
-        ZSTD_decompressBlock_internal, WILDCOPY_OVERLENGTH,
+        ZSTD_decompressBlock_internal_with_ext_history, WILDCOPY_OVERLENGTH,
     };
 
     if !matches!(
@@ -8862,9 +9141,6 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
     dctx.processedCSize = dctx.processedCSize.wrapping_add(src.len() as u64);
 
     ZSTD_historyCompact(dctx);
-    if dctx.bType == blockType_e::bt_compressed {
-        ZSTD_historyEmbedDict(dctx);
-    }
 
     let max_out = match dctx.bType {
         blockType_e::bt_compressed => dctx.fParams.blockSizeMax as usize,
@@ -8878,39 +9154,61 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
     // must cover initialized bytes), then restore the length: the bytes
     // stay initialized in the allocation, and ext-history lookups keep
     // seeing only bytes from previous blocks.
-    if dctx.historyBuffer.try_reserve(dst_capacity).is_err() {
+    if !ZSTD_historyReserve(dctx, dst_capacity) {
         return Err(ERROR(ErrorCode::MemoryAllocation));
     }
-    dctx.historyBuffer.resize(old_len + dst_capacity, 0);
-    // SAFETY: shrinking the length; the elements are plain bytes.
-    unsafe { dctx.historyBuffer.set_len(old_len) };
+    // Zeroes only bytes no earlier block initialized: a block that
+    // decodes to little must not cost a `blockSizeMax` memset.
+    dctx.historyInit.ensure(&mut dctx.historyBuffer, old_len + dst_capacity);
 
-    // SAFETY: the `dst_capacity` bytes after `old_len` are allocated and
-    // initialized (above). The Vec length remains `old_len` while the
-    // block decoder writes into that region, which the history slices
-    // (`..old_len`) do not overlap. The overlength slack mirrors
-    // upstream's wildcopy contract; only the reported `rSize` is
-    // committed to the Vec below.
-    let dst = unsafe {
-        std::slice::from_raw_parts_mut(dctx.historyBuffer.as_mut_ptr().add(old_len), dst_capacity)
-    };
+    // The `dst_capacity` bytes after `old_len` are allocated and
+    // initialized (above). The Vec length remains `old_len` while a block
+    // is written there; the overlength slack mirrors upstream's wildcopy
+    // contract; only the reported `rSize` is committed to the Vec below.
     let mut entropy_rep = ZSTD_decoder_entropy_rep {
         rep: dctx.ddict_rep,
     };
     let rSize = match dctx.bType {
         blockType_e::bt_compressed => {
-            let r = ZSTD_decompressBlock_internal(
+            // As upstream decodes into its output buffer after the frame's
+            // earlier output: that output (up to the window) is the prefix
+            // in front of the block, and the dictionary is read in place as
+            // the extDict, so the two are never joined into one copy.
+            let window = dctx.history_window_size();
+            let prefix_start = dctx.historyDictLen.max(old_len.saturating_sub(window));
+            let mut history = core::mem::take(&mut dctx.historyBuffer);
+            // A dictionary copy that `ZSTD_decompressContinue` put in front
+            // of the history goes out with it (the block decoder sees no
+            // history of its own; the dictionary is read in place).
+            let historyDictLen = core::mem::take(&mut dctx.historyDictLen);
+            // SAFETY: the bytes up to `old_len + dst_capacity` are allocated
+            // and initialized (`historyInit.ensure` above); the Vec is out of
+            // `dctx` and unused while the slice lives. The block decoder only
+            // writes after `op_start`; the length is set below.
+            let frame_out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    history.as_mut_ptr().add(prefix_start),
+                    old_len - prefix_start + dst_capacity,
+                )
+            };
+            let r = ZSTD_decompressBlock_internal_with_ext_history(
                 dctx,
                 &mut entropy_rep,
-                dst,
-                0,
+                frame_out,
+                old_len - prefix_start,
                 src,
                 streaming_operation::is_streaming,
+                Some(&[]),
             );
+            core::mem::swap(&mut dctx.historyBuffer, &mut history);
+            dctx.historyDictLen = historyDictLen;
             dctx.expected = 0;
             r
         }
         blockType_e::bt_raw => {
+            let dst = &mut dctx.historyBuffer.spare_capacity_mut()[..dst_capacity];
+            // SAFETY: initialized above (`historyInit.ensure`).
+            let dst = unsafe { &mut *(dst as *mut [core::mem::MaybeUninit<u8>] as *mut [u8]) };
             let r = ZSTD_copyRawBlock(dst, src);
             if crate::common::error::ERR_isError(r) {
                 return Err(r);
@@ -8919,6 +9217,9 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
             r
         }
         blockType_e::bt_rle => {
+            let dst = &mut dctx.historyBuffer.spare_capacity_mut()[..dst_capacity];
+            // SAFETY: initialized above (`historyInit.ensure`).
+            let dst = unsafe { &mut *(dst as *mut [core::mem::MaybeUninit<u8>] as *mut [u8]) };
             let r = ZSTD_setRleBlock(dst, src[0], dctx.rleSize);
             dctx.expected = 0;
             r
@@ -8978,7 +9279,9 @@ fn ZSTD_decompressContinue_into_history_limited<'a>(
 /// Streaming-only variant of `ZSTD_decompressContinue` that decodes a
 /// block into `dst[op_start..]` while borrowing a previous wrapped
 /// output segment as external history. The virtual history seen by the
-/// sequence decoder is `[ext_history][dst[..op_start]]`.
+/// sequence decoder is `[ext_history][dst[..op_start]]`; an empty
+/// `ext_history` reads the dictionary (`stream_dict`) in place. Used for
+/// `ZSTD_d_stableOutBuffer`. Metadata chunks go to `ZSTD_decompressContinue`.
 pub fn ZSTD_decompressContinue_into_prefix(
     dctx: &mut ZSTD_DCtx,
     src: &[u8],
@@ -8997,7 +9300,13 @@ pub fn ZSTD_decompressContinue_into_prefix(
         dctx.stage,
         ZSTD_dStage::ZSTDds_decompressBlock | ZSTD_dStage::ZSTDds_decompressLastBlock
     ) {
-        return Err(ERROR(ErrorCode::StageWrong));
+        // Metadata chunks (block headers, checksum) produce no output.
+        let mut empty = [];
+        let rc = ZSTD_decompressContinue(dctx, &mut empty, src);
+        if crate::common::error::ERR_isError(rc) {
+            return Err(rc);
+        }
+        return Ok(0);
     }
 
     if ZSTD_blockStageAfterError(dctx) {
@@ -9020,7 +9329,7 @@ pub fn ZSTD_decompressContinue_into_prefix(
         blockType_e::bt_rle => dctx.rleSize,
         blockType_e::bt_reserved => return Err(ERROR(ErrorCode::CorruptionDetected)),
     };
-    if op_start.saturating_add(max_out) > dst.len() {
+    if op_start > dst.len() {
         return Err(ERROR(ErrorCode::DstSizeTooSmall));
     }
 
@@ -9207,9 +9516,10 @@ pub fn ZSTD_decompressContinueStream(
 ) -> usize {
     let isSkipFrame = ZSTD_isSkipFrame(zds) != 0;
     if zds.outBufferMode == crate::compress::zstd_compress::ZSTD_bufferMode_e::ZSTD_bm_stable {
-        // Write directly into the output buffer. Rust: decode into the
-        // history buffer as usual, then copy the block out in the same call,
-        // which gives upstream's positions without a flush stage.
+        // Write directly into the output buffer. The frame's earlier output
+        // is in the same buffer (`ZSTD_checkOutBuffer`), in front of `*op`:
+        // it is the prefix, and the dictionary the extDict, as upstream
+        // (no copy of the history is kept).
         let decodedSize = if isSkipFrame {
             let rc = ZSTD_decompressContinue_skipFrame(zds, srcSize);
             if crate::common::error::ERR_isError(rc) {
@@ -9217,16 +9527,15 @@ pub fn ZSTD_decompressContinueStream(
             }
             0
         } else {
-            match ZSTD_decompressContinue_into_history(zds, &src[..srcSize]) {
-                Ok(produced) => produced.len(),
+            if zds.decodedSize == 0 {
+                zds.stableFrameStart = *op;
+            }
+            let start = zds.stableFrameStart.min(*op);
+            match ZSTD_decompressContinue_into_prefix(zds, &src[..srcSize], &mut output[start..], *op - start, &[]) {
+                Ok(produced) => produced,
                 Err(error) => return error,
             }
         };
-        if decodedSize > output.len() - *op {
-            return ERROR(ErrorCode::DstSizeTooSmall);
-        }
-        let end = zds.historyBuffer.len();
-        output[*op..*op + decodedSize].copy_from_slice(&zds.historyBuffer[end - decodedSize..end]);
         *op += decodedSize;
         // Flushing is not needed.
         zds.streamStage = ZSTD_dStreamStage::zdss_read;
@@ -9448,6 +9757,7 @@ pub fn ZSTD_decompressStream(
                 // Consume header (see ZSTDds_decodeFrameHeader)
                 let ddict = if useDDictSet { frameDDict } else { ZSTD_getDDict(zds) };
                 let rc = ZSTD_decompressBegin_usingOptDDict(zds, ddict.as_ref());
+                zds.bufferlessFrame = false;
                 if ERR_isError(rc) {
                     return rc;
                 }
@@ -9528,6 +9838,7 @@ pub fn ZSTD_decompressStream(
                             // The frame begin above cleared the previous output history.
                             debug_assert!(zds.historyBuffer.is_empty());
                             zds.historyBuffer = Vec::new();
+                            zds.historyInit.reset();
                             zds.historyDictLen = 0;
                         }
                     }
@@ -9541,6 +9852,7 @@ pub fn ZSTD_decompressStream(
                 if neededInSize == 0 {
                     // end of frame
                     zds.streamStage = ZSTD_dStreamStage::zdss_init;
+                    ZSTD_releaseStaticBuffers(zds);
                     someMoreWork = false;
                     continue;
                 }

@@ -37,3 +37,17 @@ path = "fuzz_targets/decompress_cap.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dapi"
+path = "fuzz_targets/dapi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capi"
+path = "fuzz_targets/capi.rs"
+test = false
+doc = false
+bench = false

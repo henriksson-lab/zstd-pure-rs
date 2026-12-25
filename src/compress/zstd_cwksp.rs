@@ -2,7 +2,6 @@
 
 #![allow(non_snake_case)]
 #![allow(clippy::derivable_impls)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use core::ptr::null_mut;
 
@@ -224,7 +223,19 @@ pub fn ZSTD_cwksp_reserve_buffer(ws: &mut ZSTD_cwksp, bytes: usize) -> *mut u8 {
 }
 
 /// Port of `ZSTD_cwksp_reserve_aligned_init_once`.
-pub fn ZSTD_cwksp_reserve_aligned_init_once(ws: &mut ZSTD_cwksp, bytes: usize) -> *mut u8 {
+///
+/// # Safety
+///
+/// `ws` must describe a live workspace: it was set up by
+/// `ZSTD_cwksp_create` (or by `ZSTD_cwksp_init` over a writable buffer of
+/// at least the given size that outlives `ws`), and its pointer fields have
+/// only been changed by the `ZSTD_cwksp_*` functions since. The function
+/// zeroes part of the returned range through the raw pointer.
+///
+/// The port's contexts do not use this arena (their tables are owned
+/// `Vec`s); it is kept as a 1-1 port, and is `unsafe` because the fields are
+/// plain raw pointers that safe code could set to anything.
+pub unsafe fn ZSTD_cwksp_reserve_aligned_init_once(ws: &mut ZSTD_cwksp, bytes: usize) -> *mut u8 {
     let alignedBytes = ZSTD_cwksp_align(bytes, ZSTD_CWKSP_ALIGNMENT_BYTES);
     let ptr = ZSTD_cwksp_reserve_internal(
         ws,
@@ -234,6 +245,9 @@ pub fn ZSTD_cwksp_reserve_aligned_init_once(ws: &mut ZSTD_cwksp, bytes: usize) -
     debug_assert_eq!((ptr as usize) & (ZSTD_CWKSP_ALIGNMENT_BYTES - 1), 0);
     if !ptr.is_null() && (ptr as usize) < (ws.initOnceStart as usize) {
         let zero_len = ((ws.initOnceStart as usize) - (ptr as usize)).min(alignedBytes);
+        // SAFETY: `ptr` was just carved from `[tableEnd, allocStart)` of a
+        // live workspace (caller contract), so `[ptr, ptr + alignedBytes)`
+        // is writable and `zero_len <= alignedBytes`.
         unsafe { core::ptr::write_bytes(ptr, 0, zero_len) };
         ws.initOnceStart = ptr;
     }
@@ -342,11 +356,19 @@ pub fn ZSTD_cwksp_mark_tables_clean(ws: &mut ZSTD_cwksp) {
 }
 
 /// Port of `ZSTD_cwksp_clean_tables`.
-pub fn ZSTD_cwksp_clean_tables(ws: &mut ZSTD_cwksp) {
+///
+/// # Safety
+///
+/// Same contract as [`ZSTD_cwksp_reserve_aligned_init_once`]: `ws` must
+/// describe a live workspace whose pointer fields were only changed by the
+/// `ZSTD_cwksp_*` functions, so `[tableValidEnd, tableEnd)` lies inside it.
+pub unsafe fn ZSTD_cwksp_clean_tables(ws: &mut ZSTD_cwksp) {
     debug_assert!((ws.objectEnd as usize) <= (ws.tableValidEnd as usize));
     debug_assert!((ws.tableValidEnd as usize) <= (ws.allocStart as usize));
     if (ws.tableValidEnd as usize) < (ws.tableEnd as usize) {
         let len = (ws.tableEnd as usize) - (ws.tableValidEnd as usize);
+        // SAFETY: caller contract: `objectEnd <= tableValidEnd < tableEnd
+        // <= allocStart <= workspaceEnd` inside one live allocation.
         unsafe { core::ptr::write_bytes(ws.tableValidEnd, 0, len) };
     }
     ZSTD_cwksp_mark_tables_clean(ws);
@@ -507,7 +529,9 @@ mod tests {
         let _ = ZSTD_cwksp_reserve_table(&mut ws, 64);
         ZSTD_cwksp_mark_tables_dirty(&mut ws);
         assert_eq!(ws.tableValidEnd, ws.objectEnd);
-        ZSTD_cwksp_clean_tables(&mut ws);
+        // SAFETY: `ws` was set up by `ZSTD_cwksp_create` and only touched by
+        // `ZSTD_cwksp_*` functions.
+        unsafe { ZSTD_cwksp_clean_tables(&mut ws) };
         assert_eq!(ws.tableValidEnd, ws.tableEnd);
     }
 

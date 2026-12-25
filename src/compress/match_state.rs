@@ -392,6 +392,33 @@ pub fn ZSTD_invalidateMatchState(ms: &mut ZSTD_MatchState_t) {
 ///
 /// Upstream takes `ZSTD_CCtx_params*` to look up `useRowMatchFinder`;
 /// `dedicatedDictSearch` lives on the match state itself.
+/// Rust-only: the valid length of each table becomes its size under the
+/// current parameters (`ms.cParams`, `ms.hashLog3`).
+pub fn ZSTD_matchState_markTablesValid(
+    ms: &mut ZSTD_MatchState_t,
+    useRowMatchFinder: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
+) {
+    let hSize = 1usize << ms.cParams.hashLog;
+    let chainSize = if ZSTD_allocateChainTable(ms.cParams.strategy, useRowMatchFinder, ms.dedicatedDictSearch)
+    {
+        1usize << ms.cParams.chainLog
+    } else {
+        0
+    };
+    let h3Size = if ms.hashLog3 > 0 { 1usize << ms.hashLog3 } else { 0 };
+    let tagSize = if ZSTD_rowMatchFinderUsed(ms.cParams.strategy, useRowMatchFinder) {
+        hSize
+    } else {
+        0
+    };
+    ms.tableValidLen = [
+        hSize.min(ms.hashTable.len()),
+        chainSize.min(ms.chainTable.len()),
+        h3Size.min(ms.hashTable3.len()),
+        tagSize.min(ms.tagTable.len()),
+    ];
+}
+
 pub fn ZSTD_reduceIndex(
     ms: &mut ZSTD_MatchState_t,
     useRowMatchFinder: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
@@ -825,6 +852,9 @@ pub fn ZSTD_overflowCorrectIfNeeded(
     ) {
         let correction = ZSTD_window_correctOverflow(&mut ms.window, cycleLog, maxDist, src_abs);
         ZSTD_reduceIndex(ms, useRowMatchFinder, correction);
+        // Only the tables in use were reduced: entries past them are stale
+        // (upstream marks the tables dirty, then clean up to `tableEnd`).
+        ZSTD_matchState_markTablesValid(ms, useRowMatchFinder);
         if ms.nextToUpdate < correction {
             ms.nextToUpdate = 0;
         } else {
@@ -857,6 +887,15 @@ pub struct ZSTD_MatchState_t {
     /// Upstream `dictMatchState`. When present, points at the loaded
     /// dictionary's match-state tables for DMS / DDSS search modes.
     pub dictMatchState: Option<std::sync::Arc<ZSTD_MatchState_t>>,
+
+    /// Rust-only: for `hashTable`, `chainTable`, `hashTable3`, `tagTable`,
+    /// how many leading entries hold valid values (zero, or indexes the
+    /// current window accounts for). The Vecs keep their longest length,
+    /// as upstream keeps one workspace; entries past the valid length went
+    /// stale (an overflow correction reduced only the tables then in use)
+    /// and are cleared when a table grows over them again, as upstream's
+    /// `ZSTD_cwksp_clean_tables` clears what lies past `tableValidEnd`.
+    pub tableValidLen: [usize; 4],
 
     /// Upstream `dedicatedDictSearch`. Set on attached dictionary
     /// match states whose tables use the dedicated-dictionary-search
@@ -960,6 +999,7 @@ impl ZSTD_MatchState_t {
             entropySeed: None,
             ldmSeqStore: None,
             dictMatchState: None,
+            tableValidLen: [0; 4],
             dedicatedDictSearch: 0,
             dictContent: Vec::new(),
             loadedDictEnd: 0,

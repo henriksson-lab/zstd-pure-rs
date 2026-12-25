@@ -206,7 +206,7 @@ fn is_queue_full(state: &PoolState) -> bool {
     if state.queue_limit > 0 {
         state.queue.len() >= state.queue_limit
     } else {
-        state.active_jobs == state.thread_limit || !state.queue.is_empty()
+        state.active_jobs >= state.thread_limit || !state.queue.is_empty()
     }
 }
 
@@ -216,6 +216,13 @@ fn pool_add_internal(
     job: fn(*mut core::ffi::c_void),
     opaque: *mut core::ffi::c_void,
 ) {
+    // Upstream drops the task on shutdown, which would leave its owner
+    // waiting for a completion that never comes. Here `shutdown` is only
+    // set by `PoolWorkers::drop`, once the last `POOL_ctx` handle is gone,
+    // and `POOL_add` / `POOL_tryAdd` hold a handle: unreachable (audit
+    // round 10). Shared pools are reference-counted handles, so another
+    // context dropping its handle does not shut the pool down.
+    debug_assert!(!state.shutdown, "task added to a pool that is shutting down");
     if state.shutdown {
         return;
     }
@@ -313,7 +320,6 @@ mod tests {
         fn bump(ptr: *mut core::ffi::c_void) {
             let counter = unsafe { Arc::<AtomicUsize>::from_raw(ptr as *const AtomicUsize) };
             counter.fetch_add(1, Ordering::SeqCst);
-            let _ = Arc::into_raw(counter);
         }
 
         for _ in 0..2 {
@@ -372,7 +378,6 @@ mod tests {
             while pair.0.load(Ordering::SeqCst) == 0 {
                 thread::sleep(Duration::from_millis(1));
             }
-            let _ = Arc::into_raw(pair);
         }
 
         let pair = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
@@ -393,6 +398,20 @@ mod tests {
     }
 
     #[test]
+    fn zero_queue_stays_full_while_excess_workers_finish_after_resize() {
+        let mut state = PoolState {
+            active_jobs: 2,
+            thread_limit: 1,
+            ..PoolState::default()
+        };
+        assert!(is_queue_full(&state));
+        state.active_jobs = 1;
+        assert!(is_queue_full(&state));
+        state.active_jobs = 0;
+        assert!(!is_queue_full(&state));
+    }
+
+    #[test]
     fn pool_zero_queue_size_reports_full_when_all_threads_busy() {
         let mut pool = POOL_create(1, 0).expect("pool");
 
@@ -406,7 +425,6 @@ mod tests {
             while pair.0.load(Ordering::SeqCst) == 0 {
                 thread::sleep(Duration::from_millis(1));
             }
-            let _ = Arc::into_raw(pair);
         }
 
         let pair = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
@@ -433,7 +451,6 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
             let counter = unsafe { Arc::<AtomicUsize>::from_raw(ptr as *const AtomicUsize) };
             counter.fetch_add(1, Ordering::SeqCst);
-            let _ = Arc::into_raw(counter);
         }
 
         for _ in 0..16 {

@@ -2,6 +2,32 @@
 use zstd_pure_rs::prelude::*;
 
 #[test]
+fn optimizers_treat_nan_split_point_as_one() {
+    // Upstream checks `splitPoint <= 0 || splitPoint > 1`, which NaN passes,
+    // and then uses all samples for training (as `splitPoint == 1.0`).
+    let samples: Vec<u8> = (0..4096u32).map(|i| ((i * 2654435761) >> 13) as u8 % 17).collect();
+    let sizes = [512; 8];
+    let cover = |split: f64| {
+        let mut dict = [0; 1024];
+        let mut params = ZDICT_cover_params_t { k: 64, d: 8, splitPoint: split, ..Default::default() };
+        let n = ZDICT_optimizeTrainFromBuffer_cover(&mut dict, 1024, &samples, &sizes, 8, &mut params);
+        (n, dict)
+    };
+    let fast = |split: f64| {
+        let mut dict = [0; 1024];
+        let mut params =
+            ZDICT_fastCover_params_t { k: 64, d: 8, f: 8, splitPoint: split, ..Default::default() };
+        let n = ZDICT_optimizeTrainFromBuffer_fastCover(&mut dict, 1024, &samples, &sizes, 8, &mut params);
+        (n, dict)
+    };
+    for (nan, one) in [(cover(f64::NAN), cover(1.0)), (fast(f64::NAN), fast(1.0))] {
+        assert!(!ZSTD_isError(nan.0), "{}", ZSTD_getErrorName(nan.0));
+        assert_eq!(nan.0, one.0);
+        assert_eq!(nan.1[..nan.0], one.1[..one.0]);
+    }
+}
+
+#[test]
 fn fastcover_rejects_sample_extents_outside_input() {
     let mut dict = [0u8; 256];
     let result = ZDICT_trainFromBuffer_fastCover(

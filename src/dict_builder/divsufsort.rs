@@ -137,6 +137,16 @@ fn ss_isqrt(x: i32) -> i32 {
 
 /// Port of `ss_compare`. Compares two suffixes.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_compare(T: *const u8, p1: *const i32, p2: *const i32, depth: i32) -> i32 {
     let mut U1 = T.wrapping_offset((depth + *p1) as isize);
     let mut U2 = T.wrapping_offset((depth + *p2) as isize);
@@ -164,6 +174,16 @@ unsafe fn ss_compare(T: *const u8, p1: *const i32, p2: *const i32, depth: i32) -
 /* ------------------------------------------------------------------------ */
 
 /// Port of `ss_insertionsort`. Insertion sort for small size groups.
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_insertionsort(
     T: *const u8,
     PA: *const i32,
@@ -208,6 +228,16 @@ unsafe fn ss_insertionsort(
 
 /// Port of `ss_fixdown`.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_fixdown(Td: *const u8, PA: *const i32, SA: *mut i32, mut i: i32, size: i32) {
     let mut j: i32;
     let mut k: i32;
@@ -240,6 +270,16 @@ unsafe fn ss_fixdown(Td: *const u8, PA: *const i32, SA: *mut i32, mut i: i32, si
 }
 
 /// Port of `ss_heapsort`. Simple top-down heapsort.
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_heapsort(Td: *const u8, PA: *const i32, SA: *mut i32, size: i32) {
     let mut i: i32;
     let mut m: i32;
@@ -282,6 +322,16 @@ unsafe fn ss_heapsort(Td: *const u8, PA: *const i32, SA: *mut i32, size: i32) {
 
 /// Port of `ss_median3`. Returns the median of three elements.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_median3(
     Td: *const u8,
     PA: *const i32,
@@ -310,6 +360,16 @@ unsafe fn ss_median3(
 
 /// Port of `ss_median5`. Returns the median of five elements.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_median5(
     Td: *const u8,
     PA: *const i32,
@@ -356,6 +416,16 @@ unsafe fn ss_median5(
 
 /// Port of `ss_pivot`. Returns the pivot element.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_pivot(
     Td: *const u8,
     PA: *const i32,
@@ -413,6 +483,16 @@ unsafe fn ss_pivot(
 
 /// Port of `ss_partition`. Binary partition for substrings.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_partition(PA: *const i32, first: *mut i32, last: *mut i32, depth: i32) -> *mut i32 {
     let mut a: *mut i32;
     let mut b: *mut i32;
@@ -451,6 +531,16 @@ unsafe fn ss_partition(PA: *const i32, first: *mut i32, last: *mut i32, depth: i
 }
 
 /// Port of `ss_mintrosort`. Multikey introsort for medium size groups.
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_mintrosort(
     T: *const u8,
     PA: *const i32,
@@ -745,6 +835,16 @@ unsafe fn ss_mintrosort(
 
 /// Port of `ss_blockswap`.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `a`, `b`, `first..last` must be element ranges inside one live `i32`
+/// allocation (the `SA` array); `ss_blockswap`'s two `n`-element
+/// ranges must not overlap partially in a way the C code does not
+/// expect (it swaps element by element).
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_blockswap(mut a: *mut i32, mut b: *mut i32, mut n: i32) {
     let mut t: i32;
     while 0 < n {
@@ -759,6 +859,16 @@ unsafe fn ss_blockswap(mut a: *mut i32, mut b: *mut i32, mut n: i32) {
 
 /// Port of `ss_rotate`.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `a`, `b`, `first..last` must be element ranges inside one live `i32`
+/// allocation (the `SA` array); `ss_blockswap`'s two `n`-element
+/// ranges must not overlap partially in a way the C code does not
+/// expect (it swaps element by element).
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_rotate(mut first: *mut i32, middle: *mut i32, mut last: *mut i32) {
     let mut a: *mut i32;
     let mut b: *mut i32;
@@ -823,6 +933,16 @@ unsafe fn ss_rotate(mut first: *mut i32, middle: *mut i32, mut last: *mut i32) {
 /* ------------------------------------------------------------------------ */
 
 /// Port of `ss_inplacemerge`.
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_inplacemerge(
     T: *const u8,
     PA: *const i32,
@@ -898,6 +1018,16 @@ unsafe fn ss_inplacemerge(
 /* ------------------------------------------------------------------------ */
 
 /// Port of `ss_mergeforward`. Merge-forward with internal buffer.
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_mergeforward(
     T: *const u8,
     PA: *const i32,
@@ -998,6 +1128,16 @@ unsafe fn ss_mergeforward(
 }
 
 /// Port of `ss_mergebackward`. Merge-backward with internal buffer.
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_mergebackward(
     T: *const u8,
     PA: *const i32,
@@ -1174,6 +1314,16 @@ fn getidx(a: i32) -> i32 {
 }
 
 /// Port of `ss_swapmerge`. D&C based merge.
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn ss_swapmerge(
     T: *const u8,
     PA: *const i32,
@@ -1365,6 +1515,16 @@ unsafe fn ss_swapmerge(
 
 /// Port of `sssort`. Substring sort.
 #[allow(clippy::too_many_arguments)]
+///
+/// # Safety
+///
+/// `T`/`Td` must be readable at every suffix position the comparison
+/// reaches (inside `T[0..n]`); `PA` must point at the B* position array
+/// (`PAb`) inside `SA`; every `first..last` (and `buf`) element range
+/// must lie inside the `SA` allocation given to `divsufsort`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn sssort(
     T: *const u8,
     PA: *const i32,
@@ -1495,6 +1655,15 @@ fn tr_ilg(n: i32) -> i32 {
 }
 
 /// Port of `tr_insertionsort`. Simple insertionsort for small size groups.
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_insertionsort(ISAd: *const i32, first: *mut i32, last: *mut i32) {
     let mut a: *mut i32;
     let mut b: *mut i32;
@@ -1533,6 +1702,15 @@ unsafe fn tr_insertionsort(ISAd: *const i32, first: *mut i32, last: *mut i32) {
 
 /// Port of `tr_fixdown`.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_fixdown(ISAd: *const i32, SA: *mut i32, mut i: i32, size: i32) {
     let mut j: i32;
     let mut k: i32;
@@ -1565,6 +1743,15 @@ unsafe fn tr_fixdown(ISAd: *const i32, SA: *mut i32, mut i: i32, size: i32) {
 }
 
 /// Port of `tr_heapsort`. Simple top-down heapsort.
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_heapsort(ISAd: *const i32, SA: *mut i32, size: i32) {
     let mut i: i32;
     let mut m: i32;
@@ -1607,6 +1794,15 @@ unsafe fn tr_heapsort(ISAd: *const i32, SA: *mut i32, size: i32) {
 
 /// Port of `tr_median3`.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_median3(
     ISAd: *const i32,
     mut v1: *mut i32,
@@ -1628,6 +1824,15 @@ unsafe fn tr_median3(
 
 /// Port of `tr_median5`.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_median5(
     ISAd: *const i32,
     mut v1: *mut i32,
@@ -1661,6 +1866,15 @@ unsafe fn tr_median5(
 
 /// Port of `tr_pivot`.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_pivot(ISAd: *const i32, mut first: *mut i32, mut last: *mut i32) -> *mut i32 {
     let mut middle: *mut i32;
     let mut t: i32;
@@ -1743,6 +1957,15 @@ fn trbudget_check(budget: &mut TrBudget, size: i32) -> i32 {
 
 /// Port of `tr_partition`. Returns `(*pa, *pb)`.
 #[inline(always)]
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_partition(
     ISAd: *const i32,
     mut first: *mut i32,
@@ -1883,6 +2106,15 @@ unsafe fn tr_partition(
 }
 
 /// Port of `tr_copy`.
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_copy(
     ISA: *mut i32,
     SA: *const i32,
@@ -1925,6 +2157,15 @@ unsafe fn tr_copy(
 }
 
 /// Port of `tr_partialcopy`.
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_partialcopy(
     ISA: *mut i32,
     SA: *const i32,
@@ -1997,6 +2238,15 @@ unsafe fn tr_partialcopy(
 }
 
 /// Port of `tr_introsort`.
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn tr_introsort(
     ISA: *mut i32,
     mut ISAd: *const i32,
@@ -2385,6 +2635,15 @@ unsafe fn tr_introsort(
 /* ------------------------------------------------------------------------ */
 
 /// Port of `trsort`. Tandem repeat sort.
+///
+/// # Safety
+///
+/// `ISAd` must point into the ISA region of `SA` such that every
+/// `ISAd[SA[i]]` read for `i` in `first..last` is in bounds; every
+/// `first..last` element range must lie inside the `SA` allocation.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn trsort(ISA: *mut i32, SA: *mut i32, n: i32, depth: i32) {
     let mut ISAd: *mut i32;
     let mut first: *mut i32;
@@ -2453,6 +2712,15 @@ unsafe fn trsort(ISA: *mut i32, SA: *mut i32, n: i32, depth: i32) {
 
 /// Port of `sort_typeBstar`. Sorts suffixes of type B*; returns `m`.
 /// (`openMP` is dropped — `LIBBSC_OPENMP` is not defined in zstd.)
+///
+/// # Safety
+///
+/// `T` must be valid for `n` reads, `SA` for `n` reads and writes,
+/// `bucket_A`/`bucket_B` for `BUCKET_A_SIZE`/`BUCKET_B_SIZE` reads and
+/// writes, the allocations must not overlap, and `n >= 2`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn sort_typeBstar(
     T: *const u8,
     SA: *mut i32,
@@ -2702,6 +2970,15 @@ unsafe fn sort_typeBstar(
 
 /// Port of `construct_SA`. Constructs the suffix array using the sorted
 /// order of type B* suffixes.
+///
+/// # Safety
+///
+/// `T` must be valid for `n` reads, `SA` for `n` reads and writes,
+/// `bucket_A`/`bucket_B` for `BUCKET_A_SIZE`/`BUCKET_B_SIZE` reads and
+/// writes, the allocations must not overlap, and `n >= 2`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn construct_SA(
     T: *const u8,
     SA: *mut i32,
@@ -2806,6 +3083,15 @@ unsafe fn construct_SA(
 }
 
 /// Port of `construct_BWT`. Builds the BWT directly; returns the primary index.
+///
+/// # Safety
+///
+/// `T` must be valid for `n` reads, `SA` for `n` reads and writes,
+/// `bucket_A`/`bucket_B` for `BUCKET_A_SIZE`/`BUCKET_B_SIZE` reads and
+/// writes, the allocations must not overlap, and `n >= 2`.
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn construct_BWT(
     T: *const u8,
     SA: *mut i32,
@@ -2913,6 +3199,18 @@ unsafe fn construct_BWT(
 
 /// Port of `construct_BWT_indexes`.
 #[allow(clippy::too_many_arguments)]
+///
+/// # Safety
+///
+/// `T` must be valid for `n` reads, `SA` for `n` reads and writes,
+/// `bucket_A`/`bucket_B` for `BUCKET_A_SIZE`/`BUCKET_B_SIZE` reads and
+/// writes, the allocations must not overlap, and `n >= 2`.
+/// `num_indexes` must be valid for one write and `indexes` for the
+/// `(n - 1) / (mod + 1)` entries it then reports (`mod` derived from `n`
+/// as in the C code).
+/// Pointer steps use `wrapping_offset`, so only dereferenced
+/// positions need to be in bounds; libdivsufsort keeps them in
+/// bounds for every input (module-level note).
 unsafe fn construct_BWT_indexes(
     T: *const u8,
     SA: *mut i32,
@@ -3080,9 +3378,12 @@ pub fn divsufsort(T: &[u8], SA: &mut [i32], n: i32) -> i32 {
     bucket_A.resize(BUCKET_A_SIZE, 0i32);
     bucket_B.resize(BUCKET_B_SIZE, 0i32);
 
-    // SAFETY: T and SA have length >= n (caller contract); bucket arrays are
-    // sized to the C constants. All internal pointer arithmetic stays within
-    // these allocations, mirroring the C library.
+    // SAFETY: `T` and `SA` hold at least `n >= 3` entries (checked above, so
+    // this is not a caller contract); the bucket arrays are sized to the C
+    // constants; the four allocations are distinct. Every dereference the
+    // internal functions make stays within these allocations, as in the C
+    // library (checked against a naive suffix sort for 20k inputs and under
+    // Miri by `miri_small_inputs`).
     unsafe {
         let t = T.as_ptr();
         let sa = SA.as_mut_ptr();
@@ -3096,10 +3397,14 @@ pub fn divsufsort(T: &[u8], SA: &mut [i32], n: i32) -> i32 {
 
 /// Port of `divbwt`. Burrows-Wheeler transform. Raw-pointer signature
 /// mirrors the C (NULL-able `A`/`num_indexes`/`indexes`). Returns the
-/// primary index, or -1/-2 on error.
+/// primary index, or -1/-2 on error. Unused by zstd (kept as a 1:1 port).
 ///
-/// SAFETY: pointers must be valid for `n` elements (`A` for `n+1`), or null
-/// where the C accepts null.
+/// # Safety
+///
+/// `T` must be valid for `n` reads and `U` for `n` writes (both may be
+/// null, which returns -1). `A` must be null or valid for `n + 1` reads and
+/// writes. `num_indexes`/`indexes` must both be null, or valid as in
+/// `construct_BWT_indexes`. None of the buffers may overlap.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn divbwt(
     T: *const u8,
@@ -3202,6 +3507,47 @@ mod tests {
             let mut sa = vec![0i32; n];
             assert_eq!(divsufsort(&b, &mut sa, n as i32), 0);
             assert_eq!(sa, naive(&b), "input {b:?}");
+        }
+    }
+
+    /// Small enough for Miri, large enough to reach the block merges
+    /// (`n > SS_BLOCKSIZE`) and the tandem-repeat sort (periodic input),
+    /// so every unchecked dereference in the sorter is exercised.
+    #[test]
+    fn miri_small_inputs() {
+        let mut x: u64 = 0x2545F4914F6CDD1D;
+        let mut rand = |alpha: u64, n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % alpha) as u8
+                })
+                .collect()
+        };
+        let inputs: Vec<Vec<u8>> = vec![
+            rand(256, 1500),
+            rand(4, 2100),
+            (0..2100).map(|i| b"abcabd"[i % 6]).collect(),
+            vec![7u8; 1300],
+            {
+                let mut v = rand(2, 1200);
+                v.extend_from_within(..1000);
+                v
+            },
+        ];
+        for b in inputs {
+            let n = b.len();
+            let mut sa = vec![0i32; n];
+            assert_eq!(divsufsort(&b, &mut sa, n as i32), 0);
+            let mut seen = vec![false; n];
+            for &p in &sa {
+                assert!(!core::mem::replace(&mut seen[p as usize], true));
+            }
+            for w in sa.windows(2) {
+                assert!(b[w[0] as usize..] < b[w[1] as usize..]);
+            }
         }
     }
 }

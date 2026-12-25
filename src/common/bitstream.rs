@@ -22,9 +22,24 @@ static BIT_DSTREAM_ZERO_FILLED: [u8; CONTAINER_BYTES] = [0; CONTAINER_BYTES];
 
 /// Rust-only helper: read one `size_t`-wide little-endian word from
 /// `src[ptr..]`. Used by `BIT_DStream_t` to refill its `bitContainer`.
+///
+/// Contract (the `BIT_DStream_t` invariant): `ptr + CONTAINER_BYTES <=
+/// src.len()`. Every reader of a stream with `ptr >= limitPtr` relies on
+/// it: `BIT_initDStream` sets `ptr = srcSize - CONTAINER_BYTES` (streams
+/// shorter than a container keep `ptr < limitPtr` and never load), and
+/// `HUF_initRemainingDStream_fromFast` sets `ptr + 8 <= cSrc.len()` (its
+/// safe `MEM_readLEST` load checks it). Reloads only move `ptr` down, by
+/// `bitsConsumed >> 3 <= 8` bytes from `ptr >= limitPtr = start + 8` (the
+/// fast reload is used only by the 4-stream Huffman loops, which consume at
+/// most 4 symbols of <= 12 bits between reloads), or by at most
+/// `ptr - start` bytes (cautious reload), so `ptr` never wraps and the
+/// bound keeps holding. The overflow sentinel points `src` at an 8-byte
+/// zero array with `ptr = 0`.
 #[inline(always)]
 fn BIT_readContainer(src: &[u8], ptr: usize) -> usize {
     debug_assert!(ptr + CONTAINER_BYTES <= src.len());
+    // SAFETY: `ptr + CONTAINER_BYTES <= src.len()` (contract above), and the
+    // load is unaligned.
     unsafe {
         let p = src.as_ptr().add(ptr);
         if core::mem::size_of::<usize>() == 8 {
@@ -64,6 +79,12 @@ pub fn BIT_initCStream<'a>(
     startPtr: &'a mut [u8],
     dstCapacity: usize,
 ) -> (BIT_CStream_t<'a>, usize) {
+    // `BIT_flushBits{,Fast}` store a full container at `ptr <= endPtr`, so
+    // `endPtr` must come from the real buffer length (unsafe-audit round 10:
+    // a `dstCapacity` larger than the slice used to place `endPtr` past its
+    // end, and the then-unchecked store wrote out of bounds). Every caller
+    // passes the slice length, so this changes nothing for them.
+    let dstCapacity = dstCapacity.min(startPtr.len());
     let (endPtr, rc) = if dstCapacity <= CONTAINER_BYTES {
         (0, ERROR(ErrorCode::DstSizeTooSmall))
     } else {
@@ -98,31 +119,30 @@ pub fn BIT_addBitsFast(bitC: &mut BIT_CStream_t, value: usize, nbBits: u32) {
     bitC.bitPos += nbBits;
 }
 
-/// Port of `BIT_flushBits` — safe variant: caps `ptr` at `endPtr`.
+/// Rust-only helper: the container store of `BIT_flushBits{,Fast}`
+/// (upstream `MEM_writeLEST(bitC->ptr, bitC->bitContainer)`).
 ///
-/// Hot-path note: `BIT_initCStream` rejects buffers smaller than
-/// `CONTAINER_BYTES` and sets `endPtr = capacity - CONTAINER_BYTES`,
-/// so any `ptr ≤ endPtr` admits a full 8-byte (or 4-byte on 32-bit)
-/// store starting at `ptr`. The 8-byte unaligned write below is sound
-/// for every valid call site — the slice-bounds-check that
-/// `MEM_writeLEST(&mut bitC.dst[bitC.ptr..], …)` would emit is
-/// per-flush overhead in the FSE encoder's inner loop.
+/// Safe and checked (unsafe-audit round 10): the unchecked store it
+/// replaces trusted `ptr + CONTAINER_BYTES <= dst.len()`, which a stream
+/// whose `BIT_initCStream` failed (buffer shorter than a container), or
+/// one initialized with a capacity above the buffer length, broke. A valid
+/// stream (`ptr <= endPtr = capacity - CONTAINER_BYTES`) always takes the
+/// store; a failed one, whose output callers discard (`BIT_closeCStream`
+/// reports 0), writes nothing.
+#[inline(always)]
+fn BIT_storeContainer(dst: &mut [u8], ptr: usize, bitContainer: usize) {
+    if let Some(out) = dst.get_mut(ptr..ptr + CONTAINER_BYTES) {
+        out.copy_from_slice(&bitContainer.to_le_bytes());
+    }
+}
+
+/// Port of `BIT_flushBits` — safe variant: caps `ptr` at `endPtr`.
 #[inline(always)]
 pub fn BIT_flushBits(bitC: &mut BIT_CStream_t) {
     let nbBytes = (bitC.bitPos >> 3) as usize;
     debug_assert!(bitC.bitPos < CONTAINER_BITS);
     debug_assert!(bitC.ptr <= bitC.endPtr);
-    debug_assert!(bitC.endPtr + CONTAINER_BYTES <= bitC.dst.len());
-    // SAFETY: ptr ≤ endPtr ≤ dst.len() - CONTAINER_BYTES, so a
-    // CONTAINER_BYTES-wide unaligned store at ptr stays in-bounds.
-    unsafe {
-        let p = bitC.dst.as_mut_ptr().add(bitC.ptr);
-        if core::mem::size_of::<usize>() == 8 {
-            (p as *mut u64).write_unaligned((bitC.bitContainer as u64).to_le());
-        } else {
-            (p as *mut u32).write_unaligned((bitC.bitContainer as u32).to_le());
-        }
-    }
+    BIT_storeContainer(bitC.dst, bitC.ptr, bitC.bitContainer);
     bitC.ptr += nbBytes;
     if bitC.ptr > bitC.endPtr {
         bitC.ptr = bitC.endPtr;
@@ -138,20 +158,11 @@ pub fn BIT_flushBitsFast(bitC: &mut BIT_CStream_t) {
     let nbBytes = (bitC.bitPos >> 3) as usize;
     debug_assert!(bitC.bitPos < CONTAINER_BITS);
     debug_assert!(bitC.ptr <= bitC.endPtr);
-    debug_assert!(bitC.endPtr + CONTAINER_BYTES <= bitC.dst.len());
-    // SAFETY: same as `BIT_flushBits` (`ptr` is capped at `endPtr` below).
-    unsafe {
-        let p = bitC.dst.as_mut_ptr().add(bitC.ptr);
-        if core::mem::size_of::<usize>() == 8 {
-            (p as *mut u64).write_unaligned((bitC.bitContainer as u64).to_le());
-        } else {
-            (p as *mut u32).write_unaligned((bitC.bitContainer as u32).to_le());
-        }
-    }
+    BIT_storeContainer(bitC.dst, bitC.ptr, bitC.bitContainer);
     bitC.ptr += nbBytes;
-    // Rust-only cap (upstream's fast variant has none): it keeps the next
-    // unchecked store in bounds even if a caller's capacity estimate is
-    // wrong. When the estimate holds, `ptr` never exceeds `endPtr`.
+    // Rust-only cap (upstream's fast variant has none): it keeps `ptr`
+    // within the stream even if a caller's capacity estimate is wrong.
+    // When the estimate holds, `ptr` never exceeds `endPtr`.
     if bitC.ptr > bitC.endPtr {
         bitC.ptr = bitC.endPtr;
     }
@@ -193,10 +204,13 @@ impl Default for BIT_DStream_t<'_> {
         Self {
             bitContainer: 0,
             bitsConsumed: 0,
+            // The overflow sentinel, so a reload of a default (or failed
+            // init) stream reports end-of-buffer instead of reading 8
+            // bytes out of an empty slice.
             ptr: 0,
             start: 0,
-            limitPtr: 0,
-            src: &[],
+            limitPtr: CONTAINER_BYTES,
+            src: &BIT_DSTREAM_ZERO_FILLED,
         }
     }
 }
@@ -369,7 +383,10 @@ fn BIT_reloadDStream_internal(bitD: &mut BIT_DStream_t) -> u32 {
 /// Port of `BIT_reloadDStreamFast`.
 #[inline(always)]
 pub fn BIT_reloadDStreamFast(bitD: &mut BIT_DStream_t) -> u32 {
-    if bitD.ptr < bitD.limitPtr {
+    // Rust-only guard: upstream relies on callers consuming at most 64
+    // bits between reloads. Checking it keeps `ptr` from wrapping (and the
+    // unchecked container read in bounds) for any table the caller passes.
+    if bitD.ptr < bitD.limitPtr || bitD.bitsConsumed > CONTAINER_BITS {
         return BIT_DStream_overflow;
     }
     BIT_reloadDStream_internal(bitD)
@@ -790,5 +807,27 @@ mod upstream_sync_p21_tests {
                 assert_eq!(bit.limitPtr, bit.start + CONTAINER_BYTES);
             }
         }
+    }
+
+    /// Unsafe-audit round 10, D4: `BIT_flushBits` stored a full container
+    /// at `ptr <= endPtr` unchecked, `BIT_initCStream` derived `endPtr` from
+    /// the `dstCapacity` argument without comparing it to the buffer
+    /// length, and a failed init (buffer shorter than a container) still
+    /// let a flush store 8 bytes. Miri (`--release`) reported the
+    /// out-of-bounds store; now nothing is written outside the buffer.
+    #[test]
+    fn r10_init_cstream_capacity_beyond_buffer() {
+        let mut buf = [0u8; 4];
+        let (mut bitC, rc) = BIT_initCStream(&mut buf, 64);
+        assert!(crate::common::error::ERR_isError(rc));
+        BIT_addBits(&mut bitC, 0x55, 7);
+        BIT_flushBits(&mut bitC);
+        BIT_flushBitsFast(&mut bitC);
+        assert_eq!(BIT_closeCStream(&mut bitC), 0);
+
+        let mut big = [0u8; 16];
+        let (bitC, rc) = BIT_initCStream(&mut big[..12], 64);
+        assert_eq!(rc, 0);
+        assert_eq!(bitC.endPtr, 12 - CONTAINER_BYTES);
     }
 }

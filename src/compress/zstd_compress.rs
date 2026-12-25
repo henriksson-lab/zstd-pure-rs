@@ -122,6 +122,7 @@ pub struct ZSTD_CCtx {
     pub(crate) producedCSize: u64,
     pub(crate) xxhState: crate::common::xxhash::XXH64_state_t,
     pub(crate) customMem: ZSTD_customMem,
+    #[cfg(feature = "std")]
     pub(crate) threadPoolRef: Option<crate::common::pool::POOL_ctx>,
     #[cfg(feature = "mt")]
     pub(crate) rayonThreadPoolRef: Option<std::sync::Arc<rayon::ThreadPool>>,
@@ -153,6 +154,9 @@ pub struct ZSTD_CCtx {
     pub(crate) inBuffPos: usize,
     pub(crate) inBuffTarget: usize,
     pub(crate) outBuff: Vec<u8>,
+    /// Upstream `extSeqBuf`: sequences from an external sequence producer
+    /// (`ZSTD_registerSequenceProducer`), reused between blocks.
+    pub(crate) extSeqBuf: Vec<ZSTD_Sequence>,
     pub(crate) outBuffSize: usize,
     pub(crate) outBuffContentSize: usize,
     pub(crate) outBuffFlushedSize: usize,
@@ -255,6 +259,10 @@ impl core::fmt::Debug for ZSTD_CCtx {
     }
 }
 
+/// Rust-only: copies parameters, dictionaries and the state of a
+/// single-threaded frame in progress. A multi-threaded frame in progress is
+/// not copied (its jobs stay with the original): the clone's streaming calls
+/// return `stage_wrong` until its session is reset.
 impl Clone for ZSTD_CCtx {
     fn clone(&self) -> Self {
         Self {
@@ -272,6 +280,7 @@ impl Clone for ZSTD_CCtx {
             producedCSize: self.producedCSize,
             xxhState: self.xxhState.clone(),
             customMem: self.customMem,
+            #[cfg(feature = "std")]
             threadPoolRef: self.threadPoolRef.clone(),
             #[cfg(feature = "mt")]
             rayonThreadPoolRef: self.rayonThreadPoolRef.clone(),
@@ -295,6 +304,7 @@ impl Clone for ZSTD_CCtx {
             inBuffPos: self.inBuffPos,
             inBuffTarget: self.inBuffTarget,
             outBuff: self.outBuff.clone(),
+            extSeqBuf: Vec::new(),
             outBuffSize: self.outBuffSize,
             outBuffContentSize: self.outBuffContentSize,
             outBuffFlushedSize: self.outBuffFlushedSize,
@@ -352,6 +362,7 @@ impl ZSTD_CCtx {
             producedCSize: 0,
             xxhState: crate::common::xxhash::XXH64_state_t::default(),
             customMem: ZSTD_customMem::default(),
+            #[cfg(feature = "std")]
             threadPoolRef: None,
             #[cfg(feature = "mt")]
             rayonThreadPoolRef: None,
@@ -375,6 +386,7 @@ impl ZSTD_CCtx {
             inBuffPos: 0,
             inBuffTarget: 0,
             outBuff: Vec::new(),
+            extSeqBuf: Vec::new(),
             outBuffSize: 0,
             outBuffContentSize: 0,
             outBuffFlushedSize: 0,
@@ -695,19 +707,24 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
     } else if let Some(sequenceProducer) = cctx.appliedParams.extSeqProdFunc {
         let srcBytes = src.bytes();
         let capacity = ZSTD_sequenceBound(cctx.blockSizeMax.max(srcSize)).max(1);
-        let mut extSeqs = Vec::new();
-        if extSeqs.try_reserve_exact(capacity).is_err() {
-            ZSTD_blockView_exit(&mut ms.window, &view);
-            return ERROR(ErrorCode::MemoryAllocation);
+        // Upstream's `extSeqBuf` lives in the workspace; the Vec is kept in
+        // the context between blocks (taken out while in use).
+        let mut extSeqBuf = core::mem::take(&mut cctx.extSeqBuf);
+        if extSeqBuf.len() < capacity {
+            if extSeqBuf.try_reserve_exact(capacity - extSeqBuf.len()).is_err() {
+                ZSTD_blockView_exit(&mut ms.window, &view);
+                return ERROR(ErrorCode::MemoryAllocation);
+            }
+            extSeqBuf.resize(capacity, ZSTD_Sequence::default());
         }
-        extSeqs.resize(capacity, ZSTD_Sequence::default());
+        let extSeqs = &mut extSeqBuf[..capacity];
         let windowSize = 1usize << cctx.appliedParams.cParams.windowLog;
         // The streaming caller temporarily owns buffers taken out of the
         // context. Keep an unwinding callback on the ordinary error path.
         let nbExternalSeqs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             sequenceProducer(
                 cctx.appliedParams.extSeqProdState,
-                &mut extSeqs,
+                &mut *extSeqs,
                 srcBytes,
                 &[], // dict and dictSize, currently not supported
                 cctx.appliedParams.compressionLevel,
@@ -716,7 +733,7 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
         }))
         .unwrap_or(ERROR(ErrorCode::SequenceProducerFailed));
         let nbPostProcessedSeqs =
-            ZSTD_postProcessSequenceProducerResult(&mut extSeqs, nbExternalSeqs, srcSize);
+            ZSTD_postProcessSequenceProducerResult(extSeqs, nbExternalSeqs, srcSize);
         // Return early if there is no error, since we don't need to worry
         // about last literals.
         if !ERR_isError(nbPostProcessedSeqs) {
@@ -724,17 +741,19 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
             let extSeqs = &extSeqs[..nbPostProcessedSeqs];
             let mut seqPos = ZSTD_SequencePosition::default();
             let seqLenSum = ZSTD_fastSequenceLengthSum(extSeqs);
-            if seqLenSum > srcSize {
-                return ERROR(ErrorCode::ExternalSequencesInvalid);
-            }
-            let rc = ZSTD_transferSequences_wBlockDelim(
-                cctx,
-                &mut seqPos,
-                extSeqs,
-                srcBytes,
-                srcSize,
-                cctx.appliedParams.searchForExternalRepcodes,
-            );
+            let rc = if seqLenSum > srcSize {
+                ERROR(ErrorCode::ExternalSequencesInvalid)
+            } else {
+                ZSTD_transferSequences_wBlockDelim(
+                    cctx,
+                    &mut seqPos,
+                    extSeqs,
+                    srcBytes,
+                    srcSize,
+                    cctx.appliedParams.searchForExternalRepcodes,
+                )
+            };
+            cctx.extSeqBuf = extSeqBuf;
             if ERR_isError(rc) {
                 return rc;
             }
@@ -743,6 +762,7 @@ pub(crate) fn ZSTD_buildSeqStore(cctx: &mut ZSTD_CCtx, src: &ZSTD_src<'_>) -> us
             }
             return ZSTD_BuildSeqStore_e::ZSTDbss_compress as usize;
         }
+        cctx.extSeqBuf = extSeqBuf;
         // Propagate the error if fallback is disabled
         if cctx.appliedParams.enableMatchFinderFallback == 0 {
             ZSTD_blockView_exit(&mut ms.window, &view);
@@ -1180,6 +1200,19 @@ pub(crate) fn ZSTD_compressContinue_internal(
             ms.forceNonContiguous = false;
             ms.nextToUpdate = ms.window.dictLimit;
         }
+        // Rust-only (divergence, see docs/PARITY_STATUS.md): the block API
+        // never runs `ZSTD_matchState_checkDictValidity`, so after a
+        // non-contiguous block an attached CDict stayed in use although
+        // the previous segment now sits between it and the prefix (when
+        // that segment is too small to be kept as extDict). The
+        // dictMatchState matchers assume the dictionary directly precedes
+        // the prefix, so every dictionary match got a wrong offset:
+        // upstream emits corrupt output there. The dictionary is dropped
+        // instead, as frame compression does (`loadedDictEnd` is kept: it
+        // also selects the window low).
+        if frame == 0 && ms.dictMatchState.is_some() && ms.loadedDictEnd != ms.window.dictLimit {
+            ms.dictMatchState = None;
+        }
     }
     if cctx.appliedParams.ldmEnable == crate::compress::zstd_ldm::ZSTD_ParamSwitch_e::ZSTD_ps_enable
     {
@@ -1525,10 +1558,23 @@ pub fn ZSTD_CCtx_refPrefix_advanced(
     }
     ZSTD_clearAllDicts(cctx);
     if !prefix.is_empty() {
-        if !ZSTD_reserve_buffer(&mut cctx.prefixDict.dict, prefix.len()) {
+        // Rust: the prefix is copied (upstream references it). With no
+        // frame in progress, the window's memory is not read again before
+        // the next frame resets the window, so the previous frame's copy
+        // (moved into `winOwned[0]` by `ZSTD_compressBegin_movedDict`)
+        // takes the new one instead of a fresh allocation per frame.
+        let mut buffer = core::mem::take(&mut cctx.prefixDict.dict);
+        if cctx.stage == ZSTD_compressionStage_e::ZSTDcs_created
+            && cctx.winOwned[0].capacity() > buffer.capacity()
+        {
+            buffer = core::mem::take(&mut cctx.winOwned[0]);
+        }
+        buffer.clear();
+        if !ZSTD_reserve_buffer(&mut buffer, prefix.len()) {
             return ERROR(ErrorCode::MemoryAllocation);
         }
-        cctx.prefixDict.dict.extend_from_slice(prefix);
+        buffer.extend_from_slice(prefix);
+        cctx.prefixDict.dict = buffer;
         cctx.prefixDict.dictContentType = dictContentType;
     }
     0
@@ -1549,6 +1595,7 @@ pub fn ZSTD_CCtx_reset(cctx: &mut ZSTD_CCtx, reset: ZSTD_ResetDirective) -> usiz
         cctx.streamStage = ZSTD_cStreamStage::zcss_init;
         cctx.pledgedSrcSizePlusOne = 0;
         cctx.stableIn_notConsumed = 0; // input pending in the abandoned frame
+        ZSTD_releaseStaticBuffers(cctx);
     }
     if reset == ZSTD_ResetDirective::ZSTD_reset_parameters
         || reset == ZSTD_ResetDirective::ZSTD_reset_session_and_parameters
@@ -1688,13 +1735,12 @@ pub fn ZSTD_resetCCtx_internal(
     // Rust: upstream allocates one workspace and fails with
     // memory_allocation when that malloc fails; reserve the buffers here so
     // a failed allocation returns the same error instead of aborting.
-    if !ZSTD_reserve_buffer(&mut zc.inBuff, buffInSize)
-        || !ZSTD_reserve_buffer(&mut zc.outBuff, buffOutSize)
+    if !ZSTD_growZeroed(&mut zc.inBuff, buffInSize) || !ZSTD_growZeroed(&mut zc.outBuff, buffOutSize)
     {
         zc.stage = ZSTD_compressionStage_e::ZSTDcs_created;
         return ERROR(ErrorCode::MemoryAllocation);
     }
-    // Rust: tables are `Vec`s; a table whose size changes is reallocated,
+    // Rust: tables are `Vec`s; a table that must grow is reallocated,
     // which upstream does by resizing the workspace and resetting indexes.
     if let Some(ms) = zc.ms.as_ref() {
         if ZSTD_matchState_tableLayoutChanged(ms, &params) {
@@ -1800,10 +1846,12 @@ pub fn ZSTD_resetCCtx_internal(
 
     // buffers
     zc.bufferedPolicy = zbuff;
+    // Rust: the buffers keep their longest length (`ZSTD_growZeroed`
+    // above); `inBuffSize` / `outBuffSize` are the sizes in use, so a
+    // frame with smaller buffers doesn't make the next one zero-fill them
+    // again.
     zc.inBuffSize = buffInSize;
-    zc.inBuff.resize(buffInSize, 0);
     zc.outBuffSize = buffOutSize;
-    zc.outBuff.resize(buffOutSize, 0);
 
     // sequences storage
     ZSTD_referenceExternalSequences(zc, None);
@@ -1837,10 +1885,10 @@ fn ZSTD_matchState_tableLayoutChanged(
     } else {
         0
     };
-    ms.hashTable.len() != hashSize
-        || ms.hashTable3.len() != hash3Size
-        || ms.chainTable.len() != chainSize
-        || ms.tagTable.len() != tagTableSize
+    ms.hashTable.len() < hashSize
+        || ms.hashTable3.len() < hash3Size
+        || ms.chainTable.len() < chainSize
+        || ms.tagTable.len() < tagTableSize
 }
 
 /// Port of `ZSTD_invalidateRepCodes` (`zstd_compress.c:2318`).
@@ -2032,7 +2080,14 @@ pub fn ZSTD_resetCCtx_byCopyingCDict(
         }
     }
     // Zero the hashTable3, since the cdict never fills it
-    ms.hashTable3.fill(0);
+    let h3Size = if ms.hashLog3 > 0 { 1usize << ms.hashLog3 } else { 0 };
+    let h3Size = h3Size.min(ms.hashTable3.len());
+    ms.hashTable3[..h3Size].fill(0);
+    // The tables in use now hold the CDict's (small) indexes; entries past
+    // them hold the earlier frames' and go stale with the window reset
+    // below (upstream: `ZSTD_cwksp_mark_tables_clean`, and clean before
+    // the next frame uses them).
+    crate::compress::match_state::ZSTD_matchState_markTablesValid(ms, appliedRow);
 
     // copy dictionary offsets
     ms.window = cdms.window;
@@ -2690,7 +2745,32 @@ pub(crate) fn ZSTD_compressEnd_public(
         return ERROR(ErrorCode::SrcSizeWrong);
     }
     ZSTD_CCtx_trace(cctx, endResult);
+    ZSTD_releaseStaticBuffers(cctx);
     cSize + endResult
+}
+
+/// Rust-only: a static context (`ZSTD_initStaticCCtx`) lives in a heap
+/// allocation that is only freed when the same workspace is initialized
+/// again (see `common::static_ctx`), so between frames it gives back its
+/// tables and buffers: a caller that frees the workspace then leaves only
+/// the context itself behind, as upstream leaves nothing. The next frame
+/// allocates them again, as for a new context.
+fn ZSTD_releaseStaticBuffers(cctx: &mut ZSTD_CCtx) {
+    if cctx.staticSize == 0 || cctx.stage != ZSTD_compressionStage_e::ZSTDcs_created {
+        return;
+    }
+    // As a new context: the next frame starts with a fresh match state and
+    // a full index reset.
+    cctx.ms = None;
+    cctx.initialized = false;
+    cctx.seqStore = None;
+    cctx.extSeqBuf = Vec::new();
+    cctx.ldmState = None;
+    cctx.ldmSequences = crate::compress::zstd_ldm::RawSeqStore_t::default();
+    if cctx.streamStage == ZSTD_cStreamStage::zcss_init {
+        cctx.inBuff = Vec::new();
+        cctx.outBuff = Vec::new();
+    }
 }
 
 /// Port of `ZSTD_compressEnd` (`zstd_compress.c:5457`). Rust: the input is
@@ -2715,6 +2795,11 @@ pub fn ZSTD_compressEnd(cctx: &mut ZSTD_CCtx, dst: &mut [u8], src: &[u8]) -> usi
         ZSTD_src::inMem(ZSTD_winMem::Owned(slot), &owned, pos, src.len()),
     );
     cctx.winOwned[slot as usize] = owned;
+    // The frame is over: a static context also gives back the input it
+    // retained (see `ZSTD_releaseStaticBuffers`).
+    if cctx.staticSize != 0 && cctx.stage == ZSTD_compressionStage_e::ZSTDcs_created {
+        cctx.winOwned = [Vec::new(), Vec::new()];
+    }
     rc
 }
 
@@ -3712,6 +3797,12 @@ fn ZSTD_compressStream2_internal(
             ZSTDMT_compressStream_generic, ZSTDMT_isFrameEnded,
             ZSTDMT_updateCParams_whileCompressing,
         };
+        // Rust: a clone of a context in the middle of a multi-threaded frame
+        // has no MT context (the jobs belong to the original), so it cannot
+        // continue the frame; the caller has to reset the session.
+        if cctx.mtctx.is_none() {
+            return ERROR(ErrorCode::StageWrong);
+        }
         let mut flushMin;
         // control src size before handing input to workers :
         // once a job is posted, its output can no longer be withheld.
@@ -5605,11 +5696,8 @@ pub enum ZSTD_cParameter {
     /// and `ZSTD_f_zstd1_magicless`. Sibling of decoder-side
     /// `ZSTD_d_format` (= `ZSTD_d_experimentalParam1` = 1000).
     ZSTD_c_format = 10,
-    /// Upstream `ZSTD_c_nbWorkers` (400). Worker count for
-    /// multithreaded compression. v0.1 is single-threaded so
-    /// only 0 is accepted — any positive value returns
-    /// `ParameterUnsupported` to match upstream's contract that
-    /// MT-unsupported builds reject non-zero workers.
+    /// Number of compression workers. Zero selects single-threaded
+    /// compression. Nonzero values require the `mt` feature.
     ZSTD_c_nbWorkers = 400,
     ZSTD_c_jobSize = 401,
     ZSTD_c_overlapLog = 402,
@@ -6810,6 +6898,36 @@ pub enum ZSTD_resetTarget_e {
 
 /// Rust-only: makes room for `size` elements without aborting when the
 /// allocation fails (upstream's workspace malloc returns NULL instead).
+/// Rust-only: grows `buffer` to at least `size` zero bytes, failing
+/// instead of aborting when the allocation fails. A buffer that must be
+/// reallocated gets zeroed memory from the allocator (calloc), which the
+/// OS backs only as it is written, like upstream's malloc'd buffers;
+/// writing the zeros (`resize`) would make a whole window resident at
+/// once, whatever the input size.
+pub(crate) fn ZSTD_growZeroed(buffer: &mut Vec<u8>, size: usize) -> bool {
+    if size <= buffer.len() {
+        return true;
+    }
+    if size <= buffer.capacity() {
+        buffer.resize(size, 0);
+        return true;
+    }
+    let Ok(layout) = std::alloc::Layout::array::<u8>(size) else {
+        return false;
+    };
+    // SAFETY: `layout` has a non-zero size (`size > buffer.len() >= 0`).
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `ptr` was allocated by the global allocator with the layout
+    // of `size` bytes, all initialized (zeroed); the Vec takes ownership.
+    let mut grown = unsafe { Vec::from_raw_parts(ptr, size, size) };
+    grown[..buffer.len()].copy_from_slice(buffer);
+    *buffer = grown;
+    true
+}
+
 fn ZSTD_reserve_buffer<T>(buffer: &mut Vec<T>, size: usize) -> bool {
     buffer.try_reserve_exact(size.saturating_sub(buffer.len())).is_ok()
 }
@@ -6876,26 +6994,73 @@ pub fn ZSTD_reset_matchState(
 
     ms.cParams = *cParams;
     ms.rowHashLog = rowHashLog;
-    if ms.hashTable.len() != hashSize {
-        ms.hashTable.resize(hashSize, 0);
+    // The tables only grow (upstream keeps its workspace): a table longer
+    // than its size here keeps the rest, which `tableValidLen` tracks.
+    // Growing past the length is what upstream does by reallocating its
+    // workspace, which also resets the indexes (`ZSTD_resetCCtx_internal`).
+    let sizes = [hashSize, chainSize, hash3Size, tagTableSize];
+    // Grows `table` to `size`; returns where its known-zero tail starts
+    // (`size` if none). A table grown from empty comes from a zeroed
+    // allocation (calloc), whose pages the OS supplies zeroed as they are
+    // first touched, so a new context (or a static one after
+    // `ZSTD_releaseStaticBuffers`) doesn't pay a memset of whole tables
+    // that a small frame barely touches.
+    fn grow<T: Copy + Default>(table: &mut Vec<T>, size: usize) -> usize {
+        if table.len() >= size {
+            return size;
+        }
+        let zero_from = table.len();
+        if table.is_empty() {
+            *table = vec![T::default(); size];
+        } else {
+            table.resize(size, T::default());
+        }
+        zero_from
     }
-    if ms.chainTable.len() != chainSize {
-        ms.chainTable.resize(chainSize, 0);
-    }
-    if ms.hashTable3.len() != hash3Size {
-        ms.hashTable3.resize(hash3Size, 0);
-    }
-    if ms.tagTable.len() != tagTableSize {
-        ms.tagTable.resize(tagTableSize, 0);
-    }
+    let zero_from = [
+        grow(&mut ms.hashTable, hashSize),
+        grow(&mut ms.chainTable, chainSize),
+        grow(&mut ms.hashTable3, hash3Size),
+        grow(&mut ms.tagTable, tagTableSize),
+    ];
 
-    if crp != ZSTD_compResetPolicy_e::ZSTDcrp_leaveDirty
-        || forceResetIndex == ZSTD_indexResetPolicy_e::ZSTDirp_reset
-    {
-        ms.hashTable.fill(0);
-        ms.chainTable.fill(0);
-        ms.hashTable3.fill(0);
-        ms.tagTable.fill(0);
+    // Upstream marks the tables dirty only when the indexes are reset
+    // (`ZSTD_cwksp_mark_tables_dirty`); `ZSTD_cwksp_clean_tables` then
+    // zeroes only the dirty region, so tables that continue their indexes
+    // are not cleared: `ZSTD_invalidateMatchState` above moves the window
+    // past every index they hold, so the match finders reject those
+    // entries. Here a table that grows is zero-filled by `grow` above,
+    // and an index reset clears the rest (with `ZSTDcrp_leaveDirty` too;
+    // the caller overwrites them then). Clearing them for every frame cost
+    // a full-table memset per frame and per MT job.
+    let _ = crp;
+    fn clear<T: Copy + Default>(table: &mut [T], from: usize, to: usize, zero_from: usize) {
+        let to = to.min(zero_from);
+        if to > from {
+            table[from..to].fill(T::default());
+        }
+    }
+    if forceResetIndex == ZSTD_indexResetPolicy_e::ZSTDirp_reset {
+        clear(&mut ms.hashTable, 0, hashSize, zero_from[0]);
+        clear(&mut ms.chainTable, 0, chainSize, zero_from[1]);
+        clear(&mut ms.hashTable3, 0, hash3Size, zero_from[2]);
+        clear(&mut ms.tagTable, 0, tagTableSize, zero_from[3]);
+        ms.tableValidLen = sizes;
+    } else {
+        // Clear what is stale in the part now in use.
+        let valid = ms.tableValidLen;
+        clear(&mut ms.hashTable, valid[0], hashSize, zero_from[0]);
+        clear(&mut ms.chainTable, valid[1], chainSize, zero_from[1]);
+        clear(&mut ms.hashTable3, valid[2], hash3Size, zero_from[2]);
+        clear(&mut ms.tagTable, valid[3], tagTableSize, zero_from[3]);
+        for (v, size) in ms.tableValidLen.iter_mut().zip(sizes) {
+            *v = (*v).max(size);
+        }
+        if useRow && forWho != ZSTD_resetTarget_e::ZSTD_resetTarget_CCtx {
+            // Upstream always clears a CDict's (unsalted) tag table; a
+            // CCtx's is initialized once (`ZSTD_cwksp_reserve_aligned_init_once`).
+            clear(&mut ms.tagTable, 0, tagTableSize, zero_from[3]);
+        }
     }
 
     if useRow {
@@ -7444,6 +7609,7 @@ pub fn ZSTD_sizeof_CCtx(cctx: &ZSTD_CCtx) -> usize {
     }
     sz += ZSTD_sizeof_rawSeqStore_allocated(&cctx.ldmSequences);
     sz += cctx.inBuff.capacity();
+    sz += cctx.extSeqBuf.capacity() * core::mem::size_of::<ZSTD_Sequence>();
     sz += cctx.outBuff.capacity();
     sz += cctx.winOwned[0].capacity() + cctx.winOwned[1].capacity();
     sz += cctx.prefixDict.dict.capacity();
@@ -9337,7 +9503,9 @@ pub fn ZSTD_isRLE(src: &[u8]) -> i32 {
 /// content-size, dictID-inclusion, and XXH64 checksum trailer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZSTD_FrameParameters {
-    /// Emit the frame content size in the header (ON by default).
+    /// Emit the content size when known. `ZSTD_getParams` and initialized
+    /// compression contexts enable this flag. The derived `Default` for
+    /// this struct sets all three flags to zero.
     pub contentSizeFlag: u32,
     /// Emit an XXH64 checksum trailer.
     pub checksumFlag: u32,
@@ -9388,10 +9556,10 @@ pub enum ZSTD_literalCompressionMode_e {
     ZSTD_lcm_uncompressed = 2,
 }
 
-/// Port of `ZSTD_frameProgression`. Tracks input / output counters so
-/// long-running streaming compressions can report progress. MT-only
-/// fields (`currentJobID`, `nbActiveWorkers`) are always zero in v0.1
-/// since the compressor is single-threaded.
+/// Tracks input and output progress during streaming compression.
+/// Multithreaded compression also reports the next job ID and the
+/// number of jobs with unconsumed input. Both fields are zero in
+/// single-threaded mode.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZSTD_frameProgression {
     pub ingested: u64,
@@ -9410,7 +9578,8 @@ pub fn ZSTD_getFrameProgression(cctx: &ZSTD_CCtx) -> ZSTD_frameProgression {
             return crate::compress::zstdmt_compress::ZSTDMT_getFrameProgression(mtctx);
         }
     }
-    let buffered = if cctx.inBuff.is_empty() {
+    // Upstream: `cctx->inBuff == NULL` without input buffering.
+    let buffered = if cctx.inBuffSize == 0 {
         0
     } else {
         cctx.inBuffPos - cctx.inToCompress
@@ -10426,10 +10595,10 @@ pub fn ZSTD_sequenceBound(srcSize: usize) -> usize {
     maxNbSeq + maxNbDelims
 }
 
-/// Port of `ZSTD_toFlushNow`. Reports how many bytes are still buffered
-/// inside the compressor awaiting a flush call. v0.1 is single-thread
-/// and the streaming path doesn't buffer past `endStream`, so this
-/// returns 0 — upstream does the same on non-MT builds.
+/// Returns the bytes ready to flush from the oldest multithreaded job.
+/// Single-threaded compression always returns zero here. To finish a
+/// frame, call `ZSTD_endStream` with output space until it returns zero,
+/// checking for errors after each call.
 #[inline]
 pub fn ZSTD_toFlushNow(cctx: &ZSTD_CCtx) -> usize {
     #[cfg(feature = "mt")]
@@ -10442,10 +10611,9 @@ pub fn ZSTD_toFlushNow(cctx: &ZSTD_CCtx) -> usize {
     0 // over-simplification; could also check if context is currently running in optimal mode
 }
 
-/// Port of `ZSTD_CCtx_params`. Cut-down version exposing the public
-/// API surface. Upstream carries many more fields (LDM params, MT
-/// job size, etc.) — v0.1 stores the policy knobs whose resolvers
-/// the init helpers consult.
+/// Compression settings, including long-distance matching and worker
+/// parameters. Use `ZSTD_createCCtxParams` or `ZSTD_CCtxParams_init`
+/// to apply the library defaults, including the content size flag.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZSTD_CCtx_params {
     pub(crate) compressionLevel: i32,
@@ -10503,8 +10671,7 @@ pub struct ZSTD_CCtx_params {
     /// for HUF literal compression. Upstream deprecated; kept for
     /// API parity.
     pub(crate) literalCompressionMode: crate::compress::zstd_ldm::ZSTD_ParamSwitch_e,
-    /// `ZSTD_c_nbWorkers` — multithreading worker count. v0.1 is
-    /// single-threaded so this is an API-only knob.
+    /// Requested number of compression workers with the `mt` feature.
     pub(crate) nbWorkers: i32,
     /// `ZSTD_c_enableDedicatedDictSearch` — opt-in to DDSS hash
     /// inflation when building a CDict.
@@ -11542,8 +11709,11 @@ pub fn ZSTD_createCStream_advanced(customMem: ZSTD_customMem) -> Option<Box<ZSTD
     ZSTD_createCCtx_advanced(customMem)
 }
 
-/// Port of `ZSTD_initStaticCCtx`. Places a `ZSTD_CCtx` header inside
-/// the caller's workspace when alignment and size allow it.
+/// Checks the workspace alignment and minimum size, then uses its length
+/// as the compression context's memory budget. The workspace stays untouched.
+///
+/// Each successful call allocates a separate context on the heap. This
+/// allocation is never freed, even after the workspace borrow ends.
 pub fn ZSTD_initStaticCCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_CCtx> {
     use core::mem::align_of;
 
@@ -11557,11 +11727,15 @@ pub fn ZSTD_initStaticCCtx(workspace: &mut [u8]) -> Option<&mut ZSTD_CCtx> {
     // Soundness divergence: the context is not constructed inside the
     // caller's bytes. A typed write there would leave padding bytes
     // uninitialized for safe code to read as `u8` once the borrow ends.
-    // The workspace still gates creation and sizes the context; like
-    // upstream, a static context is never freed.
-    let cctx = Box::leak(ZSTD_createCCtx()?);
+    // The workspace still gates creation and sizes the context, which is
+    // dropped when the same workspace is initialized again.
+    let mut cctx = ZSTD_createCCtx()?;
     cctx.staticSize = workspace.len();
-    Some(cctx)
+    // Upstream zeroes the context and doesn't set the default parameters
+    // (`ZSTD_CCtxParams_reset`), so a static context starts at level 0
+    // (the default level) without the content size flag.
+    cctx.requestedParams = ZSTD_CCtx_params::default();
+    Some(crate::common::static_ctx::ZSTD_staticObject(workspace, cctx))
 }
 
 /// Port of `ZSTD_initStaticCStream`. Alias for `ZSTD_initStaticCCtx`.
@@ -11653,7 +11827,7 @@ pub fn ZSTD_initStaticCDict<'a>(
     if ERR_isError(rc) {
         return None;
     }
-    Some(Box::leak(cdict))
+    Some(crate::common::static_ctx::ZSTD_staticObject(workspace, cdict))
 }
 
 /// Port of `ZSTD_CCtx_setCParams` (`zstd_compress.c:1176`). Only updates
@@ -12097,6 +12271,9 @@ mod local_streaming_static_tests {
         let workspace_len = min_static - 1;
         let mut workspace = vec![0u64; workspace_len.div_ceil(core::mem::size_of::<u64>())];
         let bytes_len = workspace.len() * core::mem::size_of::<u64>();
+        // SAFETY: test-only byte view of a live `Vec<u64>` of exactly
+        // `bytes_len` bytes; u8 has no alignment or validity requirement and
+        // `workspace` is not used again while the view lives.
         let bytes_all = unsafe {
             core::slice::from_raw_parts_mut(workspace.as_mut_ptr() as *mut u8, bytes_len)
         };
@@ -12112,6 +12289,9 @@ mod local_streaming_static_tests {
         let workspace_len = ZSTD_minStaticCCtxSize();
         let mut workspace = vec![0u64; workspace_len.div_ceil(core::mem::size_of::<u64>())];
         let bytes_len = workspace.len() * core::mem::size_of::<u64>();
+        // SAFETY: test-only byte view of a live `Vec<u64>` of exactly
+        // `bytes_len` bytes; u8 has no alignment or validity requirement and
+        // `workspace` is not used again while the view lives.
         let bytes_all = unsafe {
             core::slice::from_raw_parts_mut(workspace.as_mut_ptr() as *mut u8, bytes_len)
         };
@@ -12128,6 +12308,9 @@ mod local_streaming_static_tests {
         let workspace_len = ZSTD_minStaticCCtxSize();
         let mut workspace = vec![0u64; workspace_len.div_ceil(core::mem::size_of::<u64>())];
         let bytes_len = workspace.len() * core::mem::size_of::<u64>();
+        // SAFETY: test-only byte view of a live `Vec<u64>` of exactly
+        // `bytes_len` bytes; u8 has no alignment or validity requirement and
+        // `workspace` is not used again while the view lives.
         let bytes_all = unsafe {
             core::slice::from_raw_parts_mut(workspace.as_mut_ptr() as *mut u8, bytes_len)
         };

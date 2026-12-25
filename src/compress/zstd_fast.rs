@@ -75,8 +75,13 @@ pub fn ZSTD_getLowestMatchIndex(ms: &ZSTD_MatchState_t, curr: u32, windowLog: u3
 /// well-predicted (typical case for large windows where matches
 /// usually fall within window). Upstream picks this form when
 /// `windowLog >= 19`.
+///
+/// # Safety
+///
+/// `current_pos + 4 <= buf.len()`. The candidate is read only when
+/// `match_pos < current_pos`, so the same bound covers it.
 #[inline(always)]
-pub fn ZSTD_match4Found_branch(
+pub unsafe fn ZSTD_match4Found_branch(
     buf: &[u8],
     current_pos: usize,
     match_pos: usize,
@@ -86,9 +91,9 @@ pub fn ZSTD_match4Found_branch(
     if match_idx < idx_low_limit || match_pos >= current_pos {
         return false;
     }
-    // SAFETY: when the candidate is in-range and before `current_pos`,
-    // the caller's loop invariant guarantees `match_pos + 4 ≤ buf.len()`.
-    // `current_pos` is the matcher's `ip0` ≤ `ilimit < buf.len() - 4`.
+    // SAFETY: `match_pos < current_pos` (checked above) and
+    // `current_pos + 4 <= buf.len()` (contract), so both 4-byte reads are
+    // in `buf`.
     let m = unsafe { (buf.as_ptr().wrapping_add(match_pos) as *const u32).read_unaligned() };
     let c = unsafe { (buf.as_ptr().wrapping_add(current_pos) as *const u32).read_unaligned() };
     m == c
@@ -103,8 +108,13 @@ pub fn ZSTD_match4Found_branch(
 /// this thousands of times per block; eliminating the unpredictable
 /// branch is a measurable win when the matchTable returns stale
 /// out-of-window indices.
+///
+/// # Safety
+///
+/// `current_pos + 4 <= buf.len()`. The real candidate is read only when
+/// `match_pos < current_pos`; otherwise the read goes to a 4-byte dummy.
 #[inline(always)]
-pub fn ZSTD_match4Found_cmov(
+pub unsafe fn ZSTD_match4Found_cmov(
     buf: &[u8],
     current_pos: usize,
     match_pos: usize,
@@ -124,10 +134,10 @@ pub fn ZSTD_match4Found_cmov(
     let in_range = match_idx >= idx_low_limit && match_pos < current_pos;
     let m_ptr = if in_range { real_ptr } else { dummy_ptr };
     let c_ptr = buf.as_ptr().wrapping_add(current_pos);
-    // SAFETY: see comment above. `m_ptr` is either DUMMY (4 bytes
-    // valid) or `buf[match_pos..match_pos+4]` (in-range when the
-    // predicate is true). `c_ptr` is `buf[current_pos..current_pos+4]`
-    // which is in-range by the caller's loop invariant.
+    // SAFETY: `m_ptr` is either DUMMY (4 bytes valid) or
+    // `buf[match_pos..match_pos+4]`, chosen only when `match_pos <
+    // current_pos`. `c_ptr` is `buf[current_pos..current_pos+4]`, in
+    // range by this function's contract.
     let m = unsafe { (m_ptr as *const u32).read_unaligned() };
     let c = unsafe { (c_ptr as *const u32).read_unaligned() };
     if m != c {
@@ -413,6 +423,20 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
     // Without this, every per-byte `ms.hashTable[h]` chases the Vec
     // pointer through the matchState struct each iteration —
     // measurable overhead on the L1 inner loop.
+    // Raw pointer: `ms` is not touched again until the function returns,
+    // so no reference to the table is created while it is live. Every
+    // `hashTable.add(h)` below uses a hash of `hlog = ms.cParams.hashLog`
+    // bits, and `ZSTD_reset_matchState` keeps `ms.hashTable.len() ==
+    // 1 << ms.cParams.hashLog` (a failed reset leaves the context in
+    // `ZSTDcs_created`, which refuses to compress).
+    // Rust: keep the table bound local to this function. A no-op after
+    // `ZSTD_reset_matchState` (which sizes the table to exactly
+    // `1 << hashLog`); the hashes return values `< 1 << hlog` for
+    // `1 <= hlog <= 32`. Once per block, outside the search loop.
+    assert!((1..=32).contains(&hlog));
+    if ms.hashTable.len() < (1usize << hlog) {
+        ms.hashTable.resize(1usize << hlog, 0);
+    }
     let hashTable = ms.hashTable.as_mut_ptr();
     'search: loop {
         let mut step = stepSize;
@@ -439,6 +463,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                 _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
             }
         };
+        // SAFETY: `ip1 = ip0 + 1 < ip3 < ilimit`, same bound as `hash0`.
         let mut hash1 = unsafe {
             let p = src.as_ptr().wrapping_add(ip1);
             match MLS {
@@ -481,10 +506,11 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             // `if rep_safe { … } else { ip2 }` select removes a CMOV from
             // the hottest loop body (this check runs every search step).
             // SAFETY: loop invariant `ip3 < ilimit = iend - 8` gives
-            // `ip2 + 4 < iend - 4 ≤ src.len()`; `ip2.wrapping_sub(
-            // rep_offset1) ≤ ip2` for the in-window cases above, so the
-            // 4-byte read stays in-bounds (identical to the address the
-            // prior `rep_safe` branch already read from).
+            // `ip2 + 4 < iend - 4 ≤ src.len()`. `rep_offset1` is 0, the
+            // incoming rep clamped to `maxRep = curr(start) - windowLow` with
+            // `windowLow >= base_off`, or `ip0 - match0` of an accepted match
+            // (`match0 >= 0`); positions only grow, so `ip2 - rep_offset1 >=
+            // 0` and the 4-byte read stays in `src`.
             let rep_read_pos = ip2.wrapping_sub(rep_offset1 as usize);
             let rep_rval =
                 unsafe { (src.as_ptr().wrapping_add(rep_read_pos) as *const u32).read_unaligned() };
@@ -540,10 +566,13 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             // — upstream uses branch for large windows where the
             // `matchIdx >= prefixStartIndex` test is well-predicted.
             let match0_pos = matchIdx.wrapping_sub(base_off) as usize;
-            let match0_found = if USE_CMOV {
-                ZSTD_match4Found_cmov(src, ip0, match0_pos, matchIdx, prefixStartIndex)
-            } else {
-                ZSTD_match4Found_branch(src, ip0, match0_pos, matchIdx, prefixStartIndex)
+            // SAFETY: `ip0 < ip3 < ilimit = iend - 8`, so `ip0 + 4 <= src.len()`.
+            let match0_found = unsafe {
+                if USE_CMOV {
+                    ZSTD_match4Found_cmov(src, ip0, match0_pos, matchIdx, prefixStartIndex)
+                } else {
+                    ZSTD_match4Found_branch(src, ip0, match0_pos, matchIdx, prefixStartIndex)
+                }
             };
             if ZSTD_fastTraceEnabled(istart, ip0, current0) {
                 eprintln!(
@@ -565,6 +594,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                 );
             }
             if match0_found {
+                // SAFETY: `hash1 < 1 << hlog == hashTable.len()`.
                 unsafe {
                     *hashTable.add(hash1) = base_off.wrapping_add(ip1 as u32);
                 }
@@ -597,6 +627,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             }
 
             // Shift positions for the second hash check.
+            // SAFETY: `hash1 < 1 << hlog == hashTable.len()`.
             matchIdx = unsafe { *hashTable.add(hash1) };
             hash0 = hash1;
             // SAFETY: `ip2 < ilimit = iend - 8` by loop invariant, so
@@ -616,16 +647,20 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             ip2 = ip3;
 
             current0 = base_off.wrapping_add(ip0 as u32);
+            // SAFETY: `hash0 < 1 << hlog == hashTable.len()`.
             unsafe {
                 *hashTable.add(hash0) = current0;
             }
 
             // Second hash check at the shifted ip0.
             let match0_pos2 = matchIdx.wrapping_sub(base_off) as usize;
-            let match0_found2 = if USE_CMOV {
-                ZSTD_match4Found_cmov(src, ip0, match0_pos2, matchIdx, prefixStartIndex)
-            } else {
-                ZSTD_match4Found_branch(src, ip0, match0_pos2, matchIdx, prefixStartIndex)
+            // SAFETY: `ip0 < ip3 < ilimit = iend - 8`, so `ip0 + 4 <= src.len()`.
+            let match0_found2 = unsafe {
+                if USE_CMOV {
+                    ZSTD_match4Found_cmov(src, ip0, match0_pos2, matchIdx, prefixStartIndex)
+                } else {
+                    ZSTD_match4Found_branch(src, ip0, match0_pos2, matchIdx, prefixStartIndex)
+                }
             };
             if ZSTD_fastTraceEnabled(istart, ip0, current0) {
                 eprintln!(
@@ -648,6 +683,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
             }
             if match0_found2 {
                 if step <= 4 {
+                    // SAFETY: `hash1 < 1 << hlog == hashTable.len()`.
                     unsafe {
                         *hashTable.add(hash1) = base_off.wrapping_add(ip1 as u32);
                     }
@@ -682,6 +718,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
 
             // No match: step-advance and loop again. When we reach
             // `ilimit`, exit the outer search entirely (skipping emit).
+            // SAFETY: `hash1 < 1 << hlog == hashTable.len()`.
             matchIdx = unsafe { *hashTable.add(hash1) };
             hash0 = hash1;
             // SAFETY: `ip2 < ilimit = iend - 8` by loop invariant.
@@ -712,6 +749,10 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
         };
 
         // Shared emit tail (mirrors upstream's `_match` label).
+        // SAFETY: `match0 < ip0` for every branch above (rep: `rep_offset1 > 0`;
+        // hash: `match4Found` requires `match_pos < ip0`; the backward extension
+        // moves both down together), so every match-side read trails the
+        // input-side read, which `ZSTD_count_unchecked` bounds by `iend`.
         mLength += unsafe { ZSTD_count_unchecked(src, ip0 + mLength, match0 + mLength, iend) };
         // `&src[anchor..]` (not `..ip0`) gives storeSeq's wildcopy a
         // 16-byte over-read window past the literal end.
@@ -721,9 +762,10 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
         if ip0 <= ilimit {
             // Hash table fill at curr0+2 (for next iter's first hash).
             let curr_plus2_pos = current0.wrapping_sub(base_off).wrapping_add(2) as usize;
-            // SAFETY: upstream reaches this block only when `ip0 <= ilimit`;
-            // `current0 + 2` is the pre-match `ip0 + 2`, which is still
-            // within the same matchable block window.
+            // SAFETY: `current0` is the search position `ip0_s` that found
+            // the match, and the bounded `ip3` is at least 2 past it
+            // (stepSize >= 2), so `ip0_s + 2 < ilimit = iend - 8` and 8
+            // bytes are readable at `curr_plus2_pos`.
             let h = unsafe {
                 let p = src.as_ptr().wrapping_add(curr_plus2_pos);
                 match MLS {
@@ -734,6 +776,7 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                     _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
                 }
             };
+            // SAFETY: `h < 1 << hlog == hashTable.len()`.
             unsafe {
                 *hashTable.add(h) = current0.wrapping_add(2);
             }
@@ -749,12 +792,16 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                     _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hlog, 0) as usize,
                 }
             };
+            // SAFETY: `h < 1 << hlog == hashTable.len()`.
             unsafe {
                 *hashTable.add(h) = base_off.wrapping_add((ip0 - 2) as u32);
             }
             while ip0 <= ilimit && rep_offset2 > 0 {
                 // SAFETY: `ip0 ≤ ilimit = iend - 8`, so `ip0 + 4 ≤ iend
-                // = src.len()`; `ip0 - rep_offset2 ≤ ip0` so same bound.
+                // = src.len()`; `ip0 - rep_offset2 ≤ ip0` so same bound, and
+                // `ip0 - rep_offset2 >= 0` because `rep_offset2` is the
+                // clamped incoming rep or an offset accepted at an earlier
+                // position (see the rep read in the search loop).
                 let cval =
                     unsafe { (src.as_ptr().wrapping_add(ip0) as *const u32).read_unaligned() };
                 let rval = unsafe {
@@ -766,11 +813,13 @@ fn ZSTD_compressBlock_fast_noDict_generic_mls<const MLS: u32, const USE_CMOV: bo
                 if cval != rval {
                     break;
                 }
+                // SAFETY: `ip0 + 4 <= iend` and `ip0 + 4 - rep_offset2 < ip0 + 4`
+                // (`rep_offset2 > 0`), so the match side trails the input side.
                 let rLength = unsafe {
                     ZSTD_count_unchecked(src, ip0 + 4, ip0 + 4 - rep_offset2 as usize, iend)
                 } + 4;
                 std::mem::swap(&mut rep_offset1, &mut rep_offset2);
-                // SAFETY: `ip0 ≤ ilimit < iend = src.len()`.
+                // SAFETY: `ip0 ≤ ilimit = iend - 8`, so 8 bytes are readable.
                 let h = unsafe {
                     let p = src.as_ptr().wrapping_add(ip0);
                     match MLS {
@@ -1016,10 +1065,17 @@ pub fn ZSTD_compressBlock_fast_dictMatchState_generic(
                 }
             }
 
+            // SAFETY: `ip0 < ip1 <= ilimit = iend - 8`, so `ip0 + 4 <=
+            // src.len()`.
             if match_pos + 4 <= src.len()
-                && ZSTD_match4Found_cmov(src, ip0, match_pos, matchIndex, prefixStartIndex)
+                && unsafe {
+                    ZSTD_match4Found_cmov(src, ip0, match_pos, matchIndex, prefixStartIndex)
+                }
             {
                 let offset = curr.wrapping_sub(matchIndex);
+                // SAFETY: a found candidate has `match_pos < ip0`, so
+                // `match_pos + 4 <= ip0 + 4 <= iend` and every match-side
+                // read trails the input-side read.
                 mLength = unsafe { ZSTD_count_unchecked(src, ip0 + 4, match_pos + 4, iend) } + 4;
                 let mut catch_ip = ip0;
                 let mut catch_match = match_pos;
@@ -1156,22 +1212,35 @@ pub fn ZSTD_compressBlock_fast_extDict_generic(
     dictBase: &[u8],
     istart: usize,
 ) -> usize {
-    match ms.cParams.minMatch {
-        5 => ZSTD_compressBlock_fast_extDict_generic_mls::<5>(
-            ms, seqStore, rep, src, dictBase, istart,
-        ),
-        6 => ZSTD_compressBlock_fast_extDict_generic_mls::<6>(
-            ms, seqStore, rep, src, dictBase, istart,
-        ),
-        7 => ZSTD_compressBlock_fast_extDict_generic_mls::<7>(
-            ms, seqStore, rep, src, dictBase, istart,
-        ),
-        _ => ZSTD_compressBlock_fast_extDict_generic_mls::<4>(
-            ms, seqStore, rep, src, dictBase, istart,
-        ),
+    // SAFETY: `ms` is a compressor match state maintained only by the
+    // reset / fill / matcher / overflow-correction code, which keeps the
+    // table-index invariant I1 required by the `_mls` bodies.
+    unsafe {
+        match ms.cParams.minMatch {
+            5 => ZSTD_compressBlock_fast_extDict_generic_mls::<5>(
+                ms, seqStore, rep, src, dictBase, istart,
+            ),
+            6 => ZSTD_compressBlock_fast_extDict_generic_mls::<6>(
+                ms, seqStore, rep, src, dictBase, istart,
+            ),
+            7 => ZSTD_compressBlock_fast_extDict_generic_mls::<7>(
+                ms, seqStore, rep, src, dictBase, istart,
+            ),
+            _ => ZSTD_compressBlock_fast_extDict_generic_mls::<4>(
+                ms, seqStore, rep, src, dictBase, istart,
+            ),
+        }
     }
 }
 
+/// Backward match extension inside one buffer (upstream's inline
+/// `while (ip0 > anchor && match0 > lowMatchPtr && ip0[-1] == match0[-1])`).
+///
+/// # Safety
+///
+/// `*ip <= src.len()` and `*match_pos <= src.len()`. Reads are at
+/// `*ip - 1` and `*match_pos - 1` only while `*ip > anchor` and
+/// `*match_pos > low_match`, so they never go below index 0.
 #[inline(always)]
 unsafe fn ZSTD_countBack_noDict_unchecked(
     src: &[u8],
@@ -1183,6 +1252,9 @@ unsafe fn ZSTD_countBack_noDict_unchecked(
     let base = src.as_ptr();
     let mut count = 0usize;
     while *ip > anchor && *match_pos > low_match {
+        // SAFETY: `0 <= anchor < *ip <= src.len()` and
+        // `0 <= low_match < *match_pos <= src.len()` (contract), and both
+        // only decrease.
         let in_byte = unsafe { *base.add(*ip - 1) };
         let match_byte = unsafe { *base.add(*match_pos - 1) };
         if in_byte != match_byte {
@@ -1195,6 +1267,13 @@ unsafe fn ZSTD_countBack_noDict_unchecked(
     count
 }
 
+/// Backward match extension with the input in `src` and the match in
+/// the ext-dict segment `dict`.
+///
+/// # Safety
+///
+/// `*ip <= src.len()` and `*match_pos <= dict.len()`. Reads stop at
+/// `anchor` / `low_match`, so they never go below index 0.
 #[inline(always)]
 unsafe fn ZSTD_countBack_extDict_unchecked(
     src: &[u8],
@@ -1208,6 +1287,9 @@ unsafe fn ZSTD_countBack_extDict_unchecked(
     let dict_base = dict.as_ptr();
     let mut count = 0usize;
     while *ip > anchor && *match_pos > low_match {
+        // SAFETY: `0 <= anchor < *ip <= src.len()` and
+        // `0 <= low_match < *match_pos <= dict.len()` (contract), and both
+        // only decrease.
         let in_byte = unsafe { *src_base.add(*ip - 1) };
         let match_byte = unsafe { *dict_base.add(*match_pos - 1) };
         if in_byte != match_byte {
@@ -1220,8 +1302,15 @@ unsafe fn ZSTD_countBack_extDict_unchecked(
     count
 }
 
+/// Hash of the `MLS`-byte sequence at `src[pos..]` (upstream
+/// `ZSTD_hashPtr(ip, hlog, mls)` with the 4/8-byte read inlined).
+///
+/// # Safety
+///
+/// `pos + 8 <= src.len()` (`pos + 4` suffices for `MLS == 4`).
 #[inline(always)]
-fn ZSTD_fastHash<const MLS: u32>(src: &[u8], pos: usize, hlog: u32) -> usize {
+unsafe fn ZSTD_fastHash<const MLS: u32>(src: &[u8], pos: usize, hlog: u32) -> usize {
+    // SAFETY: the read is 4 or 8 bytes at `pos`, in range by contract.
     unsafe {
         let p = src.as_ptr().wrapping_add(pos);
         match MLS {
@@ -1234,8 +1323,18 @@ fn ZSTD_fastHash<const MLS: u32>(src: &[u8], pos: usize, hlog: u32) -> usize {
     }
 }
 
+/// # Safety
+///
+/// Table-index invariant (I1, see `docs/UNSAFE_AUDIT_compress.md`): every
+/// index in `ms.hashTable` that is `>= dictStartIndex` names a position with
+/// at least 8 readable bytes before the end of its segment (the extDict
+/// slice `dictBase` or the prefix `src`). The fills and the matchers only
+/// insert positions `<= iend - HASH_READ_SIZE`, a segment that becomes the
+/// extDict keeps its end as `dictLimit`, and `ZSTD_blockView_enter` slices
+/// both segments exactly. The hash-candidate reads are unchecked, as
+/// upstream.
 #[inline(never)]
-fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
+unsafe fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
@@ -1293,6 +1392,19 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
     debug_assert!(dictEnd <= dict.len());
     debug_assert!(dictStart <= dictEnd);
 
+    // Raw table pointer, as in the no-dict loop: `ms` is not touched again
+    // until the function returns, so no reference to the table is created
+    // while it is live. Every `hashTable.add(h)` below uses a hash of
+    // `hlog = ms.cParams.hashLog` bits, and `ZSTD_reset_matchState` keeps
+    // `ms.hashTable.len() == 1 << ms.cParams.hashLog`.
+    // Rust: keep the table bound local to this function. A no-op after
+    // `ZSTD_reset_matchState` (which sizes the table to exactly
+    // `1 << hashLog`); the hashes return values `< 1 << hlog` for
+    // `1 <= hlog <= 32`. Once per block, outside the search loop.
+    assert!((1..=32).contains(&hlog));
+    if ms.hashTable.len() < (1usize << hlog) {
+        ms.hashTable.resize(1usize << hlog, 0);
+    }
     let hashTable = ms.hashTable.as_mut_ptr();
     let mut ip0 = istart;
     'outer: loop {
@@ -1306,8 +1418,10 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
             break;
         }
 
-        let mut hash0 = ZSTD_fastHash::<MLS>(src, ip0, hlog);
-        let mut hash1 = ZSTD_fastHash::<MLS>(src, ip1, hlog);
+        // SAFETY: `ip0 < ip1 < ip3 < ilimit = iend - 8`, so 8 bytes are
+        // readable at both; `hash0 < 1 << hlog == hashTable.len()`.
+        let mut hash0 = unsafe { ZSTD_fastHash::<MLS>(src, ip0, hlog) };
+        let mut hash1 = unsafe { ZSTD_fastHash::<MLS>(src, ip1, hlog) };
         let mut idx = unsafe { *hashTable.add(hash0) };
 
         let (match_local, match_in_dict, mut mLength, offcode, current0_for_fill) = 'search: loop {
@@ -1321,18 +1435,31 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
             };
 
             let current0 = base_off.wrapping_add(ip0 as u32);
+            // SAFETY: `hash0 < 1 << hlog == hashTable.len()`.
             unsafe {
                 *hashTable.add(hash0) = current0;
             }
 
             let rep_candidate = offset_1 > 0 && prefixStartIndex.wrapping_sub(repIndex) >= 4;
+            // SAFETY: `ip2 < ip3 < ilimit = iend - 8`.
             let cval = unsafe { (src.as_ptr().wrapping_add(ip2) as *const u32).read_unaligned() };
             let rval = if rep_candidate {
+                // `offset_1` is either the incoming rep, zeroed above unless
+                // `< curr(istart) - dictStartIndex`, or an offset found at an
+                // earlier position; either way `repIndex >= dictStartIndex`,
+                // so `repLocal >= dictStart >= 0` (dict) or `>= 0` (prefix:
+                // `repIndex >= prefixStartIndex == base_off`).
                 if repInDict {
                     debug_assert!(repLocal + 4 <= dictEnd);
+                    // SAFETY: the overlap check `prefixStartIndex - repIndex
+                    // >= 4` gives `repLocal + 4 <= dictEnd == dict.len()`
+                    // (the block view slices `dict` to `[lowLimit,
+                    // dictLimit)`).
                     unsafe { (dict.as_ptr().wrapping_add(repLocal) as *const u32).read_unaligned() }
                 } else {
                     debug_assert!(repLocal + 4 <= src.len());
+                    // SAFETY: `offset_1 > 0`, so `repLocal < ip2` and
+                    // `repLocal + 4 < ip2 + 4 <= src.len()`.
                     unsafe { (src.as_ptr().wrapping_add(repLocal) as *const u32).read_unaligned() }
                 }
             } else {
@@ -1388,6 +1515,20 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                 } else {
                     idx.wrapping_sub(base_off) as usize
                 };
+                // SAFETY: `idx` comes from the hash table, so the reads rely
+                // on the table invariant: every stored index `i` with
+                // `dictStartIndex <= i` was inserted by a fast-strategy fill
+                // or search at a position with at least 8 readable bytes
+                // before the end of the segment that held it (searches
+                // insert at `<= ilimit = iend - 8`, fills at `<= end - 8`).
+                // An index in `[dictStartIndex, prefixStartIndex)` therefore
+                // has `idxLocal + 8 <= dictEnd == dict.len()` (that segment
+                // ended at `dictLimit`), and one `>= prefixStartIndex` was
+                // inserted at or before the current position, so `idxLocal
+                // <= ip0` and `idxLocal + 4 <= ip0 + 4 <= src.len()`. Older
+                // indices (earlier frames, a previous ext-dict) are below
+                // `lowLimit <= dictStartIndex` and fail the check above.
+                // `ip0 < ilimit` covers the input read.
                 let mval = if idxInDict {
                     debug_assert!(idxLocal + 4 <= dictEnd);
                     unsafe { (dict.as_ptr().wrapping_add(idxLocal) as *const u32).read_unaligned() }
@@ -1422,6 +1563,9 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                     let mut match_local = idxLocal;
                     let lowMatchPtr = if idxInDict { dictStart } else { prefixStart };
                     let mut mLength = 4usize;
+                    // SAFETY: `ip0 <= src.len()`; `match_local = idxLocal`
+                    // is `< dict.len()` (dict) or `<= ip0` (prefix) by the
+                    // table invariant above.
                     mLength += if idxInDict {
                         unsafe {
                             ZSTD_countBack_extDict_unchecked(
@@ -1476,14 +1620,17 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
             };
             let _ = hash0_found;
 
+            // SAFETY: `hash1 < 1 << hlog == hashTable.len()`;
+            // `ip2 < ip3 < ilimit = iend - 8`.
             idx = unsafe { *hashTable.add(hash1) };
             hash0 = hash1;
-            hash1 = ZSTD_fastHash::<MLS>(src, ip2, hlog);
+            hash1 = unsafe { ZSTD_fastHash::<MLS>(src, ip2, hlog) };
             ip0 = ip1;
             ip1 = ip2;
             ip2 = ip3;
 
             let current0 = base_off.wrapping_add(ip0 as u32);
+            // SAFETY: `hash0 < 1 << hlog == hashTable.len()`.
             unsafe {
                 *hashTable.add(hash0) = current0;
             }
@@ -1495,6 +1642,20 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                 } else {
                     idx.wrapping_sub(base_off) as usize
                 };
+                // SAFETY: `idx` comes from the hash table, so the reads rely
+                // on the table invariant: every stored index `i` with
+                // `dictStartIndex <= i` was inserted by a fast-strategy fill
+                // or search at a position with at least 8 readable bytes
+                // before the end of the segment that held it (searches
+                // insert at `<= ilimit = iend - 8`, fills at `<= end - 8`).
+                // An index in `[dictStartIndex, prefixStartIndex)` therefore
+                // has `idxLocal + 8 <= dictEnd == dict.len()` (that segment
+                // ended at `dictLimit`), and one `>= prefixStartIndex` was
+                // inserted at or before the current position, so `idxLocal
+                // <= ip0` and `idxLocal + 4 <= ip0 + 4 <= src.len()`. Older
+                // indices (earlier frames, a previous ext-dict) are below
+                // `lowLimit <= dictStartIndex` and fail the check above.
+                // `ip0 < ilimit` covers the input read.
                 let mval = if idxInDict {
                     debug_assert!(idxLocal + 4 <= dictEnd);
                     unsafe { (dict.as_ptr().wrapping_add(idxLocal) as *const u32).read_unaligned() }
@@ -1529,6 +1690,9 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                     let mut match_local = idxLocal;
                     let lowMatchPtr = if idxInDict { dictStart } else { prefixStart };
                     let mut mLength = 4usize;
+                    // SAFETY: `ip0 <= src.len()`; `match_local = idxLocal`
+                    // is `< dict.len()` (dict) or `<= ip0` (prefix) by the
+                    // table invariant above.
                     mLength += if idxInDict {
                         unsafe {
                             ZSTD_countBack_extDict_unchecked(
@@ -1578,9 +1742,11 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                 );
             }
 
+            // SAFETY: `hash1 < 1 << hlog == hashTable.len()`; `ip2` here
+            // is the old `ip3`, which the loop condition kept `< ilimit`.
             idx = unsafe { *hashTable.add(hash1) };
             hash0 = hash1;
-            hash1 = ZSTD_fastHash::<MLS>(src, ip2, hlog);
+            hash1 = unsafe { ZSTD_fastHash::<MLS>(src, ip2, hlog) };
             ip0 = ip1;
             ip1 = ip2;
             ip2 = ip0 + step;
@@ -1596,6 +1762,12 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
             }
         };
 
+        // SAFETY: `ip0 + mLength <= ip0_search + 4 <= iend` (backward
+        // extension moved `ip0` and `match_local` down by the amount it
+        // added to `mLength`). Dict match: `match_local + mLength` is the
+        // original candidate + 4, `<= dictEnd` (overlap check for reps,
+        // table invariant for hash hits), and the prefix restart
+        // `prefixStart == 0 <= ip0`. Prefix match: `match_local < ip0`.
         mLength += if match_in_dict {
             unsafe {
                 ZSTD_count_2segments_unchecked(
@@ -1634,20 +1806,28 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
         ip0 += mLength;
         anchor = ip0;
         if ip1 < ip0 {
+            // SAFETY: `hash1 < 1 << hlog == hashTable.len()`.
             unsafe {
                 *hashTable.add(hash1) = base_off.wrapping_add(ip1 as u32);
             }
         }
         if ip0 <= ilimit {
-            let h = ZSTD_fastHash::<MLS>(
-                src,
-                (current0_for_fill.wrapping_add(2).wrapping_sub(base_off)) as usize,
-                hlog,
-            );
+            // SAFETY: `current0_for_fill` is a search position `ip0_s` with
+            // `ip0_s + 2 < ilimit` (stepSize >= 2 keeps the bounded `ip3` at
+            // least 2 past every checked `ip0`), so `ip0_s + 2 + 8 <= iend`.
+            // `ip0 >= 4` after a match and `ip0 <= ilimit`, so
+            // `ip0 - 2 + 8 <= iend`. Hashes are `< 1 << hlog`.
+            let h = unsafe {
+                ZSTD_fastHash::<MLS>(
+                    src,
+                    (current0_for_fill.wrapping_add(2).wrapping_sub(base_off)) as usize,
+                    hlog,
+                )
+            };
             unsafe {
                 *hashTable.add(h) = current0_for_fill.wrapping_add(2);
             }
-            let h = ZSTD_fastHash::<MLS>(src, ip0 - 2, hlog);
+            let h = unsafe { ZSTD_fastHash::<MLS>(src, ip0 - 2, hlog) };
             unsafe {
                 *hashTable.add(h) = base_off.wrapping_add((ip0 - 2) as u32);
             }
@@ -1663,6 +1843,8 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                     && ZSTD_index_overlap_check(prefixStartIndex, repIndex2)
                     && if repInDict2 {
                         if repLocal2 + 4 <= dictEnd {
+                            // SAFETY: `repLocal2 + 4 <= dictEnd == dict.len()`
+                            // (checked); `ip0 <= ilimit = iend - 8`.
                             unsafe {
                                 (dict.as_ptr().wrapping_add(repLocal2) as *const u32)
                                     .read_unaligned()
@@ -1673,6 +1855,8 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                             false
                         }
                     } else if repLocal2 + 4 <= src.len() {
+                        // SAFETY: `repLocal2 + 4 <= src.len()` (checked);
+                        // `ip0 <= ilimit = iend - 8`.
                         unsafe {
                             (src.as_ptr().wrapping_add(repLocal2) as *const u32).read_unaligned()
                                 == (src.as_ptr().wrapping_add(ip0) as *const u32).read_unaligned()
@@ -1682,6 +1866,9 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                     }
                 {
                     let repEnd2 = if repInDict2 { dictEnd } else { iend };
+                    // SAFETY: `ip0 + 4 <= iend`. Dict: `repLocal2 + 4 <=
+                    // dictEnd` (checked above) and the prefix restart `0 <=
+                    // ip0`. Prefix: `offset_2 > 0`, so `repLocal2 < ip0`.
                     let repLength2 = if repInDict2 {
                         unsafe {
                             ZSTD_count_2segments_unchecked(
@@ -1705,7 +1892,8 @@ fn ZSTD_compressBlock_fast_extDict_generic_mls<const MLS: u32>(
                         REPCODE_TO_OFFBASE(1),
                         repLength2,
                     );
-                    let h = ZSTD_fastHash::<MLS>(src, ip0, hlog);
+                    // SAFETY: `ip0 <= ilimit = iend - 8`; `h < 1 << hlog`.
+                    let h = unsafe { ZSTD_fastHash::<MLS>(src, ip0, hlog) };
                     unsafe {
                         *hashTable.add(h) = base_off.wrapping_add(ip0 as u32);
                     }
@@ -1756,6 +1944,28 @@ mod tests {
     use crate::compress::match_state::ZSTD_WINDOW_START_INDEX;
     use crate::compress::seq_store::{OFFBASE_IS_OFFSET, OFFBASE_TO_OFFSET};
 
+    /// Round 10: the noDict loop writes the hash table through a raw
+    /// pointer at `hashLog`-bit indices. A match state whose table is
+    /// shorter than `1 << hashLog` (not producible through the public API,
+    /// but reachable from safe crate code) must not be overrun; the matcher
+    /// now sizes the table itself, as the dfast matcher does.
+    #[test]
+    fn r10_nodict_short_hash_table_is_resized_not_overrun() {
+        let mut ms = ZSTD_MatchState_t::new(ZSTD_compressionParameters {
+            windowLog: 17,
+            hashLog: 12,
+            chainLog: 12,
+            minMatch: 5,
+            ..Default::default()
+        });
+        ms.hashTable = vec![0u32; 4];
+        let src: Vec<u8> = (0..2048u32).map(|i| (i * 7 % 61) as u8).collect();
+        let mut seq = SeqStore_t::with_capacity(1024, 131072);
+        let mut rep = [1u32, 4, 8];
+        let _ = ZSTD_compressBlock_fast(&mut ms, &mut seq, &mut rep, &src, &[], 0);
+        assert_eq!(ms.hashTable.len(), 1 << 12);
+    }
+
     #[test]
     fn dictTableLoadMethod_and_tableFillPurpose_discriminants_match_upstream() {
         // Upstream (zstd_compress_internal.h:548-549):
@@ -1787,27 +1997,31 @@ mod tests {
         // The byte pattern has period 128, so positions 0 and 128
         // share the same 4 bytes; positions 0 and 1 do not.
 
+        // SAFETY (all calls): current_pos 128 + 4 <= buf.len() 1024.
         // Below the limit → reject regardless of content.
-        assert!(!ZSTD_match4Found_branch(&buf, 128, 0, 5, 10));
+        assert!(!unsafe { ZSTD_match4Found_branch(&buf, 128, 0, 5, 10) });
 
         // At the limit with matching 4 bytes → accept.
-        assert!(ZSTD_match4Found_branch(&buf, 128, 0, 10, 10));
+        assert!(unsafe { ZSTD_match4Found_branch(&buf, 128, 0, 10, 10) });
 
         // In range but bytes disagree → reject.
-        assert!(!ZSTD_match4Found_branch(&buf, 128, 1, 100, 10));
+        assert!(!unsafe { ZSTD_match4Found_branch(&buf, 128, 1, 100, 10) });
     }
 
     #[test]
     fn match4Found_cmov_matches_branch_variant() {
         let buf: Vec<u8> = (0..128u8).cycle().take(1024).collect();
-        assert_eq!(
-            ZSTD_match4Found_cmov(&buf, 128, 0, 10, 10),
-            ZSTD_match4Found_branch(&buf, 128, 0, 10, 10)
-        );
-        assert_eq!(
-            ZSTD_match4Found_cmov(&buf, 128, 1, 100, 10),
-            ZSTD_match4Found_branch(&buf, 128, 1, 100, 10)
-        );
+        // SAFETY (all calls): current_pos 128 + 4 <= buf.len() 1024.
+        unsafe {
+            assert_eq!(
+                ZSTD_match4Found_cmov(&buf, 128, 0, 10, 10),
+                ZSTD_match4Found_branch(&buf, 128, 0, 10, 10)
+            );
+            assert_eq!(
+                ZSTD_match4Found_cmov(&buf, 128, 1, 100, 10),
+                ZSTD_match4Found_branch(&buf, 128, 1, 100, 10)
+            );
+        }
     }
 
     #[test]

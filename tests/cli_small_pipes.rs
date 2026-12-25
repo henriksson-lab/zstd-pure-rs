@@ -9,6 +9,9 @@
 
 #![cfg(all(feature = "cli", target_os = "linux"))]
 
+#[path = "support/upstream.rs"]
+mod reference;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -37,7 +40,8 @@ fn small_pipe() -> (OwnedFd, OwnedFd) {
     // fresh descriptors owned by nobody else, so wrapping them is sound.
     unsafe {
         assert_eq!(pipe2(fds.as_mut_ptr(), O_CLOEXEC), 0, "pipe2");
-        assert_eq!(fcntl(fds[0], F_SETPIPE_SZ, 4096i32), 4096, "F_SETPIPE_SZ");
+        // Linux rounds a positive request up to at least one system page.
+        assert!(fcntl(fds[0], F_SETPIPE_SZ, 1i32) > 0, "F_SETPIPE_SZ");
         (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
     }
 }
@@ -49,21 +53,11 @@ fn ours() -> PathBuf {
 /// Our binary, plus the upstream one when available (to check that the
 /// harness itself is sound: upstream must pass too).
 fn binaries() -> Vec<PathBuf> {
-    let mut bins = vec![ours()];
-    if let Some(bin) = std::env::var_os("ZSTD_UPSTREAM_BIN") {
-        bins.push(PathBuf::from(bin));
-    } else if let Some(path) = std::env::var_os("PATH") {
-        bins.extend(
-            std::env::split_paths(&path)
-                .map(|dir| dir.join("zstd"))
-                .find(|candidate| candidate.is_file()),
-        );
-    }
-    bins
+    std::iter::once(ours()).chain(reference::upstream()).collect()
 }
 
 /// Runs `bin` the way `tests/cli_parity.rs` does (write all of stdin,
-/// then read stdout) over 4 KB pipes; kills it after a timeout.
+/// then read stdout) over one-page pipes; kills it after a timeout.
 fn run_small_pipes(bin: &Path, label: &str, args: &[&str], stdin: &[u8]) -> (Option<i32>, Vec<u8>) {
     let (in_read, in_write) = small_pipe();
     let (out_read, out_write) = small_pipe();
@@ -105,7 +99,7 @@ fn run_small_pipes(bin: &Path, label: &str, args: &[&str], stdin: &[u8]) -> (Opt
     watchdog.join().unwrap();
     assert!(
         !timed_out.load(Ordering::SeqCst),
-        "{}: {label} {args:?}: CLI deadlocked on 4 KB pipes",
+        "{}: {label} {args:?}: CLI deadlocked on one-page pipes",
         bin.display()
     );
     (status.code(), out)
@@ -158,7 +152,7 @@ fn zstd_frame(payload: &[u8]) -> Vec<u8> {
 #[test]
 fn decompression_over_small_pipes_does_not_deadlock() {
     // Incompressible payloads, so the input itself is ~90 KB (more than
-    // the 4 KB pipes, less than one 128 KB read job).
+    // the one-page pipes, less than one 128 KB read job).
     let gz_payload = noise(40_000, 1);
     let zst_payload = noise(50_000, 2);
     let gz = gzip_stored(&gz_payload);

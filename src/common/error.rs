@@ -191,7 +191,9 @@ pub fn ERR_getErrorName(code: usize) -> &'static str {
 /// label per error code. Strings are byte-for-byte the same as upstream's
 /// messages to preserve compatibility with tooling that scrapes them.
 pub fn ERR_getErrorString(code: ErrorCode) -> &'static str {
-    match code {
+    // Upstream switches on the numeric value; `Unknown(raw)` can carry the
+    // value of a named code.
+    match ErrorCode::from_raw(code.as_i32()) {
         ErrorCode::NoError => "No error detected",
         ErrorCode::Generic => "Error (generic)",
         ErrorCode::PrefixUnknown => "Unknown frame descriptor",

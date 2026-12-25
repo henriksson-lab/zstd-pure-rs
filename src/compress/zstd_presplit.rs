@@ -25,14 +25,19 @@ const KNUTH: u32 = 0x9e3779b9;
 
 /// Port of `hash2`. For `hashLog==8` it returns the byte value; for
 /// `hashLog > 8` it reads 2 bytes, multiplies by Knuth's constant,
-/// and shifts down. Must be called with at least 2 bytes available.
+/// and shifts down.
+///
+/// # Safety
+/// `p` must be valid for reads of 2 bytes (1 byte when `hashLog == 8`).
 #[inline(always)]
 unsafe fn hash2(p: *const u8, hashLog: u32) -> usize {
     debug_assert!(hashLog >= 8);
     if hashLog == 8 {
+        // SAFETY: `p` is readable for 1 byte (contract).
         return unsafe { *p } as usize;
     }
     debug_assert!(hashLog <= HASHLOG_MAX);
+    // SAFETY: `p` is readable for 2 bytes (contract); unaligned read.
     let v = unsafe { core::ptr::read_unaligned(p as *const u16) } as u32;
     ((v.wrapping_mul(KNUTH)) >> (32 - hashLog)) as usize
 }
@@ -68,20 +73,23 @@ fn initStats(fpstats: &mut FPStats) {
 /// Port of `addEvents` (zstd_preSplit.c). Walks `src` at stride
 /// `samplingRate`, hashing each 2-byte window and incrementing the
 /// matching bucket in `fp.events`.
+///
+/// Rust signature note: upstream takes `(const void* src, size_t srcSize)`;
+/// the port takes the slice so the 2-byte reads are bounded by it.
 #[inline(always)]
-unsafe fn addEvents_generic(
-    fp: &mut Fingerprint,
-    src: *const u8,
-    srcSize: usize,
-    samplingRate: usize,
-    hashLog: u32,
-) {
+fn addEvents_generic(fp: &mut Fingerprint, src: &[u8], samplingRate: usize, hashLog: u32) {
     const HASHLENGTH: usize = 2;
+    let srcSize = src.len();
     debug_assert!(srcSize >= HASHLENGTH);
+    if srcSize < HASHLENGTH {
+        // Upstream asserts this away; `limit` below would underflow.
+        return;
+    }
     let limit = srcSize - HASHLENGTH + 1;
     let mut n = 0;
     while n < limit {
-        let h = unsafe { hash2(src.add(n), hashLog) };
+        // SAFETY: `n < limit = srcSize - 1`, so `n + 2 <= src.len()`.
+        let h = unsafe { hash2(src.as_ptr().add(n), hashLog) };
         fp.events[h] += 1;
         n += samplingRate;
     }
@@ -92,36 +100,30 @@ unsafe fn addEvents_generic(
 /// `addEvents_generic` — i.e. a fresh fingerprint of `src` under the
 /// given sampling rate / hash width.
 #[inline(always)]
-unsafe fn recordFingerprint_generic(
-    fp: &mut Fingerprint,
-    src: *const u8,
-    srcSize: usize,
-    samplingRate: usize,
-    hashLog: u32,
-) {
+fn recordFingerprint_generic(fp: &mut Fingerprint, src: &[u8], samplingRate: usize, hashLog: u32) {
     fp.events[..(1usize << hashLog)].fill(0);
     fp.nbEvents = 0;
-    unsafe { addEvents_generic(fp, src, srcSize, samplingRate, hashLog) };
+    addEvents_generic(fp, src, samplingRate, hashLog);
 }
 
 /// Port of `ZSTD_recordFingerprint_1`.
-fn ZSTD_recordFingerprint_1(fp: &mut Fingerprint, src: *const u8, srcSize: usize) {
-    unsafe { recordFingerprint_generic(fp, src, srcSize, 1, 10) }
+fn ZSTD_recordFingerprint_1(fp: &mut Fingerprint, src: &[u8]) {
+    recordFingerprint_generic(fp, src, 1, 10)
 }
 
 /// Port of `ZSTD_recordFingerprint_5`.
-fn ZSTD_recordFingerprint_5(fp: &mut Fingerprint, src: *const u8, srcSize: usize) {
-    unsafe { recordFingerprint_generic(fp, src, srcSize, 5, 10) }
+fn ZSTD_recordFingerprint_5(fp: &mut Fingerprint, src: &[u8]) {
+    recordFingerprint_generic(fp, src, 5, 10)
 }
 
 /// Port of `ZSTD_recordFingerprint_11`.
-fn ZSTD_recordFingerprint_11(fp: &mut Fingerprint, src: *const u8, srcSize: usize) {
-    unsafe { recordFingerprint_generic(fp, src, srcSize, 11, 9) }
+fn ZSTD_recordFingerprint_11(fp: &mut Fingerprint, src: &[u8]) {
+    recordFingerprint_generic(fp, src, 11, 9)
 }
 
 /// Port of `ZSTD_recordFingerprint_43`.
-fn ZSTD_recordFingerprint_43(fp: &mut Fingerprint, src: *const u8, srcSize: usize) {
-    unsafe { recordFingerprint_generic(fp, src, srcSize, 43, 8) }
+fn ZSTD_recordFingerprint_43(fp: &mut Fingerprint, src: &[u8]) {
+    recordFingerprint_generic(fp, src, 43, 8)
 }
 
 /// Port of `ZSTD_abs64`. Absolute value of a signed 64-bit difference,
@@ -196,7 +198,7 @@ fn removeEvents(acc: &mut Fingerprint, slice: &Fingerprint) {
 
 const CHUNKSIZE: usize = 8 << 10;
 
-type RecordEventsF = fn(&mut Fingerprint, *const u8, usize);
+type RecordEventsF = fn(&mut Fingerprint, &[u8]);
 
 /// Port of `ZSTD_splitBlock_byChunks`. `level` selects the sampling
 /// rate / hashLog pair:
@@ -231,18 +233,13 @@ fn ZSTD_splitBlock_byChunks(block: &[u8], level: i32) -> usize {
         },
     };
     let mut penalty = THRESHOLD_PENALTY;
-    let block_ptr = block.as_ptr();
 
     initStats(&mut fpstats);
-    record_f(&mut fpstats.pastEvents, block_ptr, CHUNKSIZE);
+    record_f(&mut fpstats.pastEvents, &block[..CHUNKSIZE]);
 
     let mut pos = CHUNKSIZE;
     while pos <= FULL_BLOCK - CHUNKSIZE {
-        record_f(
-            &mut fpstats.newEvents,
-            unsafe { block_ptr.add(pos) },
-            CHUNKSIZE,
-        );
+        record_f(&mut fpstats.newEvents, &block[pos..pos + CHUNKSIZE]);
         if compareFingerprints(&fpstats.pastEvents, &fpstats.newEvents, penalty, hashLog) {
             return pos;
         }
@@ -365,6 +362,16 @@ mod tests {
         );
     }
 
+    // Round 10 unsafe audit: the chunked fingerprint walk used to read
+    // through a raw pointer past a short block in release builds. Every
+    // chunk is now a bounds-checked sub-slice, so it panics instead.
+    #[test]
+    #[should_panic]
+    fn r10_unsafe_splitBlock_byChunks_short_block_panics_not_overreads() {
+        let block = vec![0u8; 3 * CHUNKSIZE];
+        let _ = ZSTD_splitBlock(&block, 4);
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic]
@@ -380,6 +387,7 @@ mod tests {
         // path that the presplit accuracy relies on.
         for b in 0u8..=255 {
             let buf = [b, 0u8];
+            // SAFETY: `buf` holds 2 bytes.
             assert_eq!(unsafe { hash2(buf.as_ptr(), 8) }, b as usize);
         }
     }
@@ -388,6 +396,7 @@ mod tests {
     fn hash2_stable_across_invocations_for_same_input() {
         // Deterministic: same 2-byte input + same hashLog → same hash.
         let buf = [0xAB, 0xCD];
+        // SAFETY (all hash2 calls here): `buf` holds 2 bytes.
         let h1 = unsafe { hash2(buf.as_ptr(), 10) };
         let h2 = unsafe { hash2(buf.as_ptr(), 10) };
         assert_eq!(h1, h2);
@@ -408,7 +417,7 @@ mod tests {
             nbEvents: 0,
         };
         let src = [7; CHUNKSIZE];
-        unsafe { addEvents_generic(&mut fp, src.as_ptr(), src.len(), 43, 8) };
+        addEvents_generic(&mut fp, &src, 43, 8);
         assert_eq!(fp.nbEvents, (CHUNKSIZE - 1) / 43);
         assert_eq!(fp.events[7] as usize, (CHUNKSIZE - 1).div_ceil(43));
     }

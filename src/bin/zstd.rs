@@ -14,20 +14,46 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 
+// Rust-only: messages to stderr never panic. std's `eprint!` panics when
+// the write fails (stderr closed, a full disk, a pipe whose reader left),
+// which stopped a batch midway with exit code 101; upstream ignores the
+// `fprintf` result. These shadow the std macros for this file.
+macro_rules! eprint {
+    ($($arg:tt)*) => {{
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!($($arg)*));
+    }};
+}
+macro_rules! eprintln {
+    () => {{
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\n");
+    }};
+    ($($arg:tt)*) => {{
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_fmt(&mut stderr, format_args!($($arg)*));
+        let _ = std::io::Write::write_all(&mut stderr, b"\n");
+    }};
+}
+
 use zstd_pure_rs::common::error::{ERR_getErrorName, ERR_isError};
 use zstd_pure_rs::prelude::{
     ErrorCode, ZSTD_CCtx_loadDictionary_byReference, ZSTD_CCtx_setParameter,
     ZSTD_CCtx_setPledgedSrcSize, ZSTD_CStreamInSize, ZSTD_CStreamOutSize, ZSTD_DCtx_loadDictionary_byReference,
     ZSTD_DCtx_reset, ZSTD_DCtx_setFormat, ZSTD_DCtx_setMaxWindowSize, ZSTD_DCtx_setParameter,
     ZSTD_DResetDirective, ZSTD_DStreamInSize, ZSTD_DStreamOutSize, ZSTD_EndDirective,
-    ZSTD_FrameHeader, ZSTD_cParameter, ZSTD_compressStream2, ZSTD_createCCtx, ZSTD_createDCtx,
+    ZSTD_FrameHeader, ZSTD_ParamSwitch_e, ZSTD_cParameter, ZSTD_compressStream2, ZSTD_createCCtx, ZSTD_createDCtx,
     ZSTD_dParameter, ZSTD_decompressStream, ZSTD_forceIgnoreChecksum_e, ZSTD_format_e,
     ZSTD_getErrorCode, ZSTD_getFrameHeader, ZSTD_isFrame, ZSTD_maxCLevel, ZSTD_minCLevel,
     ZSTD_FRAMEHEADERSIZE_MAX, ZSTD_WINDOWLOG_MAX_32, ZSTD_WINDOWLOG_MAX_64,
 };
 
-const UPSTREAM_ZSTD_VERSION: &str = "1.6.0";
-const UPSTREAM_ZSTD_VERSION_BANNER: &str = "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***";
+fn upstream_version_banner() -> String {
+    format!(
+        "*** Zstandard CLI ({}-bit) v{}, by Yann Collet ***",
+        usize::BITS,
+        zstd_pure_rs::ZSTD_VERSION_STRING
+    )
+}
+
 /// glibc ignores upstream's `setvbuf(f, NULL, _IOFBF, 1 MB)` size and keeps a
 /// block-sized buffer, so write errors surface on the write that hits them.
 const FILE_OUTPUT_BUFFER_SIZE: usize = 4096;
@@ -123,7 +149,7 @@ struct Cli {
     level: Option<i32>,
 
     /// Internal normalized `--fast[=#]` level.
-    #[arg(long = "__zstd_pure_internal_fast", hide = true)]
+    #[arg(long = "__zstd_pure_internal_fast", overrides_with = "level", hide = true)]
     fast_level: Option<u32>,
 
     /// Enable levels beyond 19, up to 22; requires more memory.
@@ -190,6 +216,14 @@ struct Cli {
     #[arg(long = "no-progress", hide = true)]
     no_progress: bool,
 
+    /// Enable the row match finder for supported compression strategies.
+    #[arg(long, overrides_with = "no_row_match_finder", hide_short_help = true)]
+    row_match_finder: bool,
+
+    /// Disable the row match finder.
+    #[arg(long, hide_short_help = true)]
+    no_row_match_finder: bool,
+
     #[arg(long = "rsyncable", hide = true)]
     rsyncable: bool,
 
@@ -199,13 +233,18 @@ struct Cli {
     #[arg(long = "format", require_equals = true, hide = true)]
     format: Option<String>,
 
-    /// Spawn worker threads for compression. `-T0` selects the upstream-style automatic default.
-    #[arg(short = 'T', long = "threads", value_name = "THREADS", hide = true)]
+    /// Set the number of compression workers. Use -T0 to select the core count.
+    #[arg(short = 'T', long = "threads", value_name = "THREADS", hide_short_help = true)]
     threads: Option<String>,
 
     /// Disable worker threads and run compression in the caller thread.
-    #[arg(long = "single-thread", hide = true)]
+    #[arg(long = "single-thread", hide_short_help = true)]
     single_thread: bool,
+
+    /// Select physical (default) or logical cores for -T0.
+    /// Outside Linux both modes use the available parallelism.
+    #[arg(long = "auto-threads", require_equals = true, value_name = "physical|logical", hide_short_help = true)]
+    auto_threads: Option<String>,
 
     /// Multithreaded job size. Hidden to match upstream's advanced option surface.
     #[arg(long = "jobsize", value_name = "SIZE", hide = true)]
@@ -450,6 +489,27 @@ where
         if let Some(s) = arg.to_str() {
             if s == "--" {
                 options_done = true;
+            } else if let Some(rest) = s.strip_prefix("--auto-threads") {
+                // `longCommandWArg` + `NEXT_FIELD`: the value follows `=`,
+                // or is the next argument (the rest of this one is ignored).
+                let value = match rest.strip_prefix('=') {
+                    Some(value) => OsString::from(value),
+                    None => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| "error: missing command argument ".to_string())?;
+                        if value.to_str().is_some_and(|value| value.starts_with('-')) {
+                            return Err(
+                                "error: command cannot be separated from its argument by another command ".into(),
+                            );
+                        }
+                        value
+                    }
+                };
+                let mut normalized_arg = OsString::from("--auto-threads=");
+                normalized_arg.push(value);
+                normalized.push(normalized_arg);
+                continue;
             } else if (s.len() > 2 || matches!(s, "-T" | "-B" | "-M"))
                 && s.starts_with('-')
                 && !s.starts_with("--")
@@ -639,27 +699,37 @@ fn upstream_terminal_directive(args: &[OsString]) -> Option<(TerminalDirective, 
     None
 }
 
-fn print_upstream_help(directive: TerminalDirective) -> Result<(), String> {
-    match directive {
-        TerminalDirective::ShortHelp => Cli::command().print_help().map_err(|e| e.to_string())?,
-        TerminalDirective::LongHelp => Cli::command()
-            .print_long_help()
-            .map_err(|e| e.to_string())?,
-        TerminalDirective::Version => unreachable!("version has a separate printer"),
+/// Upstream's `DISPLAYOUT` (`fprintf(stdout, ...)`) for the help and
+/// version texts: a failed write is ignored (exit code 0 on `/dev/full`
+/// or a closed stdout), except that a reader gone from a pipe ends the
+/// process by SIGPIPE. `println!` would panic instead (audit round 10).
+fn display_out(text: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(err) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        exit_on_broken_pipe(&err);
     }
-    println!();
-    Ok(())
+}
+
+fn print_upstream_help(directive: TerminalDirective) {
+    let help = match directive {
+        TerminalDirective::ShortHelp => Cli::command().render_help(),
+        TerminalDirective::LongHelp => Cli::command().render_long_help(),
+        TerminalDirective::Version => unreachable!("version has a separate printer"),
+    };
+    display_out(&format!("{help}\n"));
 }
 
 fn print_upstream_version(display_level: i32) {
     if display_level < 2 {
-        println!("{UPSTREAM_ZSTD_VERSION}");
-    } else {
-        println!("{UPSTREAM_ZSTD_VERSION_BANNER}");
-        if display_level >= 3 {
-            println!("*** supports: zstd, gzip, lz4, lzma, xz ");
-        }
+        display_out(&format!("{}\n", zstd_pure_rs::ZSTD_VERSION_STRING));
+        return;
     }
+    let mut banner = upstream_version_banner();
+    banner.push('\n');
+    if display_level >= 3 {
+        banner.push_str("*** supports: zstd, gzip, lz4, lzma, xz \n");
+    }
+    display_out(&banner);
 }
 
 fn validate_args_before_version_exit(
@@ -1085,17 +1155,20 @@ fn compression_extension(format: &str) -> &'static str {
 fn infer_output_path(input: &Path, decompress: bool, format: &str) -> Option<PathBuf> {
     if decompress {
         // Strip recognized decompression suffixes, including tar shorthands.
-        let s = input.to_string_lossy();
+        // The suffixes are ASCII, so they are stripped from the raw name:
+        // a name that is not valid UTF-8 keeps its bytes.
+        let s = input.as_os_str();
         for ext in [".tzst", ".tgz", ".txz", ".tlz4"] {
-            if let Some(stripped) = s.strip_suffix(ext) {
+            if let Some(mut stripped) = os_str_strip_suffix(s, ext) {
                 if stripped.is_empty() {
                     return None;
                 }
-                return Some(PathBuf::from(format!("{stripped}.tar")));
+                stripped.push(".tar");
+                return Some(PathBuf::from(stripped));
             }
         }
         for ext in [".zst", ".zstd", ".gz", ".xz", ".lzma", ".lz4"] {
-            if let Some(stripped) = s.strip_suffix(ext) {
+            if let Some(stripped) = os_str_strip_suffix(s, ext) {
                 if stripped.is_empty() {
                     return None;
                 }
@@ -1104,11 +1177,30 @@ fn infer_output_path(input: &Path, decompress: bool, format: &str) -> Option<Pat
         }
         None
     } else {
-        Some(PathBuf::from(format!(
-            "{}{}",
-            input.display(),
-            compression_extension(format)
-        )))
+        Some(path_with_suffix(input, compression_extension(format)))
+    }
+}
+
+/// `name` followed by `suffix`, keeping the bytes of a name that is not
+/// valid UTF-8 (upstream concatenates C strings).
+fn path_with_suffix(name: &Path, suffix: &str) -> PathBuf {
+    let mut s = name.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// `s` without the ASCII `suffix`, or `None` if it doesn't end with it.
+fn os_str_strip_suffix(s: &std::ffi::OsStr, suffix: &str) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let stripped = s.as_bytes().strip_suffix(suffix.as_bytes())?;
+        Some(std::ffi::OsStr::from_bytes(stripped).to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        let stripped = s.to_str()?.strip_suffix(suffix)?;
+        Some(stripped.into())
     }
 }
 
@@ -1191,11 +1283,99 @@ fn transfer_source_stat(file: &File, source: &fs::Metadata) {
         let _ = file.set_times(times);
     }
 }
+/// `ZSTDCLI_NBTHREADS_DEFAULT`: `MAX(1, MIN(4, UTIL_countLogicalCores() / 4))`.
 fn upstream_default_nb_workers() -> u32 {
-    let cores = std::thread::available_parallelism()
-        .map(|cores| cores.get())
-        .unwrap_or(1);
-    ((cores / 4).clamp(1, 4)) as u32
+    (util_count_logical_cores() / 4).clamp(1, 4)
+}
+
+/// `sysconf(_SC_NPROCESSORS_ONLN)`, which glibc and musl read from
+/// `/sys/devices/system/cpu/online` (a list of ranges such as `0-3,8`).
+/// Falls back on the standard library's count (`-1` upstream becomes 1).
+fn sysconf_nprocessors_onln() -> u32 {
+    #[cfg(target_os = "linux")]
+    if let Ok(list) = fs::read_to_string("/sys/devices/system/cpu/online") {
+        let mut count = 0u32;
+        let mut valid = true;
+        for range in list.trim().split(',').filter(|range| !range.is_empty()) {
+            let (lo, hi) = range.split_once('-').unwrap_or((range, range));
+            match (lo.parse::<u32>(), hi.parse::<u32>()) {
+                (Ok(lo), Ok(hi)) if lo <= hi => count = count.saturating_add(hi - lo + 1),
+                _ => valid = false,
+            }
+        }
+        if valid && count > 0 {
+            return count;
+        }
+    }
+    std::thread::available_parallelism().map_or(1, |cores| cores.get() as u32)
+}
+
+/// `UTIL_countCores` (util.c, Linux): the online processors, divided by
+/// the hyperthreading ratio `siblings / cpu cores` from `/proc/cpuinfo`
+/// for the physical count. Like upstream, the first count is kept for the
+/// rest of the process, whichever kind was asked.
+fn util_count_cores(logical: bool) -> u32 {
+    static NUM_CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *NUM_CORES.get_or_init(|| {
+        let num_cores = sysconf_nprocessors_onln();
+        if !cfg!(target_os = "linux") {
+            return num_cores;
+        }
+        let Ok(cpuinfo) = fs::read("/proc/cpuinfo") else {
+            return num_cores;
+        };
+        // `atoi(sep + 1)` of the last "siblings" / "cpu cores" lines.
+        let atoi = |text: &[u8]| -> Option<i32> {
+            let sep = text.iter().position(|&b| b == b':')?;
+            let rest = &text[sep + 1..];
+            let rest = &rest[rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..];
+            let (negative, rest) = match rest.first() {
+                Some(b'-') => (true, &rest[1..]),
+                Some(b'+') => (false, &rest[1..]),
+                _ => (false, rest),
+            };
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            let value = std::str::from_utf8(&rest[..digits]).ok()?.parse::<i64>().unwrap_or(0);
+            Some(if negative { -value } else { value } as i32)
+        };
+        let (mut siblings, mut cpu_cores) = (0i32, 0i32);
+        // fgets with an 80-byte buffer: a longer line continues as the
+        // next "line".
+        for line in cpuinfo.split_inclusive(|&b| b == b'\n') {
+            for chunk in line.chunks(79) {
+                if chunk.starts_with(b"siblings") {
+                    match atoi(chunk) {
+                        Some(value) => siblings = value,
+                        None => return num_cores, // formatting was broken?
+                    }
+                }
+                if chunk.starts_with(b"cpu cores") {
+                    match atoi(chunk) {
+                        Some(value) => cpu_cores = value,
+                        None => return num_cores,
+                    }
+                }
+            }
+        }
+        let mut ratio = 1i32;
+        if siblings != 0 && cpu_cores != 0 && siblings > cpu_cores {
+            ratio = siblings / cpu_cores;
+        }
+        if ratio != 0 && num_cores as i64 > ratio as i64 && !logical {
+            return num_cores / ratio as u32;
+        }
+        num_cores
+    })
+}
+
+/// `UTIL_countPhysicalCores`.
+fn util_count_physical_cores() -> u32 {
+    util_count_cores(false)
+}
+
+/// `UTIL_countLogicalCores`.
+fn util_count_logical_cores() -> u32 {
+    util_count_cores(true)
 }
 
 /// `readSizeTFromCharChecked` + `readSizeTFromChar`'s overflow error.
@@ -1249,15 +1429,26 @@ fn parse_job_size_value(value: &str) -> Result<usize, String> {
 /// zstdcli.c's `NBWORKERS_UNSET`.
 const NBWORKERS_UNSET: u32 = u32::MAX;
 
-/// `-T#`, `--threads=#` and `--single-thread`, replayed in command-line
-/// order as upstream parses them (arguments already normalized, `-T#` into
-/// `--threads=#`): the last `nbWorkers` set (`None`: not set), whether
+/// What `threads_directives` collects.
+struct ThreadsDirectives {
+    nb_workers: Option<u32>,
+    single_thread: bool,
+    set_threads_non1: bool,
+    /// `--auto-threads=logical` (`defaultLogicalCores`).
+    default_logical_cores: bool,
+}
+
+/// `-T#`, `--threads=#`, `--single-thread` and `--auto-threads`, replayed
+/// in command-line order as upstream parses them (arguments already
+/// normalized, `-T#` into `--threads=#`, `--auto-threads X` into
+/// `--auto-threads=X`): the last `nbWorkers` set (`None`: not set), whether
 /// `--single-thread` appeared (`singleThread`, which only stops `-T0` from
-/// counting cores) and `setThreads_non1`.
-fn threads_directives(args: &[OsString]) -> Result<(Option<u32>, bool, bool), String> {
+/// counting cores), `setThreads_non1` and `defaultLogicalCores`.
+fn threads_directives(args: &[OsString]) -> Result<ThreadsDirectives, String> {
     let mut nb_workers = None;
     let mut single_thread = false;
     let mut set_threads_non1 = false;
+    let mut default_logical_cores = false;
     let mut i = 1usize;
     while i < args.len() {
         let Some(arg) = args[i].to_str() else {
@@ -1270,6 +1461,11 @@ fn threads_directives(args: &[OsString]) -> Result<(Option<u32>, bool, bool), St
         let value = if arg == "--single-thread" {
             nb_workers = Some(0);
             single_thread = true;
+            None
+        } else if let Some(mode) = arg.strip_prefix("--auto-threads=") {
+            if mode == "logical" {
+                default_logical_cores = true;
+            }
             None
         } else if let Some(value) = arg.strip_prefix("--threads=") {
             Some(value)
@@ -1289,7 +1485,7 @@ fn threads_directives(args: &[OsString]) -> Result<(Option<u32>, bool, bool), St
         }
         i += 1;
     }
-    Ok((nb_workers, single_thread, set_threads_non1))
+    Ok(ThreadsDirectives { nb_workers, single_thread, set_threads_non1, default_logical_cores })
 }
 fn path_is_stdout_mark(path: &Path) -> bool {
     path == Path::new("-")
@@ -1580,6 +1776,101 @@ fn util_rename_in_dir(dir: &ParentDir, from: &Path, to: &Path) -> io::Result<()>
         return Ok(rustix::fs::renameat(fd, from, fd, to)?);
     }
     let _ = dir;
+    fs::rename(from, to)
+}
+
+/// Rust-only: whether stdin is a regular file (not a pipe or terminal).
+fn stdin_is_regular_file() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        rustix::fs::fstat(io::stdin().as_fd())
+            .is_ok_and(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Rust-only: whether `path` names the file open as stdin (same device
+/// and inode).
+fn is_same_file_as_stdin(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        is_same_file_as_fd(path, io::stdin().as_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Rust-only: whether `path` names the file open as stdout.
+fn is_same_file_as_stdout(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        is_same_file_as_fd(path, io::stdout().as_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn is_same_file_as_fd(path: &Path, fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    #![allow(clippy::unnecessary_cast)] // `st_dev` / `st_ino` types vary by platform
+    use std::os::unix::fs::MetadataExt;
+    let Ok(stat) = rustix::fs::fstat(fd) else {
+        return false;
+    };
+    fs::metadata(path).is_ok_and(|meta| meta.dev() == stat.st_dev as u64 && meta.ino() == stat.st_ino as u64)
+}
+
+/// Rust-only: `util_rename_in_dir` that fails with `AlreadyExists` instead
+/// of replacing an existing destination.
+fn util_rename_noreplace_in_dir(dir: &ParentDir, from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(fd) = dir.fd() {
+        let from = util_base_name(from).0;
+        let to = util_base_name(to).0;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        match rustix::fs::renameat_with(fd, from, fd, to, rustix::fs::RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(err) if err == rustix::io::Errno::INVAL || err == rustix::io::Errno::NOSYS => {}
+            Err(err) => return Err(err.into()),
+        }
+        // Without an atomic no-replace rename: link (fails if the name
+        // exists), then remove the temporary name.
+        return match rustix::fs::linkat(fd, from, fd, to, rustix::fs::AtFlags::empty()) {
+            Ok(()) => {
+                let _ = rustix::fs::unlinkat(fd, from, rustix::fs::AtFlags::empty());
+                Ok(())
+            }
+            // A filesystem without hard links (FAT reports EPERM): a plain
+            // rename, unless the name exists by now.
+            Err(err)
+                if err == rustix::io::Errno::PERM
+                    || err == rustix::io::Errno::OPNOTSUPP
+                    || err == rustix::io::Errno::NOSYS =>
+            {
+                if rustix::fs::statat(fd, to, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                Ok(rustix::fs::renameat(fd, from, fd, to)?)
+            }
+            Err(err) => Err(err.into()),
+        };
+    }
+    let _ = dir;
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
     fs::rename(from, to)
 }
 
@@ -1892,6 +2183,27 @@ impl FrameWalker {
 /// too), so neither side is held in memory. Returns the bytes read and
 /// written, or the tool's failure message; a failure to read the input or
 /// write the output is a `Fatal` (already printed).
+/// Rust-only: `command` in the absolute directories of `PATH`.
+fn find_in_absolute_path(command: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(command))
+        .find(|candidate| {
+            fs::metadata(candidate).is_ok_and(|meta| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    meta.is_file()
+                }
+            })
+        })
+}
+
 fn run_filter(
     command: &str,
     args: &[&str],
@@ -1900,7 +2212,16 @@ fn run_filter(
     format: &str,
     mut walker: Option<FrameWalker>,
 ) -> Result<Result<(u64, u64), String>, Fatal> {
-    let mut child = match ProcessCommand::new(command)
+    // Rust-only: the input's format alone selects the tool, so it is looked
+    // up in absolute `PATH` entries only (an empty or relative entry would
+    // run a program from the current directory), and its environment
+    // options are cleared (upstream links the codecs and runs nothing).
+    let Some(program) = find_in_absolute_path(command) else {
+        return Ok(Err(format!("{format} support is unavailable: {command} not found")));
+    };
+    let mut child = match ProcessCommand::new(program)
+        .env_remove("XZ_OPT")
+        .env_remove("XZ_DEFAULTS")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2359,6 +2680,7 @@ struct Prefs {
     mem_limit: u32,
     level: i32,
     ldm: bool,
+    row_match_finder: ZSTD_ParamSwitch_e,
     adv: AdvParams,
     nb_workers: i32,
     job_size: i32,
@@ -2507,10 +2829,133 @@ struct OutFile {
     in_place: bool,
     dir: ParentDir,
     created: Option<PathStat>,
+    /// Rust-only: the destination did not exist when it was checked, so the
+    /// temporary output must not replace a file created there since
+    /// (upstream creates the destination itself with O_EXCL up front).
+    no_replace: bool,
+}
+
+/// Upstream `addHandler` / `INThandler` / `clearHandler`: on Ctrl-C, the
+/// output file being written is removed, a newline printed and the process
+/// exits with code 2. Rust-only: a hidden temporary output is also removed
+/// on SIGTERM and SIGHUP (then the signal ends the process as before),
+/// since it would otherwise stay behind unseen.
+#[cfg(unix)]
+mod artefact {
+    use std::ffi::{c_char, c_int, c_void, CString, OsStr};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+
+    const SIGHUP: c_int = 1;
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+    const SIG_DFL: usize = 0;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const AT_FDCWD: c_int = -100;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const AT_FDCWD: c_int = -2;
+
+    extern "C" {
+        fn signal(signum: c_int, handler: usize) -> usize;
+        fn raise(sig: c_int) -> c_int;
+        fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn _exit(status: c_int) -> !;
+    }
+
+    /// The name to remove (owned `CString`, or null) and its directory.
+    /// Whoever swaps the pointer out owns it: the handler never frees it,
+    /// it ends the process.
+    static NAME: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+    static DIR: AtomicI32 = AtomicI32::new(AT_FDCWD);
+    static ALSO_TERM: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handler(sig: c_int) {
+        let name = NAME.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        // SAFETY: async-signal-safe libc calls; `name` is a valid C string
+        // nobody else frees (see `NAME`).
+        unsafe {
+            if !name.is_null() {
+                unlinkat(DIR.load(Ordering::SeqCst), name, 0);
+            }
+            if sig == SIGINT {
+                write(2, b"\n".as_ptr().cast(), 1);
+                _exit(2);
+            }
+            signal(sig, SIG_DFL);
+            raise(sig);
+        }
+    }
+
+    /// `addHandler`: remove `name` (relative to `dir`, or the working
+    /// directory) on Ctrl-C; `temporary` adds SIGTERM and SIGHUP.
+    pub(super) fn set(dir: Option<&std::os::fd::OwnedFd>, name: &OsStr, temporary: bool) {
+        clear();
+        let Ok(name) = CString::new(name.as_bytes()) else {
+            return;
+        };
+        DIR.store(dir.map_or(AT_FDCWD, |fd| fd.as_raw_fd()), Ordering::SeqCst);
+        NAME.store(name.into_raw(), Ordering::SeqCst);
+        ALSO_TERM.store(temporary, Ordering::SeqCst);
+        // SAFETY: installs a handler that only makes async-signal-safe calls.
+        unsafe {
+            signal(SIGINT, handler as extern "C" fn(c_int) as usize);
+            if temporary {
+                signal(SIGTERM, handler as extern "C" fn(c_int) as usize);
+                signal(SIGHUP, handler as extern "C" fn(c_int) as usize);
+            }
+        }
+    }
+
+    /// `clearHandler` (idempotent).
+    pub(super) fn clear() {
+        let name = NAME.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        if name.is_null() {
+            return;
+        }
+        // SAFETY: resets dispositions to the default (no handler).
+        unsafe {
+            signal(SIGINT, SIG_DFL);
+            if ALSO_TERM.load(Ordering::SeqCst) {
+                signal(SIGTERM, SIG_DFL);
+                signal(SIGHUP, SIG_DFL);
+            }
+        }
+        // SAFETY: `name` came from `CString::into_raw` in `set`, and was
+        // swapped out here, so this is its only owner.
+        drop(unsafe { CString::from_raw(name) });
+    }
+}
+
+#[cfg(not(unix))]
+mod artefact {
+    pub(super) fn clear() {}
+}
+
+impl OutFile {
+    /// Registers the file just created for removal on Ctrl-C.
+    fn add_handler(&self) {
+        #[cfg(unix)]
+        {
+            let (path, temporary) = match &self.tmp_path {
+                Some(tmp) => (tmp, true),
+                None if self.in_place => (&self.final_path, false),
+                None => return,
+            };
+            if self.created.is_none() {
+                return;
+            }
+            let dir = self.dir.fd();
+            let name = if dir.is_some() { util_base_name(path).0 } else { path.as_os_str() };
+            artefact::set(dir, name, temporary);
+        }
+    }
 }
 
 impl Drop for OutFile {
     fn drop(&mut self) {
+        artefact::clear();
         if !self.committed {
             let Some(created) = &self.created else {
                 return;
@@ -2606,6 +3051,9 @@ impl OutFile {
     fn close(mut self, keep: bool) -> Result<bool, Fatal> {
         if keep {
             self.sparse_end()?;
+            if self.tmp_path.is_none() {
+                artefact::clear();
+            }
         }
         if let Err(err) = self.writer.flush() {
             exit_on_broken_pipe(&err);
@@ -2627,8 +3075,18 @@ impl OutFile {
             transfer_source_stat(self.writer.get_ref(), source);
         }
         if let Some(tmp) = &self.tmp_path {
-            if let Err(err) = util_rename_in_dir(&self.dir, tmp, &self.final_path) {
-                displaylevel!(1, "zstd: {}: {} \n", self.display, strerror(&err));
+            artefact::clear();
+            let renamed = if self.no_replace {
+                util_rename_noreplace_in_dir(&self.dir, tmp, &self.final_path)
+            } else {
+                util_rename_in_dir(&self.dir, tmp, &self.final_path)
+            };
+            if let Err(err) = renamed {
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    displaylevel!(1, "zstd: {} already exists; not overwritten  \n", self.display);
+                } else {
+                    displaylevel!(1, "zstd: {}: {} \n", self.display, strerror(&err));
+                }
                 return Ok(false);
             }
         }
@@ -2821,7 +3279,21 @@ fn open_dst_file(
     // A dangling symbolic link counts as an existing file: writing
     // through it would create its target.
     let dst_is_dangling_link = !dst_exists && util_is_link_in_dir(&dir, path);
-    if (dst_stat.as_ref().is_some_and(|meta| meta.is_file()) || dst_is_dangling_link)
+    // Rust-only: a link to a device or pipe also needs confirmation, as an
+    // existing file does (upstream writes through it silently, and `--rm`
+    // then deletes the source although the output went to, say, /dev/null
+    // or an attacker's pipe in a shared directory).
+    // Only with `--rm`: writing through such a link otherwise is wanted;
+    // and not for a link to the process's own stdout (`-o /dev/stdout`).
+    let dst_is_link_to_special = prefs.remove_src
+        && dst_stat
+            .as_ref()
+            .is_some_and(|meta| !meta.is_file() && meta.kind != FileKind::Directory)
+        && util_is_link_in_dir(&dir, path)
+        && !is_same_file_as_stdout(path);
+    if (dst_stat.as_ref().is_some_and(|meta| meta.is_file())
+        || dst_is_dangling_link
+        || dst_is_link_to_special)
         && !prefs.overwrite
     {
         if g_dl() <= 1 {
@@ -2875,6 +3347,7 @@ fn open_dst_file(
                     in_place: false,
                     dir,
                     created: None,
+                    no_replace: false,
                 })))),
                 Err(err) => {
                     displaylevel!(1, "zstd: {display}: {}\n", strerror(&err));
@@ -2885,11 +3358,10 @@ fn open_dst_file(
         _ => {}
     }
 
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "out".into());
-    let tmp_path = path.with_file_name(format!(".{file_name}.zstd-tmp.{}", std::process::id()));
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(path.file_name().unwrap_or(std::ffi::OsStr::new("out")));
+    tmp_name.push(format!(".zstd-tmp.{}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
     // Upstream's TEMPORARY_FILE_PERMISSIONS until the source's are set.
     let perms = if source.is_some() { Some(0o600) } else { None };
     let (file, tmp_path) = match util_open_in_dir(&dir, &tmp_path, OpenMode::CreateNew(perms)) {
@@ -2897,11 +3369,19 @@ fn open_dst_file(
         Err(err) => {
             // No sibling can be created (a directory without write
             // permission, or a name with no room for the temporary
-            // suffix). Open the destination itself as upstream does:
-            // O_WRONLY|O_TRUNC for an existing regular file (it could not
-            // be removed), O_WRONLY|O_CREAT|O_EXCL with `mode` otherwise.
+            // suffix). Open the destination itself as upstream does: an
+            // existing regular file or link is removed first and the
+            // destination created with O_WRONLY|O_CREAT|O_EXCL and `mode`,
+            // so output doesn't go to the target of a link. Only a file
+            // that could not be removed is opened O_WRONLY|O_TRUNC.
+            let is_link = util_is_link_in_dir(&dir, path);
             let opened = match util_stat_in_dir(&dir, path) {
-                Ok(meta) if meta.is_file() => util_open_in_dir(&dir, path, OpenMode::Truncate),
+                Ok(meta) if meta.is_file() || is_link => match util_remove_in_dir(&dir, path) {
+                    Ok(()) => util_open_in_dir(&dir, path, OpenMode::CreateNew(perms)),
+                    // As upstream, through a link too (overwriting it was
+                    // confirmed above).
+                    Err(_) => util_open_in_dir(&dir, path, OpenMode::Truncate),
+                },
                 Ok(_) => Err(err),
                 Err(_) => util_open_in_dir(&dir, path, OpenMode::CreateNew(perms)),
             };
@@ -2916,7 +3396,7 @@ fn open_dst_file(
     };
     // Identity of the file just created: on failure, remove only that one.
     let created = file.metadata().ok().map(|meta| PathStat::from_metadata(&meta));
-    Ok(Some(Sink::File(Box::new(OutFile {
+    let out = Box::new(OutFile {
         display,
         final_path: path.clone(),
         in_place: tmp_path.is_none(),
@@ -2928,7 +3408,10 @@ fn open_dst_file(
         committed: false,
         dir,
         created,
-    }))))
+        no_replace: dst_stat.is_none(),
+    });
+    out.add_handler();
+    Ok(Some(Sink::File(out)))
 }
 
 /// `FIO_openDstDir`: the output's parent directory. Pathname-based output
@@ -3111,7 +3594,7 @@ fn create_cresources(prefs: &Prefs, dict_path: Option<&Path>) -> Result<CRess, F
         params.push((ZSTD_cParameter::ZSTD_c_ldmHashRateLog, v as i32));
     }
     params.extend([
-        (ZSTD_cParameter::ZSTD_c_useRowMatchFinder, 0),
+        (ZSTD_cParameter::ZSTD_c_useRowMatchFinder, prefs.row_match_finder as i32),
         (ZSTD_cParameter::ZSTD_c_windowLog, cp.window_log as i32),
         (ZSTD_cParameter::ZSTD_c_chainLog, cp.chain_log as i32),
         (ZSTD_cParameter::ZSTD_c_hashLog, cp.hash_log as i32),
@@ -3417,7 +3900,7 @@ fn compress_filenames(
             let dst = if src == Path::new("-") {
                 Out::Stdout
             } else {
-                Out::File(PathBuf::from(format!("{}{suffix}", src.display())))
+                Out::File(path_with_suffix(src, suffix))
             };
             let status = compress_src_file(prefs, &mut ress, Dst::Name(dst), src)?;
             if status == 0 {
@@ -4301,7 +4784,7 @@ fn run() -> Result<i32, String> {
         if directive == TerminalDirective::Version {
             print_upstream_version(display_level);
         } else {
-            print_upstream_help(directive)?;
+            print_upstream_help(directive);
         }
         return Ok(0);
     }
@@ -4323,7 +4806,7 @@ fn run() -> Result<i32, String> {
     let sparse_directive = last_long_directive(&raw_args, "--sparse", "--no-sparse");
     let progress_directive = last_long_directive(&raw_args, "--progress", "--no-progress");
     let adv = advanced_params_from_args(&raw_args)?;
-    let (threads_directive, single_thread, set_threads_non1) = threads_directives(&raw_args)?;
+    let threads = threads_directives(&raw_args)?;
     let normalized_args = normalize_fast_args(normalize_level_short_args(raw_args.clone())?)?;
     let cli = match Cli::try_parse_from(normalized_args) {
         Ok(cli) => cli,
@@ -4359,11 +4842,14 @@ fn run() -> Result<i32, String> {
         }
         Err(e) => return Err(e.to_string()),
     };
+    if usize::BITS == 32 && cli.max {
+        if raw_display_level(&raw_args) >= 2 {
+            eprintln!("--max is incompatible with 32-bit mode ");
+        }
+        return Err("Incorrect parameter: --max".into());
+    }
     if cli.help_advanced {
-        Cli::command()
-            .print_long_help()
-            .map_err(|e| e.to_string())?;
-        println!();
+        print_upstream_help(TerminalDirective::LongHelp);
         return Ok(0);
     }
     let ctype = match cli.format.as_deref().unwrap_or("zstd") {
@@ -4412,22 +4898,30 @@ fn run() -> Result<i32, String> {
     set_g_dl(display_level);
 
     // Welcome message (if verbose).
-    displaylevel!(3, "{UPSTREAM_ZSTD_VERSION_BANNER}\n");
+    displaylevel!(3, "{}\n", upstream_version_banner());
 
     // `nbWorkers` starts from ZSTD_NBTHREADS (or unset), then follows the
     // command line; `-T0` counts cores unless --single-thread was given.
-    // (Upstream counts physical cores; the worker count does not change
-    // the output once it is at least 1.)
     let mut nb_workers = env_nb_workers.unwrap_or(NBWORKERS_UNSET);
-    if let Some(workers) = threads_directive {
+    if let Some(workers) = threads.nb_workers {
         nb_workers = workers;
     }
-    if nb_workers == 0 && !single_thread {
-        nb_workers = upstream_default_nb_workers();
-    }
 
-    if operation == OperationDirective::Decompress && set_threads_non1 {
+    if operation == OperationDirective::Decompress && threads.set_threads_non1 {
         displaylevel!(2, "Warning : decompression does not support multi-threading\n");
+    }
+    if nb_workers == 0 && !threads.single_thread {
+        // automatically set # workers based on # of reported cpu cores
+        if threads.default_logical_cores {
+            nb_workers = util_count_logical_cores();
+            displaylevel!(3, "Note: {nb_workers} logical core(s) detected \n");
+        } else {
+            nb_workers = util_count_physical_cores();
+            displaylevel!(3, "Note: {nb_workers} physical core(s) detected \n");
+        }
+    }
+    if operation == OperationDirective::Compress {
+        displaylevel!(4, "Compressing with {nb_workers} worker threads \n");
     }
 
     // Symbolic links are skipped unless -f.
@@ -4465,6 +4959,12 @@ fn run() -> Result<i32, String> {
         files.push(PathBuf::from("-"));
     }
     let has_stdin_input = files.iter().any(|file| file == Path::new("-"));
+    // Rust-only: for the overwrite prompt, an input that is a piped stdin
+    // under another name (`/dev/stdin`, `/dev/fd/0`) counts as stdin too, so
+    // the prompt doesn't consume the piped data. It doesn't change where
+    // the output goes.
+    let prompt_reads_input = has_stdin_input
+        || (!stdin_is_regular_file() && files.iter().any(|file| is_same_file_as_stdin(file)));
     if files.len() == 1 && has_stdin_input && out.is_none() {
         out = Some(Out::Stdout);
     }
@@ -4483,9 +4983,9 @@ fn run() -> Result<i32, String> {
         return Ok(1);
     }
 
-    let requested_level = if cli.max {
-        ZSTD_maxCLevel()
-    } else if let Some(fast) = cli.fast_level {
+    // --max sets advanced parameters and enables long-distance matching,
+    // leaving the selected compression level in effect.
+    let requested_level = if let Some(fast) = cli.fast_level {
         -(fast.min(i32::MAX as u32) as i32) // i32::MIN has no negation
     } else {
         cli.level.unwrap_or(env_c_level)
@@ -4531,13 +5031,20 @@ fn run() -> Result<i32, String> {
         mem_limit,
         level,
         ldm,
+        row_match_finder: if cli.row_match_finder {
+            ZSTD_ParamSwitch_e::ZSTD_ps_enable
+        } else if cli.no_row_match_finder {
+            ZSTD_ParamSwitch_e::ZSTD_ps_disable
+        } else {
+            ZSTD_ParamSwitch_e::ZSTD_ps_auto
+        },
         adv,
         nb_workers: 0,
         job_size: 0,
         rsyncable: cli.rsyncable,
         adapt: cli.adapt.is_some(),
         summary_always: progress_directive == Some(true),
-        has_stdin_input,
+        has_stdin_input: prompt_reads_input,
         has_stdout_output,
         nb_files_total: files.len(),
         nb_files_processed: 0,
@@ -5293,6 +5800,7 @@ mod tests {
             mem_limit: 1 << 27,
             level: 3,
             ldm: false,
+            row_match_finder: ZSTD_ParamSwitch_e::ZSTD_ps_auto,
             adv: AdvParams::default(),
             nb_workers: 0,
             job_size: 0,

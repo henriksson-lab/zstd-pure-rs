@@ -116,6 +116,8 @@ pub fn HIST_count_parallel_wksp(
             let c = cached;
             cached = MEM_read32(&src[ip..]);
             ip += 4;
+            // SAFETY: c1..c4 are exactly 256 entries (`split_at_mut(256)`)
+            // and each index is one byte of `c`, so it is < 256.
             unsafe {
                 let v = c1.get_unchecked_mut((c & 0xFF) as usize);
                 *v = (*v).wrapping_add(1);
@@ -129,6 +131,8 @@ pub fn HIST_count_parallel_wksp(
             let c = cached;
             cached = MEM_read32(&src[ip..]);
             ip += 4;
+            // SAFETY: c1..c4 are exactly 256 entries (`split_at_mut(256)`)
+            // and each index is one byte of `c`, so it is < 256.
             unsafe {
                 let v = c1.get_unchecked_mut((c & 0xFF) as usize);
                 *v = (*v).wrapping_add(1);
@@ -142,6 +146,8 @@ pub fn HIST_count_parallel_wksp(
             let c = cached;
             cached = MEM_read32(&src[ip..]);
             ip += 4;
+            // SAFETY: c1..c4 are exactly 256 entries (`split_at_mut(256)`)
+            // and each index is one byte of `c`, so it is < 256.
             unsafe {
                 let v = c1.get_unchecked_mut((c & 0xFF) as usize);
                 *v = (*v).wrapping_add(1);
@@ -155,6 +161,8 @@ pub fn HIST_count_parallel_wksp(
             let c = cached;
             cached = MEM_read32(&src[ip..]);
             ip += 4;
+            // SAFETY: c1..c4 are exactly 256 entries (`split_at_mut(256)`)
+            // and each index is one byte of `c`, so it is < 256.
             unsafe {
                 let v = c1.get_unchecked_mut((c & 0xFF) as usize);
                 *v = (*v).wrapping_add(1);

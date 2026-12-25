@@ -86,6 +86,11 @@ pub(crate) struct ZSTD_DDictEntropy {
 }
 
 impl ZSTD_DDict {
+    /// A weak reference to the shared DDict (for `ZSTD_dictKey`).
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<ZSTD_DDict_s> {
+        std::sync::Arc::downgrade(&self.0)
+    }
+
     pub(crate) fn huffman_table(&self) -> Option<&[u32]> {
         self.entropy.as_deref().map(|entropy| entropy.hufTable.as_slice())
     }
@@ -177,12 +182,10 @@ pub fn ZSTD_getDictID_fromDict(dict: &[u8]) -> u32 {
     MEM_readLE32(&dict[ZSTD_FRAMEIDSIZE..ZSTD_FRAMEIDSIZE + 4])
 }
 
-/// Port of `ZSTD_estimateDDictSize`. Upper bound on the DDict
-/// footprint for a given dict size and load method. `ZSTD_dlm_byRef`
-/// saves the dict-copy bytes since the DDict would only reference
-/// the caller's buffer — v0.1 always copies, but the estimate
-/// honors the choice. Returns `memory_allocation` if `dictSize` is too
-/// large (upstream S31).
+/// Estimates the workspace required by `ZSTD_initStaticDDict`.
+/// Following upstream, `ZSTD_dlm_byRef` excludes the dictionary bytes
+/// from this estimate. Both load methods allocate an owned copy in Rust.
+/// Returns `memory_allocation` if the estimated size is too large.
 pub fn ZSTD_estimateDDictSize(dictSize: usize, dictLoadMethod: ZSTD_dictLoadMethod_e) -> usize {
     use crate::common::error::{ERR_isError, ErrorCode, ERROR};
     use crate::decompress::zstd_decompress_block::ENTROPY_TABLE_BYTES;
@@ -392,14 +395,8 @@ pub fn ZSTD_copyDDictParameters(
     ddict: &ZSTD_DDict,
 ) -> usize {
     // The header is excluded from match history.
-    let content = ZSTD_DDict_rawContent(ddict);
-    let additional = content.len().saturating_sub(dctx.stream_dict.len());
-    if dctx.stream_dict.try_reserve_exact(additional).is_err() {
-        return ERROR(ErrorCode::MemoryAllocation);
-    }
+    crate::decompress::zstd_decompress_block::ZSTD_setStreamDictShared(dctx, ddict);
     dctx.dictID = ddict.dictID;
-    dctx.stream_dict.clear();
-    dctx.stream_dict.extend_from_slice(content);
     // An empty DDict has NULL content (upstream `ZSTD_initDDict_internal`),
     // which the port's addresses model as `None`.
     let dict_start = if ddict.dictBuffer.is_empty() {

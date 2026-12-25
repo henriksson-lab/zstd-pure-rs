@@ -39,6 +39,45 @@ pub const kLazySkippingStep: usize = 8;
 
 pub type ZSTD_VecMask = u64;
 
+// Unsafe-code invariants (round-10 audit). The unchecked reads and table
+// accesses below are justified by these crate-internal invariants; every
+// finder here is reached only through `ZSTD_blockCompressor_window`
+// (block view from `ZSTD_blockView_enter`) or the dictionary loaders in
+// `ZSTD_loadDictionaryContent`, never with caller-chosen indexes.
+//
+// [W] Window view: `src[0]` is index `ms.window.base_offset ==
+//     window.dictLimit`; `dictBase[0]` is index `window.dictBase_offset ==
+//     window.lowLimit` and `dictBase.len() == dictLimit - lowLimit`
+//     (`ZSTD_blockView_enter` slices both with bounds checks). In
+//     noDict/dictMatchState/DDS mode `lowLimit == dictLimit`, so every
+//     candidate that passes `matchIndex >= lowLimit` is `>= base_offset`.
+// [M] Monotonic indexes: every table entry is an index inserted earlier,
+//     so a candidate is `< curr` (`nextToUpdate <= curr` at each search;
+//     stale entries from previous frames are `< lowLimit`). Insertions
+//     happen only for `idx < curr <= ilimit` (`iend - 8`, or
+//     `iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE` for the row finder) or, when
+//     loading a dictionary, `idx < end - HASH_READ_SIZE`; so any stored
+//     index has at least 8 readable bytes in the segment it was inserted
+//     from, including after that segment becomes the extDict.
+// [N] `ms.nextToUpdate >= window.dictLimit` at block entry (reset to
+//     `dictLimit` on every discontinuity, clamped to `lowLimit` after
+//     `enforceMaxDist`, which raises `dictLimit` with `lowLimit`).
+// [R] Row tables: `ZSTD_reset_matchState` sizes `tagTable` and
+//     `hashTable` to `1 << hashLog` with `rowHashLog = hashLog - rowLog`,
+//     from the same `ms.cParams` the finders derive `rowLog =
+//     clamp(searchLog, 4, 6)` from. A row hash is `< 1 << (rowHashLog + 8)`
+//     (and is a `u32` in any case), so `relRow = (hash >> 8) << rowLog`
+//     satisfies `relRow + (1 << rowLog) <= tagTable.len()`.
+// [D] Attached dictionary (`ms.dictMatchState`, an immutable `Arc`):
+//     `dms.dictContent[i - dms.window.base_offset]` is index `i` for
+//     `i` in `[dms.window.dictLimit, dms.window.nextSrc)`, its tables were
+//     filled only by dictionary loading ([M]), and reps are checked
+//     against `dictAndPrefixLength` at block entry.
+// [P] Positions: the parsers search only at `ip <= ilimit`, so `ip + 8 <=
+//     iend` (row finder: `ip + 16 <= iend`); `ZSTD_count*` limit match
+//     lengths to `iLimit` and the scorers exit once `ip + ml == iLimit`.
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum searchMethod_e {
     search_hashChain = 0,
@@ -220,10 +259,10 @@ pub fn ZSTD_row_nextCachedHash(
     let row = (newHash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog;
     ZSTD_row_prefetch(hashTable, tagTable, row, rowLog);
     let slot = idx as usize & ZSTD_ROW_HASH_CACHE_MASK;
-    let hash = unsafe { *cache.get_unchecked(slot) };
-    unsafe {
-        *cache.get_unchecked_mut(slot) = newHash;
-    }
+    // `slot < ZSTD_ROW_HASH_CACHE_SIZE == cache.len()` by the mask, so
+    // the compiler drops this bounds check (was `get_unchecked`).
+    let hash = cache[slot];
+    cache[slot] = newHash;
     hash
 }
 
@@ -313,6 +352,8 @@ pub fn ZSTD_row_update_internalImpl(
             *head = next as u8;
             next as usize
         };
+        // SAFETY: [R]: `relRow + pos < relRow + (1 << rowLog) <= tagTable.len() ==
+        // hashTable.len()`.
         unsafe {
             *ms.tagTable.get_unchecked_mut(relRow + pos) = (hash & ZSTD_ROW_HASH_TAG_MASK) as u8;
             *ms.hashTable.get_unchecked_mut(relRow + pos) = updateStartIdx;
@@ -433,6 +474,9 @@ fn ZSTD_row_getMatchMask_scalar(
     let splat_char: usize = (tag as usize).wrapping_mul(x01);
     let extract_magic: usize = (x_ff / 0x7F) >> CHUNK_SIZE;
 
+    // Hard bound: the unchecked chunk reads below stay inside `src`
+    // (callers pass exactly `rowEntries` bytes, so this folds away).
+    let src = &src[..rowEntries as usize];
     let mut matches: u64 = 0;
     let mut i: i32 = (rowEntries as i32) - (CHUNK_SIZE as i32);
     const {
@@ -441,6 +485,9 @@ fn ZSTD_row_getMatchMask_scalar(
     while i >= 0 {
         let off = i as usize;
         debug_assert!(off + CHUNK_SIZE <= src.len());
+        // SAFETY: `0 <= off = i <= rowEntries - CHUNK_SIZE` and
+        // `src.len() == rowEntries` (sliced above), so
+        // `src[off..off + CHUNK_SIZE]` is in bounds; unaligned read.
         let mut chunk = unsafe { (src.as_ptr().add(off) as *const usize).read_unaligned() };
         chunk = chunk.to_le();
         chunk ^= splat_char;
@@ -473,17 +520,26 @@ pub fn ZSTD_row_getMatchMask(
             _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
         };
 
-        debug_assert!(tagRow.len() >= rowEntries as usize);
+        // SAFETY (all intrinsics below): SSE2 is part of the x86_64
+        // baseline, so the `sse2` target feature these intrinsics require
+        // is always enabled. Each `_mm_loadu_si128` reads 16 unaligned
+        // bytes from `row`, which is re-sliced per arm to exactly the
+        // bytes read (16/32/64), so an undersized `tagRow` panics here
+        // instead of reading out of bounds. Callers pass a row of exactly
+        // `rowEntries` bytes, so these slice checks fold away.
         let tagv = unsafe { _mm_set1_epi8(tag as i8) };
-        let base = tagRow.as_ptr();
         return match rowEntries {
             16 => {
+                let row = &tagRow[..16];
+                let base = row.as_ptr();
                 let v0 = unsafe { _mm_loadu_si128(base as *const _) };
                 let eq0 = unsafe { _mm_cmpeq_epi8(v0, tagv) };
                 let matches = unsafe { _mm_movemask_epi8(eq0) } as u16;
                 ZSTD_rotateRight_U16(matches, headGrouped) as u64
             }
             32 => {
+                let row = &tagRow[..32];
+                let base = row.as_ptr();
                 let v0 = unsafe { _mm_loadu_si128(base as *const _) };
                 let v1 = unsafe { _mm_loadu_si128(base.add(16) as *const _) };
                 let eq0 = unsafe { _mm_cmpeq_epi8(v0, tagv) };
@@ -493,6 +549,8 @@ pub fn ZSTD_row_getMatchMask(
                 ZSTD_rotateRight_U32(matches, headGrouped) as u64
             }
             _ => {
+                let row = &tagRow[..64];
+                let base = row.as_ptr();
                 let v0 = unsafe { _mm_loadu_si128(base as *const _) };
                 let v1 = unsafe { _mm_loadu_si128(base.add(16) as *const _) };
                 let v2 = unsafe { _mm_loadu_si128(base.add(32) as *const _) };
@@ -661,6 +719,10 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
     let ddsIndexDelta = dictLimit.wrapping_sub(ddsSize);
     let bucketSize = 1u32 << ZSTD_LAZY_DDSS_BUCKET_LOG;
     let bucketLimit = nbAttempts.min(bucketSize - 1);
+    // Upstream re-reads `MEM_read32(ip)` per candidate; the value is
+    // loop-invariant, so read it once, bounds-checked (was an unchecked
+    // read in a safe fn).
+    let ipVal = MEM_read32_slice(&input_buf[ip..]);
 
     for ddsAttempt in 0..bucketLimit {
         let matchIndex = dms.hashTable[ddsIdx + ddsAttempt as usize];
@@ -672,8 +734,7 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
         let mut currentMl = 0usize;
         // Checked read: DDS is a rarely used mode, not worth a proof that
         // every stored index leaves 4 readable bytes.
-        if dict_buf.get(matchPos..matchPos.wrapping_add(4)).map(MEM_read32_slice)
-            == Some(unsafe { (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() })
+        if dict_buf.get(matchPos..matchPos.wrapping_add(4)).map(MEM_read32_slice) == Some(ipVal)
         {
             currentMl = ZSTD_count_2segments(
                 input_buf,
@@ -705,8 +766,7 @@ pub fn ZSTD_dedicatedDictSearch_lazy_search(
         let matchPos = matchIndex.wrapping_sub(dms.window.base_offset) as usize;
         let mut currentMl = 0usize;
         debug_assert!(matchIndex >= ddsLowestIndex);
-        if dict_buf.get(matchPos..matchPos.wrapping_add(4)).map(MEM_read32_slice)
-            == Some(unsafe { (input_buf.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() })
+        if dict_buf.get(matchPos..matchPos.wrapping_add(4)).map(MEM_read32_slice) == Some(ipVal)
         {
             currentMl = ZSTD_count_2segments(
                 input_buf,
@@ -905,24 +965,32 @@ fn ZSTD_RowFindBestMatch_body(
     {
         let relRow = ((hash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog) as usize;
         let tag = (hash & ZSTD_ROW_HASH_TAG_MASK) as u8;
+        // SAFETY: [R]: `tagTable[relRow..relRow + rowEntries]` is in bounds. The slice is only
+        // read (mask computation) before the `get_unchecked_mut` writes below and is dead after
+        // them.
         let tag_row = unsafe {
             let ptr = ms.tagTable.as_ptr().add(relRow);
             std::slice::from_raw_parts(ptr, rowEntries as usize)
         };
+        // SAFETY: `tag_row.len() == rowEntries >= 16`.
         let headGrouped = (unsafe { *tag_row.get_unchecked(0) } as u32 & rowMask) * groupWidth;
         let matches = ZSTD_row_getMatchMask(tag_row, tag, headGrouped, rowEntries);
         // The no-dict row-hash path is the dominant L10 hot loop. It
         // still mirrors upstream's collect-then-insert-then-score order
         // so row state and candidate attempt consumption stay identical.
         if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
+            // SAFETY: [R]: `hashTable[relRow..relRow + rowEntries]` is in bounds; `hash_row` is
+            // only read in the collect loop, before the writes below create a `&mut` to the
+            // table.
             let hash_row = unsafe { ms.hashTable.as_ptr().add(relRow) };
             let mut matchBuffer: [MaybeUninit<u32>; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
-                unsafe { MaybeUninit::uninit().assume_init() };
+                [MaybeUninit::uninit(); ZSTD_ROW_HASH_MAX_ENTRIES as usize];
             let mut numMatches = 0usize;
             let mut mask = matches;
 
             while mask > 0 && nbAttempts > 0 {
                 let matchPos = ((headGrouped + ZSTD_VecMask_next(mask)) / groupWidth) & rowMask;
+                // SAFETY: `matchPos <= rowMask < rowEntries`, inside the row ([R]).
                 let matchIndex = unsafe { *hash_row.add(matchPos as usize) };
                 if matchPos != 0 {
                     if matchIndex < lowLimit {
@@ -932,6 +1000,9 @@ fn ZSTD_RowFindBestMatch_body(
                     if off < input_buf.len() {
                         crate::common::zstd_internal::prefetchSliceByte(input_buf, off);
                     }
+                    // SAFETY: each pass that writes clears a distinct bit of the 64-bit `mask`,
+                    // so `numMatches < popcount(matches) <= rowEntries <= 64 ==
+                    // matchBuffer.len()`.
                     unsafe {
                         matchBuffer.get_unchecked_mut(numMatches).write(matchIndex);
                     }
@@ -941,6 +1012,8 @@ fn ZSTD_RowFindBestMatch_body(
                 mask &= mask - 1;
             }
 
+            // SAFETY: [R]: `relRow + pos < relRow + rowEntries <= tagTable.len() ==
+            // hashTable.len()`.
             let pos = unsafe {
                 let head = ms.tagTable.get_unchecked_mut(relRow);
                 let mut next = (*head as u32).wrapping_sub(1) & rowMask;
@@ -948,6 +1021,8 @@ fn ZSTD_RowFindBestMatch_body(
                 *head = next as u8;
                 next as usize
             };
+            // SAFETY: [R]: `relRow + pos < relRow + rowEntries <= tagTable.len() ==
+            // hashTable.len()`.
             unsafe {
                 *ms.tagTable.get_unchecked_mut(relRow + pos) = tag;
                 *ms.hashTable.get_unchecked_mut(relRow + pos) = ms.nextToUpdate;
@@ -955,6 +1030,8 @@ fn ZSTD_RowFindBestMatch_body(
             ms.nextToUpdate = ms.nextToUpdate.wrapping_add(1);
 
             for match_num in 0..numMatches {
+                // SAFETY: `match_num < numMatches <= 64`, and slots `0..numMatches` were all
+                // written by the collect loop above.
                 let matchIndex = unsafe { matchBuffer.get_unchecked(match_num).assume_init() };
                 let matchBytePos = matchIndex.wrapping_sub(base_off) as usize;
                 // SAFETY: no-dict row candidates are collected before
@@ -984,7 +1061,7 @@ fn ZSTD_RowFindBestMatch_body(
         }
 
         let mut matchBuffer: [MaybeUninit<u32>; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
-            unsafe { MaybeUninit::uninit().assume_init() };
+            [MaybeUninit::uninit(); ZSTD_ROW_HASH_MAX_ENTRIES as usize];
         let mut numMatches = 0usize;
         let mut mask = matches;
         // Hoist the row sub-slice and `dictBase_offset` read out of the
@@ -1017,6 +1094,8 @@ fn ZSTD_RowFindBestMatch_body(
                         crate::common::zstd_internal::prefetchSliceByte(dict_buf, off);
                     }
                 }
+                // SAFETY: each pass that writes clears a distinct bit of the 64-bit `mask`, so
+                // `numMatches < popcount(matches) <= rowEntries <= 64 == matchBuffer.len()`.
                 unsafe {
                     matchBuffer.get_unchecked_mut(numMatches).write(matchIndex);
                 }
@@ -1046,6 +1125,8 @@ fn ZSTD_RowFindBestMatch_body(
         ms.nextToUpdate = ms.nextToUpdate.wrapping_add(1);
 
         for match_num in 0..numMatches {
+            // SAFETY: `match_num < numMatches <= 64`, and slots `0..numMatches` were all written
+            // by the collect loop above.
             let matchIndex = unsafe { matchBuffer.get_unchecked(match_num).assume_init() };
             let mut currentMl = 0usize;
             if dictMode != ZSTD_dictMode_e::ZSTD_extDict || matchIndex >= dictLimit {
@@ -1072,6 +1153,10 @@ fn ZSTD_RowFindBestMatch_body(
                 // `dictBase_offset` for the conversion.
                 let dict_base_off = ms.window.dictBase_offset;
                 let matchPos = matchIndex.wrapping_sub(dict_base_off) as usize;
+                // SAFETY: extDict candidate: `lowLimit <= matchIndex < dictLimit` with
+                // `dict_base_off == lowLimit` ([W]), and the entry was inserted while its segment
+                // was the prefix, so `matchIndex + 8 <= dictLimit` ([M]):
+                // `dict_buf[matchPos..matchPos + 4]` is in bounds. `ip + 4 <= iend` ([P]).
                 if unsafe {
                     (dict_buf.as_ptr().wrapping_add(matchPos) as *const u32).read_unaligned()
                 } == unsafe {
@@ -1127,7 +1212,7 @@ fn ZSTD_RowFindBestMatch_body(
                 rowEntries,
             );
             let mut matchBuffer: [MaybeUninit<u32>; ZSTD_ROW_HASH_MAX_ENTRIES as usize] =
-                unsafe { MaybeUninit::uninit().assume_init() };
+                [MaybeUninit::uninit(); ZSTD_ROW_HASH_MAX_ENTRIES as usize];
             let mut numMatches = 0usize;
             let mut mask = matches;
             while mask > 0 && nbAttempts > 0 {
@@ -1137,6 +1222,9 @@ fn ZSTD_RowFindBestMatch_body(
                     if matchIndex < dmsLowestIndex {
                         break;
                     }
+                    // SAFETY: each pass that writes clears a distinct bit of the 64-bit `mask`,
+                    // so `numMatches < popcount(matches) <= rowEntries <= 64 ==
+                    // matchBuffer.len()`.
                     unsafe {
                         matchBuffer.get_unchecked_mut(numMatches).write(matchIndex);
                     }
@@ -1146,9 +1234,14 @@ fn ZSTD_RowFindBestMatch_body(
                 mask &= mask - 1;
             }
             for match_num in 0..numMatches {
+                // SAFETY: `match_num < numMatches <= 64`, and slots `0..numMatches` were all
+                // written by the collect loop above.
                 let matchIndex = unsafe { matchBuffer.get_unchecked(match_num).assume_init() };
                 let matchPos = matchIndex.wrapping_sub(dms.window.base_offset) as usize;
                 let mut currentMl = 0usize;
+                // SAFETY: [D]: `matchIndex >= dmsLowestIndex >= dms base`, and dms row entries
+                // are `<= dictEnd - 8`, so `dict_buf[matchPos..matchPos + 4]` is in bounds; `ip
+                // <= ilimit` gives `ip + 4 <= iend` ([P]).
                 if unsafe {
                     (dict_buf.as_ptr().wrapping_add(matchPos) as *const u32).read_unaligned()
                 } == unsafe {
@@ -1416,8 +1509,14 @@ pub fn ZSTD_HcFindBestMatch_noDict(
         // a "tail must match" filter that rejects shorter candidates
         // before the full byte-by-byte count.
         let tail_off = ml.wrapping_sub(3);
+        // SAFETY: prefilter mirrors upstream `MEM_read32(match + ml - 3)`: `base_off <=
+        // matchIndex < curr` ([W], [M]) gives `match_pos < ip`, and `ip + ml < iLimit` while the
+        // loop runs ([P]), so both 4-byte reads end at `<= ip + ml + 1 <= iLimit <= src.len()`.
         let currentMl = if unsafe {
             (src.as_ptr().wrapping_add(match_pos + tail_off) as *const u32).read_unaligned()
+        // SAFETY: prefilter mirrors upstream `MEM_read32(match + ml - 3)`: `base_off <=
+        // matchIndex < curr` ([W], [M]) gives `match_pos < ip`, and `ip + ml < iLimit` while the
+        // loop runs ([P]), so both 4-byte reads end at `<= ip + ml + 1 <= iLimit <= src.len()`.
         } == unsafe {
             (src.as_ptr().wrapping_add(ip + tail_off) as *const u32).read_unaligned()
         } {
@@ -1506,6 +1605,10 @@ pub fn ZSTD_HcFindBestMatch(
     while matchIndex >= lowLimit && nbAttempts > 0 {
         let currentMl = if dictMode != ZSTD_dictMode_e::ZSTD_extDict || matchIndex >= dictLimit {
             let match_pos = matchIndex.wrapping_sub(base_off) as usize;
+            // SAFETY: prefilter mirrors upstream `MEM_read32(match + ml - 3)`: `base_off <=
+            // matchIndex < curr` ([W], [M]) gives `match_pos < ip`, and `ip + ml < iLimit` while
+            // the loop runs ([P]), so both 4-byte reads end at `<= ip + ml + 1 <= iLimit <=
+            // src.len()`.
             if unsafe {
                 (src.as_ptr().wrapping_add(match_pos + ml - 3) as *const u32).read_unaligned()
             } == unsafe {
@@ -1517,6 +1620,9 @@ pub fn ZSTD_HcFindBestMatch(
             }
         } else {
             let match_pos = matchIndex.wrapping_sub(dict_base_off) as usize;
+            // SAFETY: extDict candidate: `lowLimit <= matchIndex < dictLimit`, `dictBase` starts
+            // at `lowLimit` ([W]) and `matchIndex + 8 <= dictLimit` ([M]); `ip + 4 <= iend`
+            // ([P]).
             if unsafe {
                 (dictBase.as_ptr().wrapping_add(match_pos) as *const u32).read_unaligned()
             } == unsafe { (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned() }
@@ -1585,6 +1691,8 @@ pub fn ZSTD_HcFindBestMatch(
             while matchIndex >= dmsLowestIndex && nbAttempts > 0 {
                 nbAttempts -= 1;
                 let match_pos = matchIndex.wrapping_sub(dmsBaseOff) as usize;
+                // SAFETY: [D]: `dmsLowestIndex <= matchIndex <= dmsEnd - 8`, so
+                // `dictContent[match_pos..match_pos + 4]` is in bounds; `ip + 4 <= iend` ([P]).
                 let currentMl = if unsafe {
                     (dms.dictContent.as_ptr().wrapping_add(match_pos) as *const u32)
                         .read_unaligned()
@@ -1693,6 +1801,9 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
 
         // 1. Repcode at ip+1 (depth-0 baseline).
         if rep_offset1 > 0
+            // SAFETY: noDict rep: reps were checked `<= maxRep = curr - windowLow` (windowLow `>=
+            // dictLimit == base_off`) at block entry and later reps are real match offsets, so `0
+            // < offset <= ip`; `offset > 0` is tested first and `ip + 1 + 4 <= iend` ([P]).
             && unsafe {
                 (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
                     == (src
@@ -1733,6 +1844,10 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
                 ip += 1;
                 // 3a. Repcode check at the advanced ip.
                 if rep_offset1 > 0
+                    // SAFETY: noDict rep: reps were checked `<= maxRep = curr - windowLow`
+                    // (windowLow `>= dictLimit == base_off`) at block entry and later reps are
+                    // real match offsets, so `0 < offset <= ip`; `offset > 0` is tested first and
+                    // `ip + 1 + 4 <= iend` ([P]).
                     && unsafe {
                         (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
                             == (src
@@ -1773,6 +1888,10 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
                 if depth == 2 && ip < ilimit {
                     ip += 1;
                     if rep_offset1 > 0
+                        // SAFETY: noDict rep: reps were checked `<= maxRep = curr - windowLow`
+                        // (windowLow `>= dictLimit == base_off`) at block entry and later reps
+                        // are real match offsets, so `0 < offset <= ip`; `offset > 0` is tested
+                        // first and `ip + 1 + 4 <= iend` ([P]).
                         && unsafe {
                             (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
                                 == (src
@@ -1819,6 +1938,9 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
             let offset = (offBase - ZSTD_REP_NUM as u32) as usize;
             while start > anchor
                 && start.wrapping_sub(offset) > prefixStart
+                // SAFETY: back-extension: `start > anchor >= 0` and `start - offset > prefixStart
+                // >= 0` (offset `<= start` because the match index is `>= base_off`, [W]), so
+                // both indexes are in `0..src.len()`.
                 && unsafe {
                     *src.as_ptr().add(start - 1)
                         == *src.as_ptr().add(start.wrapping_sub(offset) - 1)
@@ -1844,6 +1966,9 @@ pub fn ZSTD_compressBlock_lazy_noDict_generic(
         // Immediate repcode at new anchor.
         while ip <= ilimit
             && rep_offset2 > 0
+            // SAFETY: noDict rep: reps were checked `<= maxRep = curr - windowLow` (windowLow `>=
+            // dictLimit == base_off`) at block entry and later reps are real match offsets, so `0
+            // < offset <= ip`; `offset > 0` is tested first and `ip + 1 + 4 <= iend` ([P]).
             && unsafe {
                 (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
                     == (src
@@ -1919,45 +2044,29 @@ pub fn ZSTD_compressBlock_lazy_generic(
     let isDMS = dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState;
     let isDDS = dictMode == ZSTD_dictMode_e::ZSTD_dedicatedDictSearch;
     let isDxS = isDMS || isDDS;
-    let (
-        dictLowestIndex,
-        dms_base_offset,
-        dictIndexDelta,
-        dictAndPrefixLength,
-        dictBase_ptr,
-        dictBase_len,
-    ) = if isDxS {
-        let dms = match ms.dictMatchState.as_deref() {
+    // Own a reference to the attached dictionary for the whole block, so
+    // `dictBase` can borrow its content while `ms` is mutated (was a
+    // `from_raw_parts` over the `ms.dictMatchState` content).
+    let dmsArc = if isDxS { ms.dictMatchState.clone() } else { None };
+    let (dictLowestIndex, dms_base_offset, dictIndexDelta, dictAndPrefixLength) = if isDxS {
+        let dms = match dmsArc.as_deref() {
             Some(dms) => dms,
             None => return iend - istart,
         };
         let dictLowestIndex = dms.window.dictLimit;
         let dictEndIndex = dms.window.nextSrc;
-        let dictBase_ptr = dms.dictContent.as_ptr();
-        let dictBase_len = dms.dictContent.len();
         let dictIndexDelta = prefixLowestIndex.wrapping_sub(dictEndIndex);
         let curr = base_off.wrapping_add(istart as u32);
         let dictAndPrefixLength = curr
             .saturating_sub(prefixLowestIndex)
             .wrapping_add(dictEndIndex.saturating_sub(dictLowestIndex));
-        (
-            dictLowestIndex,
-            dms.window.base_offset,
-            dictIndexDelta,
-            dictAndPrefixLength,
-            dictBase_ptr,
-            dictBase_len,
-        )
+        (dictLowestIndex, dms.window.base_offset, dictIndexDelta, dictAndPrefixLength)
     } else {
-        (0, 0, 0, 0, core::ptr::null(), 0)
+        (0, 0, 0, 0)
     };
-    let dictBase: &[u8] = if isDxS {
-        // SAFETY: Mirrors upstream's borrowed `dms->window.base` /
-        // `dictContent` pointer. This function mutates match tables
-        // but does not reallocate the dictionary content.
-        unsafe { core::slice::from_raw_parts(dictBase_ptr, dictBase_len) }
-    } else {
-        &[]
+    let dictBase: &[u8] = match dmsArc.as_deref() {
+        Some(dms) => &dms.dictContent,
+        None => &[],
     };
     let dictLowest = if isDxS {
         dictLowestIndex.wrapping_sub(dms_base_offset) as usize
@@ -2052,11 +2161,18 @@ pub fn ZSTD_compressBlock_lazy_generic(
             };
             if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                 && if repInDict {
+                    // SAFETY: DxS rep in dict: overlap check gives `repIndex <= prefixLowestIndex
+                    // - 4`, so `repMatch + 4 <= dictEnd - dms base == dictBase.len()`; the rep
+                    // was checked `<= dictAndPrefixLength` at block entry (later reps come from
+                    // matches `>= dictLowest`), so `repMatch >= 0` ([D]). `ip + 1 + 4 <= iend`
+                    // ([P]).
                     unsafe {
                         (dictBase.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                             == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
                     }
                 } else {
+                    // SAFETY: rep in prefix: `prefixLowestIndex <= repIndex < curr + 1`, so
+                    // `repMatch <= ip` and `ip + 1 + 4 <= iend` ([P]).
                     unsafe {
                         (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                             == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
@@ -2089,11 +2205,17 @@ pub fn ZSTD_compressBlock_lazy_generic(
             if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                 && offset_1 <= curr.wrapping_add(1).wrapping_sub(windowLow)
                 && if repInDict {
+                    // SAFETY: extDict rep: `repIndex >= windowLow >= lowLimit ==
+                    // extDictBaseOffset` (checked `offset <= curr - windowLow`) and `repIndex <=
+                    // prefixLowestIndex - 4` (overlap check), so `extDict[repMatch..repMatch +
+                    // 4]` is in bounds; `ip + 1 + 4 <= iend` ([P]).
                     unsafe {
                         (extDict.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                             == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
                     }
                 } else {
+                    // SAFETY: rep in prefix: `prefixLowestIndex <= repIndex < curr + 1`, so
+                    // `repMatch <= ip` and `ip + 1 + 4 <= iend` ([P]).
                     unsafe {
                         (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                             == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
@@ -2113,6 +2235,9 @@ pub fn ZSTD_compressBlock_lazy_generic(
                 depth0_rep_match = depth == 0;
             }
         } else if offset_1 > 0
+            // SAFETY: noDict rep: reps were checked `<= maxRep = curr - windowLow` (windowLow `>=
+            // dictLimit == base_off`) at block entry and later reps are real match offsets, so `0
+            // < offset <= ip`; `offset > 0` is tested first and `ip + 1 + 4 <= iend` ([P]).
             && unsafe {
                 (src.as_ptr()
                     .wrapping_add((ip + 1).wrapping_sub(offset_1 as usize))
@@ -2173,6 +2298,10 @@ pub fn ZSTD_compressBlock_lazy_generic(
                 if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
                     if offBase != 0
                         && offset_1 > 0
+                        // SAFETY: noDict rep: reps were checked `<= maxRep = curr - windowLow`
+                        // (windowLow `>= dictLimit == base_off`) at block entry and later reps
+                        // are real match offsets, so `0 < offset <= ip`; `offset > 0` is tested
+                        // first and `ip + 1 + 4 <= iend` ([P]).
                         && unsafe {
                             (src.as_ptr()
                                 .wrapping_add(ip.wrapping_sub(offset_1 as usize))
@@ -2204,6 +2333,11 @@ pub fn ZSTD_compressBlock_lazy_generic(
                     if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                         && offset_1 <= curr.wrapping_sub(windowLow)
                         && if repInDict {
+                            // SAFETY: extDict rep: `repIndex >= windowLow >= lowLimit ==
+                            // extDictBaseOffset` (checked `offset <= curr - windowLow`) and
+                            // `repIndex <= prefixLowestIndex - 4` (overlap check), so
+                            // `extDict[repMatch..repMatch + 4]` is in bounds; `ip + 1 + 4 <=
+                            // iend` ([P]).
                             unsafe {
                                 (extDict.as_ptr().wrapping_add(repMatch) as *const u32)
                                     .read_unaligned()
@@ -2211,6 +2345,8 @@ pub fn ZSTD_compressBlock_lazy_generic(
                                         .read_unaligned()
                             }
                         } else {
+                            // SAFETY: rep in prefix: `prefixLowestIndex <= repIndex < curr + 1`,
+                            // so `repMatch <= ip` and `ip + 1 + 4 <= iend` ([P]).
                             unsafe {
                                 (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                                     == (src.as_ptr().wrapping_add(ip) as *const u32)
@@ -2249,6 +2385,11 @@ pub fn ZSTD_compressBlock_lazy_generic(
                     };
                     if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                         && if repInDict {
+                            // SAFETY: DxS rep in dict: overlap check gives `repIndex <=
+                            // prefixLowestIndex - 4`, so `repMatch + 4 <= dictEnd - dms base ==
+                            // dictBase.len()`; the rep was checked `<= dictAndPrefixLength` at
+                            // block entry (later reps come from matches `>= dictLowest`), so
+                            // `repMatch >= 0` ([D]). `ip + 1 + 4 <= iend` ([P]).
                             unsafe {
                                 (dictBase.as_ptr().wrapping_add(repMatch) as *const u32)
                                     .read_unaligned()
@@ -2256,6 +2397,8 @@ pub fn ZSTD_compressBlock_lazy_generic(
                                         .read_unaligned()
                             }
                         } else {
+                            // SAFETY: rep in prefix: `prefixLowestIndex <= repIndex < curr + 1`,
+                            // so `repMatch <= ip` and `ip + 1 + 4 <= iend` ([P]).
                             unsafe {
                                 (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                                     == (src.as_ptr().wrapping_add(ip) as *const u32)
@@ -2316,6 +2459,10 @@ pub fn ZSTD_compressBlock_lazy_generic(
                     if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
                         if offBase != 0
                             && offset_1 > 0
+                            // SAFETY: noDict rep: reps were checked `<= maxRep = curr -
+                            // windowLow` (windowLow `>= dictLimit == base_off`) at block entry
+                            // and later reps are real match offsets, so `0 < offset <= ip`;
+                            // `offset > 0` is tested first and `ip + 1 + 4 <= iend` ([P]).
                             && unsafe {
                                 (src.as_ptr()
                                     .wrapping_add(ip.wrapping_sub(offset_1 as usize))
@@ -2350,6 +2497,11 @@ pub fn ZSTD_compressBlock_lazy_generic(
                         if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                             && offset_1 <= curr.wrapping_sub(windowLow)
                             && if repInDict {
+                                // SAFETY: extDict rep: `repIndex >= windowLow >= lowLimit ==
+                                // extDictBaseOffset` (checked `offset <= curr - windowLow`) and
+                                // `repIndex <= prefixLowestIndex - 4` (overlap check), so
+                                // `extDict[repMatch..repMatch + 4]` is in bounds; `ip + 1 + 4 <=
+                                // iend` ([P]).
                                 unsafe {
                                     (extDict.as_ptr().wrapping_add(repMatch) as *const u32)
                                         .read_unaligned()
@@ -2357,6 +2509,8 @@ pub fn ZSTD_compressBlock_lazy_generic(
                                             .read_unaligned()
                                 }
                             } else {
+                                // SAFETY: rep in prefix: `prefixLowestIndex <= repIndex < curr +
+                                // 1`, so `repMatch <= ip` and `ip + 1 + 4 <= iend` ([P]).
                                 unsafe {
                                     (src.as_ptr().wrapping_add(repMatch) as *const u32)
                                         .read_unaligned()
@@ -2397,6 +2551,12 @@ pub fn ZSTD_compressBlock_lazy_generic(
                         };
                         if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                             && if repInDict {
+                                // SAFETY: DxS rep in dict: overlap check gives `repIndex <=
+                                // prefixLowestIndex - 4`, so `repMatch + 4 <= dictEnd - dms base
+                                // == dictBase.len()`; the rep was checked `<=
+                                // dictAndPrefixLength` at block entry (later reps come from
+                                // matches `>= dictLowest`), so `repMatch >= 0` ([D]). `ip + 1 + 4
+                                // <= iend` ([P]).
                                 unsafe {
                                     (dictBase.as_ptr().wrapping_add(repMatch) as *const u32)
                                         .read_unaligned()
@@ -2404,6 +2564,8 @@ pub fn ZSTD_compressBlock_lazy_generic(
                                             .read_unaligned()
                                 }
                             } else {
+                                // SAFETY: rep in prefix: `prefixLowestIndex <= repIndex < curr +
+                                // 1`, so `repMatch <= ip` and `ip + 1 + 4 <= iend` ([P]).
                                 unsafe {
                                     (src.as_ptr().wrapping_add(repMatch) as *const u32)
                                         .read_unaligned()
@@ -2469,6 +2631,9 @@ pub fn ZSTD_compressBlock_lazy_generic(
                 let offset = OFFBASE_TO_OFFSET(offBase) as usize;
                 while start > anchor
                     && start.wrapping_sub(offset) > prefixLowest
+                    // SAFETY: back-extension: `start > anchor >= 0` and `start - offset >
+                    // prefixStart >= 0` (offset `<= start` because the match index is `>=
+                    // base_off`, [W]), so both indexes are in `0..src.len()`.
                     && unsafe {
                         *src.as_ptr().add(start - 1)
                             == *src.as_ptr().add(start.wrapping_sub(offset) - 1)
@@ -2564,12 +2729,19 @@ pub fn ZSTD_compressBlock_lazy_generic(
                 };
                 if ZSTD_index_overlap_check(prefixLowestIndex, repIndex)
                     && if repInDict {
+                        // SAFETY: DxS rep in dict: overlap check gives `repIndex <=
+                        // prefixLowestIndex - 4`, so `repMatch + 4 <= dictEnd - dms base ==
+                        // dictBase.len()`; the rep was checked `<= dictAndPrefixLength` at block
+                        // entry (later reps come from matches `>= dictLowest`), so `repMatch >=
+                        // 0` ([D]). `ip + 1 + 4 <= iend` ([P]).
                         unsafe {
                             (dictBase.as_ptr().wrapping_add(repMatch) as *const u32)
                                 .read_unaligned()
                                 == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
                         }
                     } else {
+                        // SAFETY: rep in prefix: `prefixLowestIndex <= repIndex < curr + 1`, so
+                        // `repMatch <= ip` and `ip + 1 + 4 <= iend` ([P]).
                         unsafe {
                             (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                                 == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
@@ -2606,6 +2778,10 @@ pub fn ZSTD_compressBlock_lazy_generic(
         if dictMode == ZSTD_dictMode_e::ZSTD_noDict {
             while ip <= ilimit
                 && offset_2 > 0
+                // SAFETY: noDict rep: reps were checked `<= maxRep = curr - windowLow` (windowLow
+                // `>= dictLimit == base_off`) at block entry and later reps are real match
+                // offsets, so `0 < offset <= ip`; `offset > 0` is tested first and `ip + 1 + 4 <=
+                // iend` ([P]).
                 && unsafe {
                     (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
                         == (src
@@ -2648,11 +2824,17 @@ pub fn ZSTD_compressBlock_lazy_generic(
                     break;
                 }
                 let matches = if repInDict {
+                    // SAFETY: extDict rep: `repIndex >= windowLow >= lowLimit ==
+                    // extDictBaseOffset` (checked `offset <= curr - windowLow`) and `repIndex <=
+                    // prefixLowestIndex - 4` (overlap check), so `extDict[repMatch..repMatch +
+                    // 4]` is in bounds; `ip + 1 + 4 <= iend` ([P]).
                     unsafe {
                         (extDict.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                             == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
                     }
                 } else {
+                    // SAFETY: rep in prefix: `prefixLowestIndex <= repIndex < curr + 1`, so
+                    // `repMatch <= ip` and `ip + 1 + 4 <= iend` ([P]).
                     unsafe {
                         (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                             == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
@@ -3323,7 +3505,7 @@ pub fn ZSTD_compressBlock_lazy_extDict_generic(
 /// offset-code and returns the new best length; otherwise returns the
 /// input `bestLength` unchanged.
 pub fn ZSTD_DUBT_findBetterDictMatch(
-    ms: &mut ZSTD_MatchState_t,
+    ms: &ZSTD_MatchState_t,
     dictMS: &ZSTD_MatchState_t,
     src: &[u8],
     ip: usize,
@@ -3613,13 +3795,11 @@ pub fn ZSTD_DUBT_findBestMatch(
 
     if dictMode == ZSTD_dictMode_e::ZSTD_dictMatchState && nbCompares > 0 {
         if let Some(dictMS) = ms.dictMatchState.as_deref() {
-            let dictMS = dictMS as *const ZSTD_MatchState_t;
-            // SAFETY: mirrors upstream's `ms->dictMatchState` pointer use.
-            // The callee only reads `dictMS`; it mutates the active `ms`
-            // and `offBasePtr`.
+            // The callee only reads `ms` and `dictMS` (was a raw
+            // `*const` to sidestep the `&mut ms` borrow).
             bestLength = ZSTD_DUBT_findBetterDictMatch(
-                ms,
-                unsafe { &*dictMS },
+                &*ms,
+                dictMS,
                 src,
                 ip,
                 iLimit,
@@ -3708,6 +3888,9 @@ pub fn ZSTD_updateDUBT(ms: &mut ZSTD_MatchState_t, buf: &[u8], target: u32, mls:
     let mut idx = ms.nextToUpdate;
     while idx < target {
         let rel = idx.wrapping_sub(base_off) as usize;
+        // SAFETY: [N]: `base_off == dictLimit <= nextToUpdate <= idx < target = curr`
+        // (`ZSTD_BtFindBestMatch` returns early when `curr < nextToUpdate`), and `curr <= ilimit`
+        // gives `rel + 8 <= iend` ([P]).
         let h = unsafe {
             let p = buf.as_ptr().wrapping_add(rel);
             match mls {
@@ -3897,6 +4080,41 @@ pub fn ZSTD_insertAndFindFirstIndex(ms: &mut ZSTD_MatchState_t, src: &[u8], ip: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Round-10 unsafe audit: `ZSTD_row_getMatchMask` is a safe fn whose
+    // SIMD / SWAR loads used to rely on the caller passing a row of at
+    // least `rowEntries` bytes (debug_assert only). An undersized row must
+    // now panic on the slice check instead of reading out of bounds (under
+    // Miri the old code reports an out-of-bounds read here).
+    #[test]
+    #[should_panic]
+    fn round10_row_getMatchMask_short_row_panics_not_oob() {
+        let row = [0u8; 8];
+        let _ = ZSTD_row_getMatchMask(&row, 0, 0, 16);
+    }
+
+    #[test]
+    #[should_panic]
+    fn round10_row_getMatchMask_short_row64_panics_not_oob() {
+        let row = [0u8; 32];
+        let _ = ZSTD_row_getMatchMask(&row, 0, 0, 64);
+    }
+
+    #[test]
+    fn round10_row_getMatchMask_matches_scalar() {
+        let mut row = [0u8; 64];
+        for (i, b) in row.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37) % 5;
+        }
+        for &entries in &[16u32, 32, 64] {
+            for head in 0..entries {
+                let simd = ZSTD_row_getMatchMask(&row[..entries as usize], 3, head, entries);
+                let scalar =
+                    ZSTD_row_getMatchMask_scalar(&row[..entries as usize], 3, head, entries);
+                assert_eq!(simd, scalar, "entries={entries} head={head}");
+            }
+        }
+    }
     use crate::compress::match_state::ZSTD_compressionParameters;
 
     #[test]

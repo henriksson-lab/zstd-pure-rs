@@ -1,0 +1,2 @@
+# Compressed reference frames depend on the exact bytes of their inputs.
+/tests/fixtures/** -text

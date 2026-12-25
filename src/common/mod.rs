@@ -9,6 +9,7 @@ pub(crate) mod fse_decompress;
 pub(crate) mod mem;
 #[cfg(feature = "std")]
 pub(crate) mod pool;
+pub(crate) mod static_ctx;
 #[cfg(feature = "std")]
 pub(crate) mod threading;
 pub mod xxhash;

@@ -31,6 +31,38 @@ fn training_vec<T: Clone>(count: usize, value: T) -> Result<Vec<T>, usize> {
     Ok(buffer)
 }
 
+/// Element types for zero-filled training tables.
+///
+/// # Safety
+/// The all-zero bit pattern must be a valid value of the implementing type.
+unsafe trait ZeroedElement: Copy {}
+// SAFETY: every bit pattern is valid for u16.
+unsafe impl ZeroedElement for u16 {}
+// SAFETY: every bit pattern is valid for u32.
+unsafe impl ZeroedElement for u32 {}
+
+/// `training_vec` for upstream's `calloc`: the zeroed memory comes from
+/// the allocator (`alloc_zeroed`), so the large fastCover tables (`2^f`
+/// entries) only use the pages that are written, as upstream's do.
+/// `resize` would write every page (audit round 10: 3x upstream's peak
+/// RSS for `f = 28` on a small corpus).
+fn training_zeroed<T: ZeroedElement>(count: usize) -> Result<Vec<T>, usize> {
+    let layout =
+        std::alloc::Layout::array::<T>(count).map_err(|_| ERROR(ErrorCode::MemoryAllocation))?;
+    if layout.size() == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `layout` has a non-zero size.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
+    if ptr.is_null() {
+        return Err(ERROR(ErrorCode::MemoryAllocation));
+    }
+    // SAFETY: `ptr` comes from the global allocator with the layout of a
+    // `[T; count]` (what `Vec<T>` with capacity `count` uses), and all
+    // `count` elements are initialized: zero is a valid `T`.
+    Ok(unsafe { Vec::from_raw_parts(ptr, count, count) })
+}
+
 /// `training_vec` for upstream's malloc + memcpy copies.
 fn training_copy<T: Copy>(source: &[T]) -> Result<Vec<T>, usize> {
     let mut buffer = Vec::new();

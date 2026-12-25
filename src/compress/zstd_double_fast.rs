@@ -184,6 +184,19 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
     if ms.chainTable.len() < chainSize {
         ms.chainTable.resize(chainSize, 0);
     }
+    // Rust: the unchecked `hashTable` accesses below need `1 << hBitsL`
+    // entries. `ZSTD_reset_matchState` sizes the table exactly so (a no-op
+    // then); checking here keeps the bound local to this function. The
+    // hashes below return values `< 1 << h` for `1 <= h <= 32` (validated
+    // cParams keep both logs in 6..=30; checked once per block).
+    assert!((1..=32).contains(&hBitsL) && (1..=32).contains(&hBitsS));
+    let hashSize = 1usize << hBitsL;
+    if ms.hashTable.len() < hashSize {
+        ms.hashTable.resize(hashSize, 0);
+    }
+    // Raw table pointers: `ms` is not touched again until the function
+    // returns (the loop only uses `src`, `seqStore` and these pointers),
+    // so no reference to the tables is live while they are written.
     let hashTable = ms.hashTable.as_mut_ptr();
     let chainTable = ms.chainTable.as_mut_ptr();
 
@@ -261,6 +274,8 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
             let curr = base_off.wrapping_add(ip as u32);
             let matchs0 = idxs0.wrapping_sub(base_off) as usize;
 
+            // SAFETY: hl0 < 1 << hBitsL <= hashTable len and hs0 < 1 << hBitsS
+            // <= chainTable len (both checked at function entry).
             unsafe {
                 *hashTable.add(hl0) = curr;
                 *chainTable.add(hs0) = curr;
@@ -270,6 +285,10 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
             // are within `current - lowest prefix index`, and later ones come
             // from matches, so the repcode stays at or above `dictLimit` (the
             // start of `src`). Rust also checks that bound explicitly.
+            // SAFETY (both reads): `ip < ip1 <= ilimit = iend - 8`, so `ip + 1
+            // + 4 <= iend = src.len()`; `rep_offset1 <= ip + 1` makes the
+            // repcode position `ip + 1 - rep_offset1` non-negative and below
+            // `ip + 1`, so its 4 bytes are in `src` too.
             if rep_offset1 > 0
                 && rep_offset1 as usize <= ip + 1
                 && unsafe {
@@ -374,6 +393,8 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
                     && matchl1
                         .checked_add(8)
                         .is_some_and(|end| end <= iend && end <= src.len())
+                    // SAFETY: `matchl1 + 8 <= src.len()` is checked just above;
+                    // `ip1 <= ilimit = iend - 8` bounds the second read.
                     && unsafe {
                         (src.as_ptr().wrapping_add(matchl1) as *const u64).read_unaligned()
                     } == unsafe {
@@ -451,6 +472,7 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
             unsafe {
                 *hashTable.add(h) = indexToInsert;
             }
+            // SAFETY: same position as above (`indexToInsertPos + 8 <= iend`).
             let h = unsafe {
                 let p = src.as_ptr().wrapping_add(indexToInsertPos);
                 match MLS {
@@ -465,14 +487,17 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
             unsafe {
                 *chainTable.add(h) = indexToInsert;
             }
+            // SAFETY: `ip <= ilimit` implies `ip - 2 + 8 <= iend`; a stored
+            // match ends at `ip >= curr_pos + 4`, so `ip >= 2`.
             let h = unsafe {
                 let p = src.as_ptr().wrapping_add(ip - 2);
                 ZSTD_hash8((p as *const u64).read_unaligned().to_le(), hBitsL, 0)
             };
-            // SAFETY: `ip <= ilimit` implies `ip - 2 + 8 <= iend`.
+            // SAFETY: h < (1<<hBitsL) <= hashTable len.
             unsafe {
                 *hashTable.add(h) = base_off.wrapping_add((ip - 2) as u32);
             }
+            // SAFETY: `ip <= ilimit` implies `ip - 1 + 8 <= iend`.
             let h = unsafe {
                 let p = src.as_ptr().wrapping_add(ip - 1);
                 match MLS {
@@ -483,7 +508,7 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
                     _ => ZSTD_hash4((p as *const u32).read_unaligned().to_le(), hBitsS, 0) as usize,
                 }
             };
-            // SAFETY: `ip <= ilimit` implies `ip - 1 + 8 <= iend`.
+            // SAFETY: h < (1<<hBitsS) <= chainTable len.
             unsafe {
                 *chainTable.add(h) = base_off.wrapping_add((ip - 1) as u32);
             }
@@ -504,6 +529,8 @@ fn ZSTD_compressBlock_doubleFast_noDict_generic_mls<const MLS: u32>(
                 }
                 let rLength = ZSTD_count(src, ip + 4, ip + 4 - rep_offset2 as usize, iend) + 4;
                 std::mem::swap(&mut rep_offset1, &mut rep_offset2);
+                // SAFETY (both hashes): `ip <= ilimit = iend - 8`, so 8 bytes
+                // at `ip` are in `src`.
                 let hs = unsafe {
                     let p = src.as_ptr().wrapping_add(ip);
                     match MLS {
@@ -627,9 +654,14 @@ pub fn ZSTD_compressBlock_doubleFast_dictMatchState_generic(
     // Upstream asserts `dictLimit + (1 << windowLog) >= endIndex`; block
     // API input longer than the window after a CDict breaks it.
     if ZSTD_window_hasExtDict(&ms.window) {
-        return ZSTD_compressBlock_doubleFast_extDict_generic(
-            ms, seqStore, rep, src, dictBase, istart,
-        );
+        // SAFETY: `ms` is a compressor match state maintained only by the
+        // reset / fill / matcher / overflow-correction code, which keeps the
+        // table-index invariant I1; `dictBase` is the window's extDict slice.
+        return unsafe {
+            ZSTD_compressBlock_doubleFast_extDict_generic(
+                ms, seqStore, rep, src, dictBase, istart,
+            )
+        };
     }
     if src.len() - istart < HASH_READ_SIZE {
         return src.len() - istart;
@@ -1022,11 +1054,28 @@ pub fn ZSTD_compressBlock_doubleFast_extDict(
     dictBase: &[u8],
     istart: usize,
 ) -> usize {
-    ZSTD_compressBlock_doubleFast_extDict_generic(ms, seqStore, rep, window, dictBase, istart)
+    // SAFETY: `ms` is a compressor match state maintained only by the
+    // reset / fill / matcher / overflow-correction code, which keeps the
+    // table-index invariant I1 required by the generic function.
+    unsafe {
+        ZSTD_compressBlock_doubleFast_extDict_generic(ms, seqStore, rep, window, dictBase, istart)
+    }
 }
 
 /// Port of `ZSTD_compressBlock_doubleFast_extDict_generic`.
-pub fn ZSTD_compressBlock_doubleFast_extDict_generic(
+///
+/// # Safety
+///
+/// Table-index invariant (I1, see `docs/UNSAFE_AUDIT_compress.md`): every
+/// index in `ms.hashTable` / `ms.chainTable` that is `> dictStartIndex`
+/// names a position with at least 8 readable bytes before the end of its
+/// segment (the extDict slice `dictBase` or the prefix `src`). The fills and
+/// the matchers only insert positions `<= iend - HASH_READ_SIZE`, a segment
+/// that becomes the extDict keeps its end as `dictLimit`, and
+/// `ZSTD_blockView_enter` slices both segments exactly, so a match state
+/// that was only touched by the reset / fill / matcher / overflow-correction
+/// code satisfies it. The candidate reads below are unchecked, as upstream.
+pub unsafe fn ZSTD_compressBlock_doubleFast_extDict_generic(
     ms: &mut ZSTD_MatchState_t,
     seqStore: &mut SeqStore_t,
     rep: &mut [u32; ZSTD_REP_NUM],
@@ -1108,12 +1157,21 @@ pub fn ZSTD_compressBlock_doubleFast_extDict_generic(
             && ZSTD_index_overlap_check(prefixStartIndex, repIndex)
             && if repInDict {
                 debug_assert!(repMatch + 4 <= dictEnd);
+                // SAFETY: local bound, not a table index: the rep check gives
+                // `repIndex >= dictStartIndex` and the overlap check gives
+                // `repIndex <= prefixStartIndex - 4`, so `repMatch + 4 <= dictEnd ==
+                // dict.len()` (window slices are exact). The `src` read at `ip + 1`
+                // needs 4 bytes, in range by the loop bound (`ilimit = iend - 8`).
                 unsafe {
                     (dict.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                         == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
                 }
             } else {
                 debug_assert!(repMatch + 4 <= src.len());
+                // SAFETY: local bound, not a table index: an in-prefix rep
+                // position is `<= ip + 1` (offsets are `>= 1`, or 0 which reads `ip + 1`
+                // itself), and the `src` read at `ip + 1` needs 4 bytes, in range
+                // by the loop bound (`ilimit = iend - 8`).
                 unsafe {
                     (src.as_ptr().wrapping_add(repMatch) as *const u32).read_unaligned()
                         == (src.as_ptr().wrapping_add(ip + 1) as *const u32).read_unaligned()
@@ -1141,12 +1199,18 @@ pub fn ZSTD_compressBlock_doubleFast_extDict_generic(
         } else if matchLongIndex > dictStartIndex && {
             if matchLongInDict {
                 debug_assert!(matchLong + 8 <= dictEnd);
+                // SAFETY: the `dict` candidate read is in bounds by the function's
+                // table-index contract (I1, see `# Safety`); the `src` read at `ip` needs
+                // 8 bytes, in range by the loop bound on `ip` (`ilimit = iend - 8`).
                 unsafe {
                     (dict.as_ptr().wrapping_add(matchLong) as *const u64).read_unaligned()
                         == (src.as_ptr().wrapping_add(ip) as *const u64).read_unaligned()
                 }
             } else {
                 debug_assert!(matchLong + 8 <= src.len());
+                // SAFETY: the `src` candidate read is in bounds by the function's
+                // table-index contract (I1, see `# Safety`); the `src` read at `ip` needs
+                // 8 bytes, in range by the loop bound on `ip` (`ilimit = iend - 8`).
                 unsafe {
                     (src.as_ptr().wrapping_add(matchLong) as *const u64).read_unaligned()
                         == (src.as_ptr().wrapping_add(ip) as *const u64).read_unaligned()
@@ -1195,12 +1259,18 @@ pub fn ZSTD_compressBlock_doubleFast_extDict_generic(
         } else if matchIndex > dictStartIndex && {
             if matchInDict {
                 debug_assert!(match_pos + 4 <= dictEnd);
+                // SAFETY: the `dict` candidate read is in bounds by the function's
+                // table-index contract (I1, see `# Safety`); the `src` read at `ip` needs
+                // 4 bytes, in range by the loop bound on `ip` (`ilimit = iend - 8`).
                 unsafe {
                     (dict.as_ptr().wrapping_add(match_pos) as *const u32).read_unaligned()
                         == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
                 }
             } else {
                 debug_assert!(match_pos + 4 <= src.len());
+                // SAFETY: the `src` candidate read is in bounds by the function's
+                // table-index contract (I1, see `# Safety`); the `src` read at `ip` needs
+                // 4 bytes, in range by the loop bound on `ip` (`ilimit = iend - 8`).
                 unsafe {
                     (src.as_ptr().wrapping_add(match_pos) as *const u32).read_unaligned()
                         == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
@@ -1220,12 +1290,18 @@ pub fn ZSTD_compressBlock_doubleFast_extDict_generic(
             if matchIndex3 > dictStartIndex
                 && if match3InDict {
                     debug_assert!(match3 + 8 <= dictEnd);
+                    // SAFETY: the `dict` candidate read is in bounds by the function's
+                    // table-index contract (I1, see `# Safety`); the `src` read at `ip + 1` needs
+                    // 8 bytes, in range by the loop bound on `ip` (`ilimit = iend - 8`).
                     unsafe {
                         (dict.as_ptr().wrapping_add(match3) as *const u64).read_unaligned()
                             == (src.as_ptr().wrapping_add(ip + 1) as *const u64).read_unaligned()
                     }
                 } else {
                     debug_assert!(match3 + 8 <= src.len());
+                    // SAFETY: the `src` candidate read is in bounds by the function's
+                    // table-index contract (I1, see `# Safety`); the `src` read at `ip + 1` needs
+                    // 8 bytes, in range by the loop bound on `ip` (`ilimit = iend - 8`).
                     unsafe {
                         (src.as_ptr().wrapping_add(match3) as *const u64).read_unaligned()
                             == (src.as_ptr().wrapping_add(ip + 1) as *const u64).read_unaligned()
@@ -1333,12 +1409,21 @@ pub fn ZSTD_compressBlock_doubleFast_extDict_generic(
                     && ZSTD_index_overlap_check(prefixStartIndex, repIndex2)
                     && if repInDict2 {
                         debug_assert!(repMatch2 + 4 <= dictEnd);
+                        // SAFETY: local bound, not a table index: the rep check gives
+                        // `repIndex >= dictStartIndex` and the overlap check gives
+                        // `repIndex <= prefixStartIndex - 4`, so `repMatch2 + 4 <= dictEnd ==
+                        // dict.len()` (window slices are exact). The `src` read at `ip`
+                        // needs 4 bytes, in range by the loop bound (`ilimit = iend - 8`).
                         unsafe {
                             (dict.as_ptr().wrapping_add(repMatch2) as *const u32).read_unaligned()
                                 == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
                         }
                     } else {
                         debug_assert!(repMatch2 + 4 <= src.len());
+                        // SAFETY: local bound, not a table index: an in-prefix rep
+                        // position is `<= ip` (offsets are `>= 1`, or 0 which reads `ip`
+                        // itself), and the `src` read at `ip` needs 4 bytes, in range
+                        // by the loop bound (`ilimit = iend - 8`).
                         unsafe {
                             (src.as_ptr().wrapping_add(repMatch2) as *const u32).read_unaligned()
                                 == (src.as_ptr().wrapping_add(ip) as *const u32).read_unaligned()
@@ -1830,5 +1915,27 @@ mod tests {
         assert!(last_lits < src.len(), "extDict path emitted only literals");
         assert!(!seq.sequences.is_empty());
         assert_eq!(OFFBASE_TO_OFFSET(seq.sequences[0].offBase), 50);
+    }
+
+    /// Round 10: the noDict matcher writes `hashTable` through a raw pointer
+    /// indexed by a `hashLog`-bit hash. A match state whose table is shorter
+    /// than `1 << hashLog` (not produced by `ZSTD_reset_matchState`, but
+    /// reachable from safe crate code) used to write out of bounds (Miri:
+    /// UB); the matcher now sizes the table itself.
+    #[test]
+    fn nodict_short_hash_table_is_resized_not_overrun() {
+        let mut ms = ZSTD_MatchState_t::new(ZSTD_compressionParameters {
+            windowLog: 17,
+            hashLog: 12,
+            chainLog: 12,
+            minMatch: 5,
+            ..Default::default()
+        });
+        ms.hashTable = vec![0u32; 4];
+        let src: Vec<u8> = (0..2048u32).map(|i| (i * 7 % 61) as u8).collect();
+        let mut seq = SeqStore_t::with_capacity(1024, 131072);
+        let mut rep = [1u32, 4, 8];
+        let _ = ZSTD_compressBlock_doubleFast_noDict_generic(&mut ms, &mut seq, &mut rep, &src, 0, 5);
+        assert_eq!(ms.hashTable.len(), 1 << 12);
     }
 }

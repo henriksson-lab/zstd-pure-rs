@@ -131,6 +131,10 @@ fn extend_literals(dst: &mut Vec<u8>, src: &[u8]) {
     let old_len = dst.len();
     let new_len = old_len + src.len();
     if new_len <= dst.capacity() {
+        // SAFETY: `old_len + src.len() <= capacity`, so the destination range
+        // is inside the allocation; `src` is a shared borrow and `dst` an
+        // exclusive one, so they cannot overlap. The new length only covers
+        // bytes initialized by this copy (or already initialized).
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(old_len), src.len());
             dst.set_len(new_len);
@@ -466,6 +470,12 @@ pub fn ZSTD_storeSeq(
             // always copy 16 bytes (single xmm load+store), then loop
             // 16-byte chunks until litLength is reached. Destination has
             // `WILDCOPY_OVERLENGTH=32` bytes of slack past `maxNbLit`.
+            // SAFETY: the last 16-byte chunk starts at `off < litLength`, so
+            // all reads/writes stay below `litLength + 16`. Source:
+            // `litLength + 32 <= literals.len()` (checked above). Destination:
+            // `cur_len + litLength + 32 <= capacity` (checked above). The
+            // buffers cannot overlap (`&` vs `&mut` borrows). `set_len` covers
+            // exactly the `litLength` bytes just written after `cur_len`.
             unsafe {
                 let dst = seqStore.literals.as_mut_ptr().add(cur_len);
                 let src = literals.as_ptr();

@@ -7,6 +7,9 @@
 
 #![cfg(all(feature = "cli", unix))]
 
+#[path = "support/upstream.rs"]
+mod reference;
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::symlink;
@@ -15,16 +18,6 @@ use std::process::{Command, Output, Stdio};
 
 fn ours() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_zstd"))
-}
-
-fn upstream() -> Option<PathBuf> {
-    if let Some(bin) = std::env::var_os("ZSTD_UPSTREAM_BIN") {
-        return Some(PathBuf::from(bin));
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("zstd"))
-        .find(|candidate| candidate.is_file())
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -69,7 +62,7 @@ fn payload() -> Vec<u8> {
 /// Runs both binaries in fresh copies of `setup` and compares exit code,
 /// stdout and the resulting directory contents.
 fn assert_same(label: &str, setup: &dyn Fn(&Path), args: &[&str], stdin: &[u8], env: &[(&str, &str)]) {
-    let Some(up) = upstream() else {
+    let Some(up) = reference::upstream() else {
         eprintln!("upstream zstd not on PATH; skipping {label}");
         return;
     };
@@ -160,7 +153,7 @@ fn multi_file_failures_continue_like_upstream() {
 
 #[test]
 fn decompression_errors_and_memory_limit_match_upstream() {
-    let Some(up) = upstream() else {
+    let Some(up) = reference::upstream() else {
         eprintln!("upstream zstd not on PATH; skipping");
         return;
     };
@@ -191,7 +184,7 @@ fn decompression_errors_and_memory_limit_match_upstream() {
     for args in cases {
         assert_same(&args.join(" "), &setup, args, b"", &[]);
     }
-    let Some(up) = upstream() else { return };
+    let Some(up) = reference::upstream() else { return };
     let dir = temp_dir("dhelp");
     setup(&dir);
     for bin in [up, ours()] {
@@ -207,7 +200,7 @@ fn decompression_errors_and_memory_limit_match_upstream() {
 
 #[test]
 fn mixed_zstd_and_gzip_members_decode_like_upstream() {
-    let Some(up) = upstream() else {
+    let Some(up) = reference::upstream() else {
         eprintln!("upstream zstd not on PATH; skipping");
         return;
     };

@@ -10,15 +10,21 @@ use crate::common::mem::{MEM_read32, MEM_read64, MEM_write32, MEM_write64};
 /// never dereferenced safely.
 #[inline(always)]
 pub fn ZSTD_prefetchL1<T>(ptr: *const T) {
+    // SAFETY: SSE is enabled (cfg); a prefetch is a hint that never dereferences, so any address
+    // is allowed.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
     unsafe {
         core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T0);
     }
+    // SAFETY: SSE is enabled (cfg); a prefetch is a hint that never dereferences, so any address
+    // is allowed.
     #[cfg(all(target_arch = "x86", target_feature = "sse"))]
     unsafe {
         core::arch::x86::_mm_prefetch(ptr as *const i8, core::arch::x86::_MM_HINT_T0);
     }
     // Miri cannot run inline assembly.
+    // SAFETY: `prfm` only hints the cache; it does not access memory (`readonly`, no stack, flags
+    // kept).
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     unsafe {
         core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, readonly, preserves_flags));
@@ -36,15 +42,21 @@ pub fn ZSTD_prefetchL1<T>(ptr: *const T) {
 /// L2 prefetch hint used by upstream's `PREFETCH_AREA(ptr, size)` macro.
 #[inline(always)]
 fn ZSTD_prefetchL2<T>(ptr: *const T) {
+    // SAFETY: SSE is enabled (cfg); a prefetch is a hint that never dereferences, so any address
+    // is allowed.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
     unsafe {
         core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T1);
     }
+    // SAFETY: SSE is enabled (cfg); a prefetch is a hint that never dereferences, so any address
+    // is allowed.
     #[cfg(all(target_arch = "x86", target_feature = "sse"))]
     unsafe {
         core::arch::x86::_mm_prefetch(ptr as *const i8, core::arch::x86::_MM_HINT_T1);
     }
     // Miri cannot run inline assembly.
+    // SAFETY: `prfm` only hints the cache; it does not access memory (`readonly`, no stack, flags
+    // kept).
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     unsafe {
         core::arch::asm!("prfm pldl2keep, [{0}]", in(reg) ptr, options(nostack, readonly, preserves_flags));

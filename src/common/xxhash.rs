@@ -124,7 +124,8 @@ pub fn XXH64(input: &[u8], seed: u64) -> u64 {
 
 // ---- Stateful API -------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
+/// A fresh state is ready to hash with seed zero.
+#[derive(Debug, Clone)]
 pub struct XXH64_state_t {
     pub total_len: u64,
     pub v1: u64,
@@ -133,6 +134,26 @@ pub struct XXH64_state_t {
     pub v4: u64,
     pub mem64: [u8; 32],
     pub memsize: u32,
+}
+
+impl XXH64_state_t {
+    fn with_seed(seed: u64) -> Self {
+        Self {
+            total_len: 0,
+            v1: seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2),
+            v2: seed.wrapping_add(PRIME64_2),
+            v3: seed,
+            v4: seed.wrapping_sub(PRIME64_1),
+            mem64: [0; 32],
+            memsize: 0,
+        }
+    }
+}
+
+impl Default for XXH64_state_t {
+    fn default() -> Self {
+        Self::with_seed(0)
+    }
 }
 
 /// `XXH_OK` from upstream.
@@ -168,15 +189,7 @@ pub fn XXH64_copyState(dst: &mut XXH64_state_t, src: &XXH64_state_t) {
 /// Port of `XXH64_reset`. Reinitializes `state` so subsequent
 /// `XXH64_update`/`XXH64_digest` calls hash a fresh input under `seed`.
 pub fn XXH64_reset(state: &mut XXH64_state_t, seed: u64) -> u32 {
-    *state = XXH64_state_t {
-        total_len: 0,
-        v1: seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2),
-        v2: seed.wrapping_add(PRIME64_2),
-        v3: seed,
-        v4: seed.wrapping_sub(PRIME64_1),
-        mem64: [0; 32],
-        memsize: 0,
-    };
+    *state = XXH64_state_t::with_seed(seed);
     XXH_OK
 }
 
@@ -313,6 +326,17 @@ mod tests {
         assert_ne!(h0, h1);
         assert_ne!(h0, h_bad);
         assert_ne!(h1, h_bad);
+    }
+
+    #[test]
+    fn fresh_state_matches_seed_zero_across_first_stripe() {
+        let data = [42; 33];
+        for mut state in [XXH64_state_t::default(), *XXH64_createState().unwrap()] {
+            for len in 1..=data.len() {
+                assert_eq!(XXH64_update(&mut state, &data[len - 1..len]), XXH_OK);
+                assert_eq!(XXH64_digest(&state), XXH64(&data[..len], 0), "len={len}");
+            }
+        }
     }
 
     #[test]

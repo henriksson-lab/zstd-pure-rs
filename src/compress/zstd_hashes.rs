@@ -258,6 +258,11 @@ pub fn ZSTD_count_2segments(
     match_pos: usize,
     mend_pos: usize,
 ) -> usize {
+    if ip_pos >= input_buf.len() || ip_pos >= iend_pos || match_pos > mend_pos
+        || match_pos > dict_buf.len()
+    {
+        return 0;
+    }
     if core::ptr::eq(input_buf.as_ptr(), dict_buf.as_ptr()) && mend_pos == iend_pos {
         return ZSTD_count(input_buf, ip_pos, match_pos, iend_pos);
     }
@@ -266,7 +271,7 @@ pub fn ZSTD_count_2segments(
     // so we compute it as "how much of the input we can compare before
     // the dict segment runs out".
     let dict_remaining = mend_pos - match_pos;
-    let vend_pos = (ip_pos + dict_remaining).min(iend_pos);
+    let vend_pos = ip_pos.saturating_add(dict_remaining).min(iend_pos);
 
     let matchLength = ZSTD_count_2segments_first_segment(
         input_buf, ip_pos, vend_pos, dict_buf, match_pos, mend_pos,
@@ -282,6 +287,19 @@ pub fn ZSTD_count_2segments(
     matchLength + ZSTD_count(input_buf, ip_pos + matchLength, istart_pos, iend_pos)
 }
 
+/// Unchecked twin of [`ZSTD_count_2segments`] for the ext-dict matchers.
+///
+/// # Safety
+///
+/// The caller must guarantee:
+/// - `ip_pos <= iend_pos <= input_buf.len()`;
+/// - `match_pos <= mend_pos <= dict_buf.len()` (the first leg reads
+///   `dict_buf[match_pos..]` for at most `min(mend_pos - match_pos,
+///   iend_pos - ip_pos)` bytes, so it never passes `mend_pos`);
+/// - `istart_pos <= ip_pos` whenever the second leg can run (i.e. the
+///   first leg reaches `mend_pos` and `ip_pos + matchLength < iend_pos`),
+///   which is what [`ZSTD_count_unchecked`] needs for the restart at
+///   `istart_pos` (the matchers pass `prefixStart`, which is `<= ip`).
 #[inline(always)]
 pub unsafe fn ZSTD_count_2segments_unchecked(
     input_buf: &[u8],
@@ -300,6 +318,9 @@ pub unsafe fn ZSTD_count_2segments_unchecked(
 
     let dict_remaining = mend_pos - match_pos;
     let vend_pos = (ip_pos + dict_remaining).min(iend_pos);
+    // SAFETY: `vend_pos <= iend_pos <= input_buf.len()` and
+    // `match_pos + (vend_pos - ip_pos) <= mend_pos <= dict_buf.len()` by
+    // this function's contract.
     let matchLength = unsafe {
         ZSTD_count_2segments_first_segment_unchecked(
             input_buf, ip_pos, vend_pos, dict_buf, match_pos,
@@ -313,6 +334,9 @@ pub unsafe fn ZSTD_count_2segments_unchecked(
     if istart_pos >= input_buf.len() || ip_pos + matchLength >= iend_pos {
         return matchLength;
     }
+    // SAFETY: `istart_pos <= ip_pos <= ip_pos + matchLength` (contract), so
+    // every read at the restart position trails the read at `pIn`, which
+    // `ZSTD_count_unchecked` bounds by `min(iend_pos, input_buf.len())`.
     matchLength
         + unsafe { ZSTD_count_unchecked(input_buf, ip_pos + matchLength, istart_pos, iend_pos) }
 }
@@ -335,7 +359,16 @@ fn ZSTD_count_2segments_first_segment(
     let inLoopLimit = in_limit.saturating_sub(word - 1);
     let input_base = input_buf.as_ptr();
     let dict_base = dict_buf.as_ptr();
+    // Out-of-range start positions read nothing (every guard below would
+    // fail); returning early keeps the `pos + k` guards free of overflow,
+    // since both positions are now `<= len <= isize::MAX`.
+    if pIn > input_buf.len() || pMatch > dict_buf.len() {
+        return 0;
+    }
 
+    // SAFETY (all reads below): each read is guarded by `pIn + k <=
+    // input_buf.len()` and `pMatch + k <= match_limit <= dict_buf.len()`,
+    // and those sums cannot overflow after the check above.
     if pIn < inLoopLimit && pIn + word <= input_buf.len() && pMatch + word <= match_limit {
         let diff = unsafe {
             (dict_base.add(pMatch) as *const usize).read_unaligned()
@@ -393,6 +426,12 @@ fn ZSTD_count_2segments_first_segment(
     pIn - start
 }
 
+/// # Safety
+///
+/// `ip_pos <= vend_pos <= input_buf.len()` and
+/// `match_pos + (vend_pos - ip_pos) <= dict_buf.len()`: every read at
+/// `pIn` stays below `vend_pos` and the read at `pMatch` is the same
+/// distance from `match_pos`.
 #[inline(always)]
 unsafe fn ZSTD_count_2segments_first_segment_unchecked(
     input_buf: &[u8],
@@ -409,6 +448,10 @@ unsafe fn ZSTD_count_2segments_first_segment_unchecked(
     let input_base = input_buf.as_ptr();
     let dict_base = dict_buf.as_ptr();
 
+    // SAFETY (all reads below): reads at `pIn` end at or before
+    // `vend_pos` (`pIn < vend_pos - (word - 1)` for word reads, explicit
+    // `pIn + k - 1 < vend_pos` for the tail), and the matching read at
+    // `pMatch = match_pos + (pIn - ip_pos)` is in `dict_buf` by contract.
     if pIn < inLoopLimit {
         loop {
             let diff = unsafe {
@@ -469,76 +512,34 @@ unsafe fn ZSTD_count_2segments_first_segment_unchecked(
 /// 8-byte-stride compare loop.
 #[inline(always)]
 pub fn ZSTD_count(buf: &[u8], in_pos: usize, match_pos: usize, in_limit: usize) -> usize {
-    if match_pos <= in_pos {
-        // SAFETY: both positions advance together, so every read at
-        // pMatch is at or before the read at pIn, which the unchecked
-        // count bounds by `min(in_limit, buf.len())`.
-        return unsafe { ZSTD_count_unchecked(buf, in_pos, match_pos, in_limit) };
+    // Out-of-range positions read nothing (every guard below, and in the
+    // unchecked count, would fail); returning early keeps the `pos + k`
+    // arithmetic free of overflow, since both are now `<= buf.len()`.
+    if in_pos > buf.len() || match_pos > buf.len() {
+        return 0;
     }
-    let word = core::mem::size_of::<usize>();
-    let start = in_pos;
-    let mut pIn = in_pos;
-    let mut pMatch = match_pos;
-    let in_limit = in_limit.min(buf.len());
-    debug_assert!(in_limit >= word - 1);
-    let inLoopLimit = in_limit.saturating_sub(word - 1);
-    let base = buf.as_ptr();
-
-    if pIn < inLoopLimit && pIn + word <= buf.len() && pMatch + word <= buf.len() {
-        let diff = unsafe {
-            (base.add(pMatch) as *const usize).read_unaligned()
-                ^ (base.add(pIn) as *const usize).read_unaligned()
-        };
-        if diff != 0 {
-            return ZSTD_NbCommonBytes(diff) as usize;
-        }
-        pIn += word;
-        pMatch += word;
-        while pIn < inLoopLimit && pIn + word <= buf.len() && pMatch + word <= buf.len() {
-            let diff = unsafe {
-                (base.add(pMatch) as *const usize).read_unaligned()
-                    ^ (base.add(pIn) as *const usize).read_unaligned()
-            };
-            if diff == 0 {
-                pIn += word;
-                pMatch += word;
-                continue;
-            }
-            pIn += ZSTD_NbCommonBytes(diff) as usize;
-            return pIn - start;
-        }
-    }
-    unsafe {
-        if MEM_64bits() != 0
-            && pIn + 3 < in_limit
-            && pIn + 4 <= buf.len()
-            && pMatch + 4 <= buf.len()
-            && (base.add(pMatch) as *const u32).read_unaligned()
-                == (base.add(pIn) as *const u32).read_unaligned()
-        {
-            pIn += 4;
-            pMatch += 4;
-        }
-        if pIn + 1 < in_limit
-            && pIn + 2 <= buf.len()
-            && pMatch + 2 <= buf.len()
-            && (base.add(pMatch) as *const u16).read_unaligned()
-                == (base.add(pIn) as *const u16).read_unaligned()
-        {
-            pIn += 2;
-            pMatch += 2;
-        }
-        if pIn < in_limit
-            && pIn < buf.len()
-            && pMatch < buf.len()
-            && *base.add(pMatch) == *base.add(pIn)
-        {
-            pIn += 1;
-        }
-    }
-    pIn - start
+    // A forward match can run out of bytes before the input does.
+    // SAFETY: both positions are within the slice. With a backward match,
+    // the input limit also bounds the match. Otherwise cap the count at
+    // the bytes left after match_pos. The sum is then below buf.len().
+    let limit = if match_pos <= in_pos {
+        in_limit
+    } else {
+        in_limit.min(in_pos + (buf.len() - match_pos))
+    };
+    unsafe { ZSTD_count_unchecked(buf, in_pos, match_pos, limit) }
 }
 
+/// Unchecked twin of [`ZSTD_count`] for the hot matcher loops.
+///
+/// # Safety
+///
+/// Let `limit = min(in_limit, buf.len())`. The caller must guarantee
+/// `in_pos <= buf.len()` and `match_pos + limit.saturating_sub(in_pos)
+/// <= buf.len()`. The usual way to meet the second condition is
+/// `match_pos <= in_pos` (a backward reference). Reads at `pIn` never
+/// pass `limit`, and the read at `pMatch` is the same distance from
+/// `match_pos`.
 #[inline(always)]
 pub unsafe fn ZSTD_count_unchecked(
     buf: &[u8],
@@ -554,6 +555,11 @@ pub unsafe fn ZSTD_count_unchecked(
     let inLoopLimit = in_limit.saturating_sub(word - 1);
     let base = buf.as_ptr();
 
+    // SAFETY (all reads below): word reads need `pIn + word <= limit`,
+    // which `pIn < limit - (word - 1)` gives; tail reads check
+    // `pIn + k - 1 < limit`. `pMatch = match_pos + (pIn - in_pos)` is in
+    // `buf` by contract. `in_pos <= buf.len()` keeps `pIn + 3` from
+    // overflowing.
     if pIn < inLoopLimit {
         loop {
             let diff = unsafe {
@@ -598,6 +604,45 @@ pub unsafe fn ZSTD_count_unchecked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 10 (A1): the safe count helpers must not read out of bounds
+    /// for start positions near `usize::MAX`, where `pos + k` guards used to
+    /// wrap. They read nothing and return 0.
+    #[test]
+    fn r10_safe_count_helpers_reject_wrapping_positions() {
+        let buf = [7u8; 64];
+        let other = [7u8; 64];
+        for &far in &[usize::MAX, usize::MAX - 1, usize::MAX - 3, usize::MAX - 7] {
+            assert_eq!(ZSTD_count(&buf, far, 0, buf.len()), 0);
+            assert_eq!(ZSTD_count(&buf, 0, far, buf.len()), 0);
+            assert_eq!(ZSTD_count(&buf, far, far - 1, usize::MAX), 0);
+            assert_eq!(ZSTD_count_2segments(&buf, far, 64, 0, &other, 0, 64), 0);
+            assert_eq!(ZSTD_count_2segments(&buf, 0, 64, 0, &other, far, 64), 0);
+            assert_eq!(ZSTD_count_2segments(&buf, 1, 64, 0, &other, 0, usize::MAX), 63);
+            assert_eq!(
+                ZSTD_count_2segments(&buf, far, buf.len(), 0, &other, 64, 64),
+                0
+            );
+            assert!(
+                ZSTD_count_2segments(&buf, 0, buf.len(), 0, &other, far - 1, usize::MAX)
+                    <= buf.len()
+            );
+        }
+        // Sanity: in-range calls still count.
+        assert_eq!(ZSTD_count(&buf, 8, 0, buf.len()), 56);
+    }
+
+    #[test]
+    fn forward_match_respects_both_slice_ends_for_short_inputs() {
+        let data = [42; 24];
+        for len in 1..=data.len() {
+            for pos in 1..=len {
+                for limit in 0..=len {
+                    assert_eq!(ZSTD_count(&data[..len], 0, pos, limit), limit.min(len - pos));
+                }
+            }
+        }
+    }
 
     #[test]
     fn rollingHash_rotate_equals_recompute_on_slide() {
@@ -653,6 +698,8 @@ mod tests {
         let input = b"defabcdefQ";
         let dict = b"abc";
         let safe = ZSTD_count_2segments(input, 3, input.len(), 0, dict, 0, dict.len());
+        // SAFETY: ip 3 <= iend 10 = len; match 0 <= mend 3 = dict.len();
+        // istart 0 <= ip.
         let fast = unsafe {
             ZSTD_count_2segments_unchecked(input, 3, input.len(), 0, dict, 0, dict.len())
         };

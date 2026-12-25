@@ -1137,7 +1137,18 @@ pub fn ZSTD_ldm_blockCompress(
     let mut ip = istart;
 
     if cParams.strategy >= ZSTD_btopt {
-        ms.ldmSeqStore = Some(rawSeqStore.clone());
+        // Upstream points `ms->ldmSeqStore` at `rawSeqStore`; the parser
+        // works on its own copy of the cursor and never writes the
+        // sequences. Lend the sequence buffer to `ms` for the block and take
+        // it back, rather than cloning the whole store (sized for the job)
+        // on every block. The caller's cursor stays as it was.
+        ms.ldmSeqStore = Some(RawSeqStore_t {
+            seq: core::mem::take(&mut rawSeqStore.seq),
+            pos: rawSeqStore.pos,
+            posInSequence: rawSeqStore.posInSequence,
+            size: rawSeqStore.size,
+            capacity: rawSeqStore.capacity,
+        });
         let lastLLSize =
             ZSTD_blockCompressor_window(
                 ms,
@@ -1148,7 +1159,16 @@ pub fn ZSTD_ldm_blockCompress(
                 istart,
                 resolvedUseRowMatchFinder,
             );
-        ms.ldmSeqStore = None;
+        match ms.ldmSeqStore.take() {
+            Some(store) => rawSeqStore.seq = store.seq,
+            None => {
+                // The buffer was not handed back: treat the store as
+                // consumed rather than index an empty buffer below.
+                rawSeqStore.size = 0;
+                rawSeqStore.pos = 0;
+                rawSeqStore.posInSequence = 0;
+            }
+        }
         ZSTD_ldm_skipRawSeqStoreBytes(rawSeqStore, iend - istart);
         return lastLLSize;
     }

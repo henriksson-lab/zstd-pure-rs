@@ -48,92 +48,78 @@ Run `cargo test --features cli` for library, binary, integration, and documentat
 
 ## Local benchmark snapshot
 
-Original benchmark baseline: the installed comparator
-`/home/mahogny/miniconda3/bin/zstd` reports `v1.5.7`, while the vendored source
-tree was then commit `48c0ed736252` (`git describe`: `v1.4.7-3018-g48c0ed73-dirty`).
-Since phase 1 of the upstream sync (`docs/UPSTREAM_SYNC.md`), the vendored
-source tree and the port follow upstream `v1.6.0` (`916e8e70b`).
+Measured 2026-12-25 at the 0.3.0 tree on Linux 6.8 x86_64 (Intel Xeon Gold 6138, 40 cores, shared and loaded host), `rustc 1.98.1`. The Rust CLI is a generic release build from `cargo build --release --features cli,mt` (no `-C target-cpu=native`). The comparator is the upstream CLI built with `gcc -O3` from the vendored sources (`zstd/`, upstream v1.6.0), multithreading enabled, legacy formats disabled. Input is `silesia.tar`: the 12 files of the public Silesia corpus in one tar, 211,957,760 bytes.
 
-Latest rustification roll-up rerun: 2026-07-14 at Rust repo commit
-`0f163d5c3a0e966ae5225c9d13a8526fe0bb7c50`, against the installed original
-`/home/mahogny/miniconda3/bin/zstd` reporting `v1.5.7`. The old README
-Silesia/enwik8 fixture was not copied locally and is tracked as
-provenance-only, so this rerun used a deterministic local 64 MiB fixture. It
-ran single-threaded levels 1-22 with `--no-check`; all Rust frames were
-byte-identical to original frames. The aggregate reports mean original/Rust
-user-CPU speedup 0.98x and mean Rust/original RSS ratio 1.15 across 22 paired
-rows. The raw rows are tracked in
-`pres_rustification/benchmarks/zstd-pure-rs.tsv`.
+Compression commands were `zstd --single-thread -LEVEL --no-check -f -q silesia.tar -o out.zst` (`--fast=N` for negative levels, `--ultra` for 20-22), and the same with `-T5` instead of `--single-thread` for the multi-threaded table. Times are GNU `/usr/bin/time` user CPU seconds from one run each, since wall-clock time on this host is noisy. `Upstream/Rust CPU` is upstream user time divided by Rust user time, so values below `1.00x` mean Rust used more CPU. `Byte-identical` compares the two compressed files with `cmp`. This is a local snapshot, not a guarantee.
 
-Measured 2026-06-20 on Linux 6.8 x86_64, Intel Xeon Gold 6138, `rustc 1.92.0`, generic release build from `cargo build --release --features cli` (no `-C target-cpu=native`). The all-level table uses the deterministic 67,108,864-byte `.tmp/bench/realistic_64m.tar` fixture, built from the public Silesia corpus plus enwik8 Wikipedia text as distinct files in a tar archive. Commands were `--single-thread -LEVEL --no-check -f -q`, with `--ultra` added for levels 20-22. The table reports GNU `/usr/bin/time` user CPU seconds and max RSS; wall-clock timings on this host were noisy. `Rust/orig CPU` is original user time divided by Rust user time, so values below `1.00x` mean Rust used more CPU. `Byte-identical` compares the compressed frames against the vendored upstream CLI. This is a local status snapshot, not a guarantee.
+Single-threaded: every level produces byte-identical output.
 
-Levels 1-22 currently use the file streaming path and are byte-identical on this fixture. The all-level table is single-threaded for both implementations.
+| Level | Rust user | Upstream user | Upstream/Rust CPU | Rust RSS | Upstream RSS | Compressed size | Byte-identical |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| --fast=5 | 0.66 s | 0.55 s | 0.83x | 4.4 MiB | 3.1 MiB | 102976813 | ok |
+| --fast=1 | 0.83 s | 0.72 s | 0.87x | 4.4 MiB | 3.1 MiB | 86923251 | ok |
+| 1 | 0.96 s | 0.97 s | 1.01x | 4.4 MiB | 3.1 MiB | 73206137 | ok |
+| 2 | 1.20 s | 1.03 s | 0.86x | 5.3 MiB | 3.8 MiB | 69316914 | ok |
+| 3 | 1.90 s | 1.40 s | 0.74x | 6.9 MiB | 5.3 MiB | 66499346 | ok |
+| 4 | 2.23 s | 1.83 s | 0.82x | 8.1 MiB | 6.6 MiB | 65321116 | ok |
+| 5 | 3.48 s | 2.84 s | 0.82x | 8.4 MiB | 7.2 MiB | 62908288 | ok |
+| 6 | 4.47 s | 3.81 s | 0.85x | 8.4 MiB | 7.2 MiB | 61405271 | ok |
+| 7 | 5.55 s | 4.59 s | 0.83x | 10.9 MiB | 10.0 MiB | 60415654 | ok |
+| 8 | 6.60 s | 5.48 s | 0.83x | 11.2 MiB | 10.0 MiB | 59884061 | ok |
+| 9 | 7.30 s | 5.43 s | 0.74x | 18.1 MiB | 16.6 MiB | 59249246 | ok |
+| 10 | 10.33 s | 8.40 s | 0.81x | 27.8 MiB | 26.6 MiB | 58551583 | ok |
+| 11 | 14.77 s | 11.95 s | 0.81x | 27.8 MiB | 26.9 MiB | 58139480 | ok |
+| 12 | 16.83 s | 12.65 s | 0.75x | 47.8 MiB | 46.6 MiB | 58084313 | ok |
+| 13 | 26.61 s | 23.03 s | 0.87x | 40.3 MiB | 38.4 MiB | 57862991 | ok |
+| 14 | 30.96 s | 31.55 s | 1.02x | 56.2 MiB | 54.7 MiB | 57452809 | ok |
+| 15 | 44.44 s | 39.73 s | 0.89x | 71.9 MiB | 70.3 MiB | 57046461 | ok |
+| 16 | 62.86 s | 54.75 s | 0.87x | 41.2 MiB | 38.8 MiB | 55289154 | ok |
+| 17 | 74.89 s | 71.49 s | 0.95x | 61.6 MiB | 58.8 MiB | 54231529 | ok |
+| 18 | 96.11 s | 88.59 s | 0.92x | 62.2 MiB | 59.1 MiB | 53313270 | ok |
+| 19 | 126.50 s | 116.30 s | 0.92x | 94.4 MiB | 90.6 MiB | 52866342 | ok |
+| 20 | 130.60 s | 113.45 s | 0.87x | 198.4 MiB | 195.3 MiB | 52444195 | ok |
+| 21 | 152.81 s | 133.30 s | 0.87x | 389.7 MiB | 386.9 MiB | 52336813 | ok |
+| 22 | 185.06 s | 161.84 s | 0.87x | 837.2 MiB | 834.4 MiB | 52306730 | ok |
 
-| Level | Rust user | Original user | Rust/orig CPU | Rust RSS | Original RSS | Rust size | Original size | Byte-identical |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| 1 | 0.40 s | 0.34 s | 0.85x | 4.7 MiB | 3.1 MiB | 27304326 | 27304326 | ok |
-| 2 | 0.55 s | 0.54 s | 0.98x | 5.9 MiB | 4.1 MiB | 25066283 | 25066283 | ok |
-| 3 | 0.75 s | 0.57 s | 0.76x | 8.4 MiB | 5.3 MiB | 23889438 | 23889438 | ok |
-| 4 | 0.90 s | 0.70 s | 0.78x | 9.7 MiB | 6.6 MiB | 23426701 | 23426701 | ok |
-| 5 | 1.42 s | 0.99 s | 0.70x | 10.0 MiB | 6.9 MiB | 22633952 | 22633952 | ok |
-| 6 | 1.86 s | 1.47 s | 0.79x | 10.0 MiB | 7.2 MiB | 21906687 | 21906687 | ok |
-| 7 | 2.32 s | 1.89 s | 0.81x | 12.5 MiB | 9.7 MiB | 21482070 | 21482070 | ok |
-| 8 | 3.07 s | 2.43 s | 0.79x | 12.5 MiB | 9.7 MiB | 21217035 | 21217035 | ok |
-| 9 | 3.43 s | 2.48 s | 0.72x | 21.6 MiB | 16.6 MiB | 20876814 | 20876814 | ok |
-| 10 | 5.39 s | 3.94 s | 0.73x | 31.6 MiB | 26.6 MiB | 20578309 | 20578309 | ok |
-| 11 | 8.44 s | 5.86 s | 0.69x | 31.9 MiB | 26.6 MiB | 20437398 | 20437398 | ok |
-| 12 | 9.04 s | 5.71 s | 0.63x | 51.6 MiB | 46.6 MiB | 20385376 | 20385376 | ok |
-| 13 | 14.01 s | 12.97 s | 0.93x | 43.4 MiB | 38.8 MiB | 20135315 | 20135315 | ok |
-| 14 | 20.28 s | 16.47 s | 0.81x | 59.4 MiB | 54.4 MiB | 20016886 | 20016886 | ok |
-| 15 | 23.36 s | 21.63 s | 0.93x | 75.6 MiB | 70.6 MiB | 19779986 | 19779986 | ok |
-| 16 | 30.08 s | 24.39 s | 0.81x | 44.4 MiB | 38.8 MiB | 19108591 | 19108591 | ok |
-| 17 | 37.82 s | 32.19 s | 0.85x | 68.1 MiB | 58.8 MiB | 18617535 | 18617535 | ok |
-| 18 | 44.35 s | 38.79 s | 0.87x | 68.8 MiB | 59.4 MiB | 18369495 | 18369495 | ok |
-| 19 | 51.17 s | 45.27 s | 0.88x | 100.6 MiB | 90.9 MiB | 18123577 | 18123577 | ok |
-| 20 | 61.53 s | 56.72 s | 0.92x | 227.8 MiB | 194.7 MiB | 17516254 | 17516254 | ok |
-| 21 | 64.38 s | 54.41 s | 0.85x | 387.8 MiB | 386.6 MiB | 17295012 | 17295012 | ok |
-| 22 | 64.43 s | 58.79 s | 0.91x | 708.4 MiB | 706.6 MiB | 17246022 | 17246022 | ok |
+Multi-threaded, `-T5`: every level is byte-identical here too. MT output depends on the job layout, which follows upstream.
 
-Rust-compressed and original-compressed frames are byte-identical for levels 1-22 on the single-threaded all-level fixture above.
+| Level | Rust user | Upstream user | Upstream/Rust CPU | Rust RSS | Upstream RSS | Compressed size | Byte-identical |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| --fast=5 | 0.75 s | 0.63 s | 0.84x | 32.8 MiB | 31.9 MiB | 103075928 | ok |
+| --fast=1 | 0.91 s | 0.88 s | 0.97x | 33.8 MiB | 30.6 MiB | 86952463 | ok |
+| 1 | 1.12 s | 0.87 s | 0.78x | 30.9 MiB | 29.1 MiB | 73292816 | ok |
+| 2 | 1.23 s | 1.01 s | 0.82x | 55.6 MiB | 52.8 MiB | 69414817 | ok |
+| 3 | 1.86 s | 1.50 s | 0.81x | 97.5 MiB | 95.0 MiB | 66217815 | ok |
+| 4 | 2.19 s | 1.76 s | 0.80x | 107.8 MiB | 98.8 MiB | 65074132 | ok |
+| 5 | 3.08 s | 2.81 s | 0.91x | 110.9 MiB | 103.4 MiB | 62847252 | ok |
+| 6 | 4.06 s | 3.69 s | 0.91x | 107.5 MiB | 105.0 MiB | 61350598 | ok |
+| 7 | 4.56 s | 4.41 s | 0.97x | 126.2 MiB | 115.3 MiB | 60416655 | ok |
+| 8 | 5.81 s | 5.68 s | 0.98x | 126.2 MiB | 116.9 MiB | 59816907 | ok |
+| 9 | 6.83 s | 6.31 s | 0.92x | 225.0 MiB | 217.8 MiB | 59179381 | ok |
+| 10 | 8.58 s | 8.55 s | 1.00x | 285.3 MiB | 271.6 MiB | 58498052 | ok |
+| 11 | 12.29 s | 12.32 s | 1.00x | 285.0 MiB | 270.9 MiB | 58091683 | ok |
+| 12 | 14.00 s | 12.91 s | 0.92x | 404.7 MiB | 370.9 MiB | 58039954 | ok |
+| 13 | 29.93 s | 27.89 s | 0.93x | 356.2 MiB | 330.9 MiB | 57800740 | ok |
+| 14 | 37.88 s | 36.11 s | 0.95x | 451.9 MiB | 409.4 MiB | 57396493 | ok |
+| 15 | 48.63 s | 44.01 s | 0.90x | 546.6 MiB | 488.1 MiB | 57031267 | ok |
+| 16 | 70.01 s | 63.05 s | 0.90x | 360.9 MiB | 327.5 MiB | 55305207 | ok |
+| 17 | 84.99 s | 80.05 s | 0.94x | 546.2 MiB | 495.9 MiB | 54232840 | ok |
+| 18 | 119.01 s | 133.64 s | 1.12x | 501.2 MiB | 492.2 MiB | 53315320 | ok |
+| 19 | 148.07 s | 162.82 s | 1.10x | 660.0 MiB | 650.0 MiB | 52841355 | ok |
+| 20 | 157.01 s | 131.37 s | 0.84x | 580.0 MiB | 575.3 MiB | 52421610 | ok |
+| 21 | 144.91 s | 131.68 s | 0.91x | 576.9 MiB | 575.0 MiB | 52310270 | ok |
+| 22 | 157.94 s | 148.07 s | 0.94x | 1153.4 MiB | 968.1 MiB | 52290240 | ok |
 
-The next table repeats the same fixture with 5 worker threads for both implementations: `-T5 -LEVEL --no-check -f -q`, with `--ultra` added for levels 20-22. Multi-threaded output is valid and cross-decodable but not byte-identical to upstream on this fixture, because the frame/job layout differs.
+Level 22 with `-T5` enables long-distance matching. Before this snapshot it took 314 s of user and 250 s of system time on this input, because each block copied the job's whole LDM sequence store. Rust still uses about 185 MiB more peak memory there than upstream.
 
-| Level | Rust user | Original user | Rust/orig CPU | Rust RSS | Original RSS | Rust size | Original size | Byte-identical |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| 1 | 0.54 s | 0.40 s | 0.74x | 39.9 MiB | 23.8 MiB | 27310395 | 27311558 | diff |
-| 2 | 0.60 s | 0.48 s | 0.80x | 71.3 MiB | 46.6 MiB | 25091812 | 25093181 | diff |
-| 3 | 0.88 s | 0.69 s | 0.78x | 127.8 MiB | 87.8 MiB | 23801763 | 23802052 | diff |
-| 4 | 0.95 s | 0.77 s | 0.81x | 131.6 MiB | 90.9 MiB | 23342360 | 23342699 | diff |
-| 5 | 1.42 s | 1.25 s | 0.88x | 138.1 MiB | 92.8 MiB | 22702112 | 22658348 | diff |
-| 6 | 1.96 s | 1.60 s | 0.82x | 139.7 MiB | 92.8 MiB | 21989678 | 21938239 | diff |
-| 7 | 2.33 s | 1.91 s | 0.82x | 159.4 MiB | 106.9 MiB | 21597903 | 21537422 | diff |
-| 8 | 3.16 s | 2.43 s | 0.77x | 160.3 MiB | 103.8 MiB | 21341458 | 21256467 | diff |
-| 9 | 3.51 s | 2.62 s | 0.75x | 201.2 MiB | 126.2 MiB | 20965632 | 20905318 | diff |
-| 10 | 5.36 s | 3.77 s | 0.70x | 252.3 MiB | 166.6 MiB | 20684932 | 20615549 | diff |
-| 11 | 7.36 s | 5.92 s | 0.80x | 252.9 MiB | 166.2 MiB | 20552059 | 20478281 | diff |
-| 12 | 8.76 s | 6.22 s | 0.71x | 356.5 MiB | 245.3 MiB | 20505617 | 20429864 | diff |
-| 13 | 18.35 s | 15.70 s | 0.86x | 274.7 MiB | 213.1 MiB | 20169077 | 20171692 | diff |
-| 14 | 23.28 s | 19.87 s | 0.85x | 339.8 MiB | 276.9 MiB | 20054600 | 20057234 | diff |
-| 15 | 28.37 s | 25.20 s | 0.89x | 404.2 MiB | 340.6 MiB | 19842064 | 19844780 | diff |
-| 16 | 34.61 s | 29.08 s | 0.84x | 287.3 MiB | 213.1 MiB | 19122099 | 19124004 | diff |
-| 17 | 44.03 s | 39.12 s | 0.89x | 227.4 MiB | 179.4 MiB | 18623807 | 18624691 | diff |
-| 18 | 58.02 s | 45.08 s | 0.78x | 227.8 MiB | 181.2 MiB | 18377295 | 18378439 | diff |
-| 19 | 65.13 s | 55.64 s | 0.85x | 308.8 MiB | 243.4 MiB | 18124549 | 18126952 | diff |
-| 20 | 63.61 s | 53.88 s | 0.85x | 244.4 MiB | 243.4 MiB | 17515104 | 17516923 | diff |
-| 21 | 68.93 s | 61.79 s | 0.90x | 403.4 MiB | 401.9 MiB | 17293770 | 17294481 | diff |
-| 22 | 72.86 s | 65.74 s | 0.90x | 723.1 MiB | 722.8 MiB | 17245213 | 17245829 | diff |
+Decompression of the upstream-compressed files (`zstd -d -f -q FILE -o /dev/null`), best wall time of 5 runs, MB/s of decompressed output. Each run takes only 0.24-0.40 s, so these numbers are rough.
 
-The current level-1 no-check fast path is byte-identical on the larger real-data fixtures below. Timings are single sequential warm-cache runs using `--single-thread -1 --no-check`; RSS is from `/usr/bin/time`.
-
-| Dataset | Input bytes | Rust wall/user/sys | Original wall/user/sys | Rust/orig CPU | Rust RSS | Original RSS | Rust bytes | Original bytes | Byte-identical |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| realistic5x | 311951360 | 2.75/1.66/0.22 s | 1.62/1.44/0.17 s | 0.87x | 5.3 MiB | 3.4 MiB | 113894044 | 113894044 | ok |
-| text466m | 466432000 | 0.20/0.11/0.07 s | 0.17/0.09/0.07 s | 0.82x | 5.3 MiB | 3.1 MiB | 97428 | 97428 | ok |
-| repo_mix12x | 748083200 | 5.84/1.43/1.00 s | 1.72/1.16/0.56 s | 0.81x | 5.3 MiB | 3.1 MiB | 613071966 | 613071966 | ok |
-| random2g | 2147483648 | 2.50/0.90/1.57 s | 2.37/0.73/1.63 s | 0.81x | 5.3 MiB | 3.1 MiB | 2147532810 | 2147532810 | ok |
-| micro2700k | 2764801024 | 2.24/1.48/0.56 s | 1.91/1.42/0.49 s | 0.96x | 5.0 MiB | 3.1 MiB | 38037397 | 38037397 | ok |
-
-A larger 466,432,000-byte repeat corpus gives a less noisy decompression comparison: Rust file-output median 1665.8 MB/s / 5.0 MiB RSS versus original median 1504.6 MB/s / 4.4 MiB. In test mode (`-t`, no output), Rust now streams at 6663.3 MB/s / 5.0 MiB RSS versus original 5830.4 MB/s / 4.4 MiB RSS; before the streaming test-mode fix, Rust `-t` staged the whole 466 MB output and reached about 458 MiB RSS. The CLI decompression path now uses the decoder's history-backed streaming path for frames up to a 4 MiB window and uses the whole-buffer decoder above that until high-window streaming history is audited.
+| Level of input | Rust | Upstream | Rust/upstream |
+| ---: | ---: | ---: | ---: |
+| 1 | 731 MB/s | 883 MB/s | 0.83x |
+| 3 | 662 MB/s | 707 MB/s | 0.94x |
+| 9 | 623 MB/s | 757 MB/s | 0.82x |
+| 19 | 530 MB/s | 662 MB/s | 0.80x |
 
 ## Goals
 

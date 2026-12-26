@@ -27,6 +27,8 @@ pub const FSE_MAX_TABLELOG: u32 = FSE_MAX_MEMORY_USAGE - 2; // 12
 pub const FSE_MAX_SYMBOL_VALUE: u32 = 255;
 pub const FSE_MIN_TABLELOG: u32 = 5;
 pub const FSE_TABLELOG_ABSOLUTE_MAX: u32 = 15;
+/// Rust-only name for the `maxLog` that `HUF_readStats` passes for Huffman weights.
+const HUF_WEIGHTS_MAX_TABLELOG: u32 = 6;
 
 /// Rust-only helper for C macros of the form `1 << n`. Valid zstd
 /// callers keep `n` small; for invalid public inputs, saturating keeps
@@ -577,12 +579,40 @@ fn FSE_decompress_wksp_body(
     let ip_offset = NCountLength;
     let remaining = &cSrc[ip_offset..];
 
+    // Rust-only: the DTable is a zeroed local array. Huffman weights, the
+    // only streams the decoder reads here, never need the largest one.
+    let decompress = if tableLog <= HUF_WEIGHTS_MAX_TABLELOG {
+        FSE_decompress_withLocalDTable::<{ FSE_DTABLE_SIZE_U32(HUF_WEIGHTS_MAX_TABLELOG) }>
+    } else {
+        FSE_decompress_withLocalDTable::<{ FSE_DTABLE_SIZE_U32(FSE_MAX_TABLELOG) }>
+    };
+    decompress(
+        dst,
+        remaining,
+        &ncount,
+        maxSymbolValue,
+        tableLog,
+        dtable_and_build_wksp,
+    )
+}
+
+/// Rust-only: the part of `FSE_decompress_wksp_body` after the checks of
+/// `tableLog`, with room for a DTable of `DTABLE_SIZE_U32` entries, which
+/// must be at least `FSE_DTABLE_SIZE_U32(tableLog)`.
+fn FSE_decompress_withLocalDTable<const DTABLE_SIZE_U32: usize>(
+    dst: &mut [u8],
+    cSrc: &[u8],
+    ncount: &[i16],
+    maxSymbolValue: u32,
+    tableLog: u32,
+    dtable_and_build_wksp: &mut [u8],
+) -> usize {
     // Build DTable. Upstream stores the DTable in workSpace immediately
     // after ncount. We use a local typed array to avoid alignment-sensitive
     // casts from `&mut [u8]`, and still carve the equivalent DTable bytes
     // before passing build scratch to the builder.
     let dt_sz = FSE_DTABLE_SIZE_U32(tableLog);
-    let mut dtable = [0u32; FSE_DTABLE_SIZE_U32(FSE_MAX_TABLELOG)];
+    let mut dtable = [0u32; DTABLE_SIZE_U32];
     let dtable = &mut dtable[..dt_sz];
     let build_wksp_sz = FSE_BUILD_DTABLE_WKSP_SIZE(tableLog, maxSymbolValue);
     let dtable_bytes = dt_sz * core::mem::size_of::<u32>();
@@ -592,7 +622,7 @@ fn FSE_decompress_wksp_body(
     let (_dtable_wksp, build_wksp) = dtable_and_build_wksp.split_at_mut(dtable_bytes);
     let rc = FSE_buildDTable_internal(
         dtable,
-        &ncount,
+        ncount,
         maxSymbolValue,
         tableLog,
         build_wksp,
@@ -602,7 +632,7 @@ fn FSE_decompress_wksp_body(
         return rc;
     }
 
-    FSE_decompress_usingDTable(dst, remaining, dtable)
+    FSE_decompress_usingDTable(dst, cSrc, dtable)
 }
 
 /// Port of `FSE_decompress_wksp_body_default`.
@@ -874,5 +904,50 @@ mod tests {
             crate::common::error::ERR_getErrorCode(rc),
             ErrorCode::TableLogTooLarge
         );
+    }
+
+    #[test]
+    fn decompress_wksp_handles_table_logs_around_the_small_local_dtable() {
+        use crate::compress::fse_compress::{
+            FSE_NCountWriteBound, FSE_buildCTable_wksp, FSE_compressBound,
+            FSE_compress_usingCTable, FSE_normalizeCount, FSE_writeNCount,
+            FSE_BUILD_CTABLE_WORKSPACE_SIZE, FSE_CTABLE_SIZE_U32,
+        };
+        use crate::compress::hist::HIST_count_simple;
+
+        let src: Vec<u8> = (0..4000u32).map(|i| (i * i / 7 % 12) as u8).collect();
+        let mut count = [0u32; 256];
+        let mut maxSymbolValue = 255;
+        HIST_count_simple(&mut count, &mut maxSymbolValue, &src);
+
+        for tableLog in [5, 6, 7, FSE_MAX_TABLELOG] {
+            let mut norm = [0i16; 256];
+            let rc = FSE_normalizeCount(&mut norm, tableLog, &count, src.len(), maxSymbolValue, 0);
+            assert_eq!(rc, tableLog as usize);
+            let mut stream = vec![0u8; FSE_NCountWriteBound(maxSymbolValue, tableLog)];
+            let len = FSE_writeNCount(&mut stream, &norm, maxSymbolValue, tableLog);
+            stream.truncate(len);
+            let mut ctable = vec![0u32; FSE_CTABLE_SIZE_U32(tableLog, maxSymbolValue)];
+            let mut wksp = vec![0u8; FSE_BUILD_CTABLE_WORKSPACE_SIZE(maxSymbolValue, tableLog)];
+            let rc = FSE_buildCTable_wksp(&mut ctable, &norm, maxSymbolValue, tableLog, &mut wksp);
+            assert_eq!(rc, 0);
+            let mut payload = vec![0u8; FSE_compressBound(src.len())];
+            let len = FSE_compress_usingCTable(&mut payload, &src, &ctable);
+            stream.extend_from_slice(&payload[..len]);
+
+            let mut wksp = vec![0u8; FSE_DECOMPRESS_WKSP_SIZE(tableLog, FSE_MAX_SYMBOL_VALUE)];
+            let mut dst = vec![0u8; src.len()];
+            let rc = FSE_decompress_wksp(&mut dst, &stream, tableLog, &mut wksp);
+            assert_eq!(rc, src.len());
+            assert!(dst == src);
+
+            dst.fill(0xa5);
+            let rc = FSE_decompress_wksp(&mut dst, &stream, tableLog - 1, &mut wksp);
+            assert_eq!(
+                crate::common::error::ERR_getErrorCode(rc),
+                ErrorCode::TableLogTooLarge
+            );
+            assert!(dst.iter().all(|&byte| byte == 0xa5));
+        }
     }
 }

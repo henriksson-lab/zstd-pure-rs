@@ -5,7 +5,7 @@ use zstd_pure_rs::prelude::*;
 fn optimizers_treat_nan_split_point_as_one() {
     // Upstream checks `splitPoint <= 0 || splitPoint > 1`, which NaN passes,
     // and then uses all samples for training (as `splitPoint == 1.0`).
-    let samples: Vec<u8> = (0..4096u32).map(|i| ((i * 2654435761) >> 13) as u8 % 17).collect();
+    let samples: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 % 17).collect();
     let sizes = [512; 8];
     let cover = |split: f64| {
         let mut dict = [0; 1024];

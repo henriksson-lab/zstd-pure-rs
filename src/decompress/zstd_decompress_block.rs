@@ -350,7 +350,7 @@ pub fn ZSTD_updateFseStateWithDInfo(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -371,7 +371,7 @@ unsafe fn BIT_readBitsFast_bmi2(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -394,7 +394,7 @@ unsafe fn BIT_readBits_bmi2(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -589,7 +589,7 @@ pub fn ZSTD_decodeSequence(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features). The tables and states must satisfy the FSE
 /// decode-table invariant documented on `ZSTD_decodeSequence`.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -2714,7 +2714,7 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_raw(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features). Otherwise as
 /// `ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl`.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -2762,7 +2762,7 @@ unsafe fn ZSTD_decompressSequences_bodySplitLitBuffer_bmi2_raw(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features). `litSize <= litBuf.len()`, and the tables satisfy
 /// the FSE decode-table invariant (`ZSTD_decodeSequence`).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -2803,7 +2803,7 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_impl(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features). `lit_base`, `litSize` and the tables as for
 /// `ZSTD_decompressSequences_body_rawLit`.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -2959,7 +2959,7 @@ unsafe fn ZSTD_decompressSequences_body_bmi2_rawLit(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features). `lit_base`, `litSize` and the tables as for
 /// `ZSTD_decompressSequences_body_rawLit`; each table pointer comes from a
 /// whole table slice.
@@ -3137,9 +3137,7 @@ fn ZSTD_decompressSequences_body_bmi2(
     let litSize = litSize.min(litBuf.len());
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected; litSize <=
             // litBuf.len().
@@ -3885,7 +3883,7 @@ unsafe fn ZSTD_decompressSequencesLong_bodySplitLitBuffer_impl<const BMI2: bool>
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features). The tables as for `ZSTD_decompressSequencesLong_body_impl`.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -4028,9 +4026,7 @@ pub fn ZSTD_decompressSequencesLong_bmi2(
 ) -> usize {
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected; `litSize` is
             // clamped to `litBuf.len()` inside.
@@ -4438,9 +4434,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         if usePrefetchDecoder {
             #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
             if ZSTD_DCtx_get_bmi2(dctx) != 0
-                && std::is_x86_feature_detected!("bmi1")
-                && std::is_x86_feature_detected!("bmi2")
-                && std::is_x86_feature_detected!("lzcnt")
+                && crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
             {
                 // SAFETY: the CPU features were just detected; `dst_ptr` and `lit_base` come from
                 // one
@@ -4496,9 +4490,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
         if ZSTD_DCtx_get_bmi2(dctx) != 0
             && !usePrefetchDecoder
-            && std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+            && crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected; `dst_ptr` and `lit_base` come from one
             // pointer, `dst` is not used meanwhile, and the ranges were
@@ -4568,9 +4560,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         if usePrefetchDecoder {
             #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
             if ZSTD_DCtx_get_bmi2(dctx) != 0
-                && std::is_x86_feature_detected!("bmi1")
-                && std::is_x86_feature_detected!("bmi2")
-                && std::is_x86_feature_detected!("lzcnt")
+                && crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
             {
                 // SAFETY: the CPU features were just detected; `dst_limited` ends at or before the
                 // literals read through `lit_base` (asserted above), both derived
@@ -4616,9 +4606,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
         }
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
         if ZSTD_DCtx_get_bmi2(dctx) != 0
-            && std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+            && crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected; `dst_limited` ends at or before the
             // literals read through `lit_base` (asserted above), both derived
@@ -4668,9 +4656,7 @@ pub fn ZSTD_decompressBlock_internal_with_ext_history(
     if usePrefetchDecoder {
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
         if ZSTD_DCtx_get_bmi2(dctx) != 0
-            && std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+            && crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected; the active
             // tables satisfy the FSE decode-table invariant.

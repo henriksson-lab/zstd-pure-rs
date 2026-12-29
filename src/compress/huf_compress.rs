@@ -1761,9 +1761,7 @@ pub fn HUF_compress1X_usingCTable_internal_bmi2(
 ) -> usize {
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the target features the callee enables were just
             // detected at runtime; it has no other precondition.

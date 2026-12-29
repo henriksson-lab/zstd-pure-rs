@@ -315,7 +315,10 @@ pub fn ZSTD_limitCopy(dst: &mut [u8], src: &[u8]) -> usize {
 pub fn ZSTD_cpuSupportsBmi2() -> i32 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2") {
+        if !bmi2_disabled_for_test()
+            && std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2")
+        {
             1
         } else {
             0
@@ -324,6 +327,53 @@ pub fn ZSTD_cpuSupportsBmi2() -> i32 {
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {
         0
+    }
+}
+
+/// Rust-only: the single run-time check behind every
+/// `#[target_feature(enable = "bmi1,bmi2,lzcnt")]` fast path. One binary
+/// runs on any x86_64 CPU; the scalar bodies are taken when the CPU lacks
+/// these instructions, with byte-identical output either way. Callers may
+/// enter a `target_feature` function only when this returns true.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn ZSTD_rs_bmi2Dispatch() -> bool {
+    !bmi2_disabled_for_test()
+        && std::is_x86_feature_detected!("bmi1")
+        && std::is_x86_feature_detected!("bmi2")
+        && std::is_x86_feature_detected!("lzcnt")
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BMI2_DISABLED_FOR_TEST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Test-only: run `f` on this thread as if the CPU lacked BMI1/BMI2/LZCNT,
+/// so the scalar fallbacks are exercised on hosts that have them. It can
+/// only turn the fast paths off, never on, so it cannot make a
+/// `target_feature` call unsound.
+#[cfg(test)]
+pub(crate) fn with_bmi2_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BMI2_DISABLED_FOR_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(BMI2_DISABLED_FOR_TEST.with(|c| c.replace(true)));
+    f()
+}
+
+#[inline(always)]
+fn bmi2_disabled_for_test() -> bool {
+    #[cfg(test)]
+    {
+        BMI2_DISABLED_FOR_TEST.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
     }
 }
 
@@ -545,5 +595,74 @@ mod tests {
         let n = ZSTD_limitCopy(&mut dst2, &src);
         assert_eq!(n, 3);
         assert_eq!(&dst2, &[1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod bmi2_fallback_tests {
+    use super::with_bmi2_disabled;
+    use crate::common::error::ERR_isError;
+    use crate::compress::zstd_compress::{ZSTD_compress, ZSTD_compressBound};
+    use crate::decompress::zstd_decompress::ZSTD_decompress;
+
+    /// Text-like data with repeats (matches, Huffman literals, all three
+    /// FSE tables) plus a pseudo-random tail (raw/incompressible blocks).
+    fn sample() -> Vec<u8> {
+        let words = [&b"zstandard "[..], b"entropy ", b"huffman ", b"sequence ", b"window\n"];
+        let mut v = Vec::new();
+        let mut x: u32 = 0x9E37_79B9;
+        while v.len() < 600_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v.extend_from_slice(words[(x % 5) as usize]);
+            if x % 7 == 0 {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for _ in 0..50_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v.push(x as u8);
+        }
+        v
+    }
+
+    fn compress(src: &[u8], level: i32) -> Vec<u8> {
+        let mut dst = vec![0u8; ZSTD_compressBound(src.len())];
+        let n = ZSTD_compress(&mut dst, src, level);
+        assert!(!ERR_isError(n), "compress level {level}");
+        dst.truncate(n);
+        dst
+    }
+
+    fn decompress(frame: &[u8], size: usize) -> Vec<u8> {
+        let mut out = vec![0u8; size];
+        let n = ZSTD_decompress(&mut out, frame);
+        assert_eq!(n, size, "decompress");
+        out
+    }
+
+    /// The scalar fallbacks (taken on CPUs without BMI1/BMI2/LZCNT) give
+    /// the same compressed bytes as the BMI2 paths, and each decoder path
+    /// reads the other's frames back.
+    #[test]
+    fn scalar_and_bmi2_paths_agree() {
+        let src = sample();
+        for level in [-3, 1, 3, 9, 19] {
+            let fast = compress(&src, level);
+            let scalar = with_bmi2_disabled(|| compress(&src, level));
+            assert_eq!(fast, scalar, "level {level}: compressed bytes differ");
+            assert_eq!(with_bmi2_disabled(|| decompress(&fast, src.len())), src);
+            assert_eq!(decompress(&scalar, src.len()), src);
+        }
+    }
+
+    #[test]
+    fn disabling_is_scoped_to_the_closure() {
+        let before = super::ZSTD_cpuSupportsBmi2();
+        assert_eq!(with_bmi2_disabled(super::ZSTD_cpuSupportsBmi2), 0);
+        assert_eq!(super::ZSTD_cpuSupportsBmi2(), before);
     }
 }

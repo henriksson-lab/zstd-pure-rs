@@ -39,7 +39,7 @@ pub const HUF_flags_allowLongCodes: i32 = 1 << 6;
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -609,7 +609,7 @@ pub fn HUF_decodeSymbolX2(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -675,7 +675,7 @@ pub fn HUF_decodeLastSymbolX2(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -796,7 +796,7 @@ pub fn HUF_decodeStreamX2(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -1256,7 +1256,7 @@ pub fn HUF_decodeSymbolX1(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -1332,7 +1332,7 @@ pub fn HUF_decodeStreamX1(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -1419,7 +1419,7 @@ pub fn HUF_decompress1X1_usingDTable_internal_body(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -1462,9 +1462,7 @@ pub fn HUF_decompress1X1_usingDTable_internal_bmi2(
 ) -> usize {
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected.
             return unsafe { HUF_decompress1X1_usingDTable_internal_bmi2_impl(dst, cSrc, dtable) };
@@ -1563,9 +1561,7 @@ fn HUF_decompress4X1_usingDTable_internal_fast_c_loop_dispatch(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU supports the enabled target features.
             return unsafe {
@@ -1578,7 +1574,7 @@ fn HUF_decompress4X1_usingDTable_internal_fast_c_loop_dispatch(
 
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -1880,9 +1876,7 @@ pub fn HUF_decompress4X1_usingDTable_internal_bmi2(
 ) -> usize {
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected.
             return unsafe { HUF_decompress4X1_usingDTable_internal_bmi2_impl(dst, cSrc, dtable) };
@@ -1897,7 +1891,7 @@ pub fn HUF_decompress4X1_usingDTable_internal_bmi2(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -2162,7 +2156,7 @@ pub fn HUF_decompress1X2_usingDTable_internal_body(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -2201,9 +2195,7 @@ pub fn HUF_decompress1X2_usingDTable_internal_bmi2(
 ) -> usize {
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected.
             return unsafe { HUF_decompress1X2_usingDTable_internal_bmi2_impl(dst, cSrc, dtable) };
@@ -2353,9 +2345,7 @@ fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_dispatch(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU supports the enabled target features.
             return unsafe {
@@ -2368,7 +2358,7 @@ fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_dispatch(
 
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
@@ -2696,9 +2686,7 @@ pub fn HUF_decompress4X2_usingDTable_internal_bmi2(
 ) -> usize {
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     {
-        if std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
+        if crate::common::zstd_internal::ZSTD_rs_bmi2Dispatch()
         {
             // SAFETY: the CPU features were just detected.
             return unsafe { HUF_decompress4X2_usingDTable_internal_bmi2_impl(dst, cSrc, dtable) };
@@ -2713,7 +2701,7 @@ pub fn HUF_decompress4X2_usingDTable_internal_bmi2(
 ///
 /// # Safety
 /// The CPU must support `bmi1`, `bmi2` and `lzcnt` (callers check
-/// with `is_x86_feature_detected!` or are themselves compiled with
+/// with `ZSTD_rs_bmi2Dispatch` or are themselves compiled with
 /// these features).
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]

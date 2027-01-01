@@ -714,7 +714,12 @@ pub fn ZSTD_ldm_generateSequences_internal(
     } else {
         dictLimit
     };
-    let lowPrefixPtr = dictLimit.wrapping_sub(base_offset) as usize;
+    // Position in `window_buf` of an index. Positions can be past 4 GiB and
+    // indexes are `u32`, so go back from `iend_pos` by the distance.
+    let iendIndex = base_offset.wrapping_add(iend_pos as u32);
+    let prefixPosition =
+        |index: u32| iend_pos.wrapping_sub(iendIndex.wrapping_sub(index) as usize);
+    let lowPrefixPtr = prefixPosition(dictLimit);
     let dictStart = if extDict {
         ldmState.window.lowLimit.wrapping_sub(dictBase_offset) as usize
     } else {
@@ -814,7 +819,7 @@ pub fn ZSTD_ldm_generateSequences_internal(
                     } else {
                         (
                             window_buf,
-                            cur.offset.wrapping_sub(base_offset) as usize,
+                            prefixPosition(cur.offset),
                             iend_pos,
                             lowPrefixPtr,
                         )
@@ -849,7 +854,7 @@ pub fn ZSTD_ldm_generateSequences_internal(
                     );
                     (cur_fwd, cur_bwd)
                 } else {
-                    let pMatch = cur.offset.wrapping_sub(base_offset) as usize;
+                    let pMatch = prefixPosition(cur.offset);
                     if pMatch >= split_pos || pMatch < lowPrefixPtr {
                         continue;
                     }
@@ -1741,6 +1746,38 @@ mod tests {
             assert_eq!(leftover, src_size);
             assert_eq!(store.size, 0);
         }
+    }
+
+    // The input is mapped zeros of which only the end is touched.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    #[test]
+    fn generateSequences_internal_finds_matches_past_4GiB() {
+        let block: Vec<u8> = (0..70_000u32)
+            .map(|i| ((i.wrapping_mul(0x9E3779B1).wrapping_add(17)) >> 16) as u8)
+            .collect();
+        let pair = [&block[..], &block[..]].concat();
+        let lp = ldm_params_for(3);
+        let run = |buf: &[u8], start: usize, base_offset: u32| {
+            let mut st = ldmState_t::new(&lp);
+            st.window.base_offset = base_offset;
+            st.window.dictLimit = base_offset.wrapping_add(start as u32);
+            st.window.lowLimit = st.window.dictLimit;
+            st.window.nextSrc = base_offset.wrapping_add(buf.len() as u32);
+            let mut store = RawSeqStore_t::with_capacity(1024);
+            let leftover = ZSTD_ldm_generateSequences_internal(&mut st, &mut store, &lp, buf, &[], start, buf.len());
+            let seqs: Vec<_> = store.seq[..store.size]
+                .iter()
+                .map(|q| (q.litLength, q.matchLength, q.offset))
+                .collect();
+            (leftover, seqs)
+        };
+        let near = run(&pair, 0, 10_000);
+        assert!(near.1.iter().any(|q| q.2 == block.len() as u32));
+        let start = (1usize << 32) + 1000;
+        let mut buf = vec![0u8; start + pair.len()];
+        buf[start..].copy_from_slice(&pair);
+        // the same indexes as above, now far from the start of the buffer
+        assert_eq!(run(&buf, start, 10_000u32.wrapping_sub(start as u32)), near);
     }
 
     #[test]

@@ -4,6 +4,7 @@ A pure-Rust port of the [Zstandard (`zstd`)](https://github.com/facebook/zstd) c
 
 **Beware that translation is immature technology. Check that this crate works on your data to avoid data loss**
 
+* 2027-01-01: Fixed silent corruption of inputs above 4 GiB compressed in one call, at most levels (found in 0.4.0). Output beyond the first 4 GiB was wrong; such data has to be compressed again. Not yet on crates.io
 * 2026-12-31: 0.4.0. Synced with upstream zstd v1.6.0 plus later security fixes. Many soundness, panic and parity fixes. Remaining gaps in `docs/PARITY_STATUS.md`
   * Breaking since 0.2.0, the last version on crates.io: only the `prelude`, `common::{error, xxhash, zstd_common}` and `dict_builder` are public. Code that used internals, such as the fields of `ZSTD_DCtx`, can use `ZSTD_decompressStream`: it follows upstream now and does not keep whole frames in memory
   * Breaking since the tag v0.3.0, which was not published on crates.io: `ZSTD_copyCCtx`/`ZSTD_copyDCtx` removed, `ZSTD_initStaticCDict`/`ZSTD_initStaticDDict` take upstream's arguments

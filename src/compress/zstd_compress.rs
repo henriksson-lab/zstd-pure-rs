@@ -521,7 +521,12 @@ pub(crate) fn ZSTD_blockView_enter<'a>(
     src: &ZSTD_src<'a>,
 ) -> Result<ZSTD_blockView<'a>, usize> {
     let blockEnd = src.pos + src.size;
-    let prefixPos = w.dictLimit.wrapping_sub(w.base_offset) as usize;
+    // `base + dictLimit` as a position in `src.buf`. Indexes are `u32` and
+    // positions can be past 4 GiB, so go back from `src.pos` by the
+    // distance (which fits) instead of subtracting `base_offset`.
+    let prefixPos = src
+        .pos
+        .wrapping_sub(w.base_offset.wrapping_add(src.pos as u32).wrapping_sub(w.dictLimit) as usize);
     if prefixPos > src.pos || blockEnd > src.buf.len() {
         return Err(ERROR(ErrorCode::Generic));
     }
@@ -12229,6 +12234,28 @@ pub fn ZSTD_compressSequencesAndLiterals(
 #[cfg(test)]
 mod local_streaming_static_tests {
     use super::*;
+
+    // The input is mapped zeros that are never read.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    #[test]
+    fn block_view_past_4GiB() {
+        let (pos, size, history) = ((1usize << 32) + 5000, 300usize, 4000u32);
+        let buf = vec![0u8; pos + size];
+        // overflow correction has moved the base: `base + 50_000` is the block
+        let mut w = crate::compress::match_state::ZSTD_window_t {
+            base_offset: 50_000u32.wrapping_sub(pos as u32),
+            dictLimit: 50_000 - history,
+            lowLimit: 50_000 - history,
+            ..Default::default()
+        };
+        let before = w;
+        let view = ZSTD_blockView_enter(&mut w, &ZSTD_src::input(&buf, pos, size)).unwrap();
+        assert_eq!(view.istart, history as usize);
+        assert_eq!(view.window.len(), history as usize + size);
+        assert_eq!(view.window.as_ptr(), buf[pos - history as usize..].as_ptr());
+        ZSTD_blockView_exit(&mut w, &view);
+        assert_eq!(w.base_offset, before.base_offset);
+    }
 
     #[test]
     fn compress_stream_returns_next_input_size_hint() {

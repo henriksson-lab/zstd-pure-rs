@@ -15,7 +15,7 @@ A pure-Rust port of the [Zstandard (`zstd`)](https://github.com/facebook/zstd) c
 * 2026-06-15: Getting closer to being a trustworthy but more testing needed
 * 2026-06-02: Big audit
 * 2026-04-27: Tested locally for core compression/decompression behavior. Treat performance and parity notes as status snapshots, not guarantees.
-* Some features out of scope. Contact if you need them
+* Not included: the old formats v0.1 to v0.7, and in the program `-r`, `--output-dir-flat`, `--output-dir-mirror`, `--filelist`, `--patch-from`, `-l`, `--train` and benchmarks (ZSTD-D012 and D013 in [DEVIATIONS.md](DEVIATIONS.md)). Contact if you need them
 
 ## This is an LLM-mediated faithful translation, not the original code
 
@@ -38,7 +38,7 @@ Features working:
 - One-shot compression: `ZSTD_compress(level)`, `ZSTD_compressCCtx`, `ZSTD_compressBound`.
 - One-shot decompression: `ZSTD_decompress`, `ZSTD_decompressDCtx`, `ZSTD_findFrameCompressedSize`, `ZSTD_getFrameContentSize`.
 - Raw-content dictionaries: `ZSTD_compress_usingDict` / `ZSTD_decompress_usingDict` + CDict/DDict wrappers.
-- Buffered streaming compatibility wrappers: `ZSTD_initCStream` / `ZSTD_compressStream` / `ZSTD_endStream`, unified `ZSTD_compressStream2` + `ZSTD_EndDirective`, symmetric decompression, `ZSTD_CCtx_setPledgedSrcSize`, dict variants (`ZSTD_initCStream_usingDict` + `ZSTD_initDStream_usingDict`). No-dictionary multithreaded compression feeds the translated zstdmt scheduler incrementally when `ZSTD_c_nbWorkers > 0`; dictionary/prefix MT streaming still falls back to the existing buffered-compatible paths until those boundaries are audited.
+- Buffered streaming compatibility wrappers: `ZSTD_initCStream` / `ZSTD_compressStream` / `ZSTD_endStream`, unified `ZSTD_compressStream2` + `ZSTD_EndDirective`, symmetric decompression, `ZSTD_CCtx_setPledgedSrcSize`, dict variants (`ZSTD_initCStream_usingDict` + `ZSTD_initDStream_usingDict`). Multithreaded compression feeds the translated zstdmt scheduler incrementally when `ZSTD_c_nbWorkers > 0`, also with dictionaries.
 - Parametric API: `ZSTD_cParameter` / `ZSTD_dParameter` + `ZSTD_CCtx_setParameter` / `ZSTD_DCtx_setParameter`, reset directives, parameter-bounds queries (`ZSTD_cParam_getBounds` / `ZSTD_dParam_getBounds`).
 - Memory estimation: `ZSTD_estimateCCtxSize{,_usingCParams}`, `ZSTD_estimateDCtxSize`, `ZSTD_estimateDStreamSize{,_fromFrame}`, `ZSTD_sizeof_CCtx` / `ZSTD_sizeof_DCtx`.
 - Frame parameters: content-size flag, XXH64 checksum trailer, multi-block frames crossing the 128 KB boundary.
